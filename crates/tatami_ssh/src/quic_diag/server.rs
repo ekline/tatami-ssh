@@ -1,4 +1,4 @@
-//! `tatami-server observe --transport quic`: options, identity loading, JSON Lines
+//! `tatamid observe --transport quic`: options, identity loading, JSON Lines
 //! records and a blocking `run` over [`tatami_ssh_quic::diag::server`].
 //!
 //! # `quic_handshake_observation` record

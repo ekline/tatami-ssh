@@ -12,8 +12,8 @@
 //! | `tcp` | Enables the `tatami_ssh_tcp` binding, re-exported as `tcp`. |
 //! | `quic` | Enables the `tatami_ssh_quic` binding, re-exported as `quic`. |
 //! | `std` | Enables `host` and forwards `std` to any enabled binding. |
-//! | `kex` | Enables the portable TCP key-exchange profile in `tatami_ssh_tcp` and `tatami_ssh_keys`, and with `std` the `client::handshake` module and the `tatami-client handshake` command. |
-//! | `quic-diag` | Enables the host-only QUIC/TLS diagnostic backend and, with `tcp`, the `--transport quic` mode of the `tatami-client handshake` and `tatami-server observe` commands. |
+//! | `kex` | Enables the portable TCP key-exchange profile in `tatami_ssh_tcp` and `tatami_ssh_keys`, and with `std` the `client::handshake` module and the `tatami handshake` command. |
+//! | `quic-diag` | Enables the host-only QUIC/TLS diagnostic backend and, with `tcp`, the `--transport quic` mode of the `tatami handshake` and `tatamid observe` commands. |
 //!
 //! `std` never selects a transport on its own: with `std` alone, no binding
 //! is compiled. Bindings are independent; either, both or neither may be
@@ -22,7 +22,7 @@
 //!
 //! # Binaries
 //!
-//! `tatami-client` and `tatami-server` are built only with `std,tcp`. The
+//! `tatami` and `tatamid` are built only with `std,tcp`. The
 //! client offers the TCP initial-offer probe (`client::probe`) and, when
 //! `kex` is also enabled, the active TCP handshake (`client::handshake`),
 //! which performs key exchange, verifies the host signature against an

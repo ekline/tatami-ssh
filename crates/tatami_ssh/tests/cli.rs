@@ -1,4 +1,4 @@
-//! End-to-end tests for the `tatami-client` and `tatami-server` binaries.
+//! End-to-end tests for the `tatami` and `tatamid` binaries.
 //!
 //! Only compiled with `std,tcp`, which is when the binaries exist. The
 //! peer fixtures use loopback; nothing external is contacted.
@@ -13,8 +13,8 @@ use std::thread;
 use tatami_ssh_tcp::packet::encode_initial_packet;
 use tatami_ssh_tcp::wire::Writer;
 
-const CLIENT: &str = env!("CARGO_BIN_EXE_tatami-client");
-const SERVER: &str = env!("CARGO_BIN_EXE_tatami-server");
+const CLIENT: &str = env!("CARGO_BIN_EXE_tatami");
+const SERVER: &str = env!("CARGO_BIN_EXE_tatamid");
 
 fn client(args: &[&str]) -> Output {
     Command::new(CLIENT).args(args).output().unwrap()
@@ -84,13 +84,13 @@ fn fixture_peer<F: FnOnce(TcpStream) + Send + 'static>(script: F) -> (u16, threa
 fn client_help_and_version() {
     let o = client(&["--help"]);
     assert_eq!(code(&o), 0);
-    assert!(stdout(&o).contains("tatami-client probe HOST"));
+    assert!(stdout(&o).contains("tatami probe HOST"));
 
     let o = client(&["--version"]);
     assert_eq!(code(&o), 0);
     assert_eq!(
         stdout(&o).trim(),
-        format!("tatami-client {}", env!("CARGO_PKG_VERSION"))
+        format!("tatami {}", env!("CARGO_PKG_VERSION"))
     );
 }
 
@@ -326,7 +326,7 @@ fn server_help_version_and_unsupported_commands() {
     assert_eq!(code(&o), 0);
     assert_eq!(
         stdout(&o).trim(),
-        format!("tatami-server {}", env!("CARGO_PKG_VERSION"))
+        format!("tatamid {}", env!("CARGO_PKG_VERSION"))
     );
 
     // No command, unsupported commands and unknown options are usage errors

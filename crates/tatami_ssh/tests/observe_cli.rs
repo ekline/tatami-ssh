@@ -1,4 +1,4 @@
-//! End-to-end tests for `tatami-server observe` and its JSON Lines output.
+//! End-to-end tests for `tatamid observe` and its JSON Lines output.
 //!
 //! The binary is spawned with `--listen 127.0.0.1:0`; the bound port is
 //! taken from the first stdout record. Every line is parsed with
@@ -18,7 +18,7 @@ use tatami_ssh_tcp::observer::{ObservationOutcome, ObserverStage};
 use tatami_ssh_tcp::packet::encode_initial_packet;
 use tatami_ssh_tcp::wire::Writer;
 
-const SERVER: &str = env!("CARGO_BIN_EXE_tatami-server");
+const SERVER: &str = env!("CARGO_BIN_EXE_tatamid");
 
 fn kexinit_packet(names: &str) -> Vec<u8> {
     let mut buf = vec![0u8; names.len() * 10 + 256];
@@ -122,7 +122,7 @@ fn wait_close(s: &mut TcpStream) {
 fn help_version_and_usage_statuses() {
     let o = Command::new(SERVER).arg("--help").output().unwrap();
     assert_eq!(o.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("tatami-server observe"));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("tatamid observe"));
 
     let o = Command::new(SERVER)
         .args(["observe", "--help"])
@@ -134,7 +134,7 @@ fn help_version_and_usage_statuses() {
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout).trim(),
-        format!("tatami-server {}", env!("CARGO_PKG_VERSION"))
+        format!("tatamid {}", env!("CARGO_PKG_VERSION"))
     );
 
     for args in [

@@ -1,5 +1,5 @@
-//! End-to-end tests for `tatami-server observe --transport quic` and
-//! `tatami-client handshake --transport quic` on loopback UDP.
+//! End-to-end tests for `tatamid observe --transport quic` and
+//! `tatami handshake --transport quic` on loopback UDP.
 //!
 //! Compiled only with `tcp,quic-diag`, which is when the binaries exist
 //! with QUIC support.
@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tatami_ssh::quic_diag::server::SCHEMA_VERSION;
 
-const SERVER: &str = env!("CARGO_BIN_EXE_tatami-server");
-const CLIENT: &str = env!("CARGO_BIN_EXE_tatami-client");
+const SERVER: &str = env!("CARGO_BIN_EXE_tatamid");
+const CLIENT: &str = env!("CARGO_BIN_EXE_tatami");
 const ALPN: &str = "tatami-diag/0";
 
 fn temp_dir(tag: &str) -> PathBuf {

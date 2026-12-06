@@ -16,6 +16,9 @@ callers can keep the protected connection at `SERVICE_ACCEPT`. The diagnostic
 CLI still closes. Next is a second key exchange on that live connection;
 no on-wire rekey, user login or SSH-over-QUIC service is claimed.
 
+The round summaries retain the executable names used at the time. For current
+`tatami` (client) and `tatamid` (server) commands, see the [README](../README.md).
+
 | Area | State | Where |
 |---|---|---|
 | Bounded SSH primitives, name lists | Implemented, allocation-free | `tatami_ssh_wire::{primitives,namelist}` |

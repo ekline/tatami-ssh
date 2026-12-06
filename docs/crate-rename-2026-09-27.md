@@ -22,14 +22,16 @@ Manifests, lockfiles, feature forwarding, imports, scripts, examples and
 current crate documentation use the new names. Existing historical draft
 sketches of superseded, unimplemented packages remain historical sketches.
 
-`tatami-client` and `tatami-server` executable names are unchanged, as are
-protocol banners, ALPN values, exporter labels, branding and repository URL.
+The package rename did not change the `tatami-client` and `tatami-server`
+executable names, protocol banners, ALPN values, exporter labels, branding
+or repository URL.
 All packages remain unpublished (`publish = false`). No third-party package
 version, source or checksum changed in any of the three lockfiles.
 The crates.io API returned 404 for all nine new names during this review;
 this is an availability check, not a reservation or publication.
 
-Example:
+Help command at the time of the package rename (see the [README](../README.md)
+for current `tatami` and `tatamid` commands):
 
 ```sh
 cargo run -p tatami_ssh --features std,tcp,kex --bin tatami-client -- --help

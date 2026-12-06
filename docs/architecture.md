@@ -18,7 +18,7 @@ documentation-only.
 | Allocation permitted, no OS | `tatami_ssh_keys`, `tatami_ssh_auth`, `tatami_ssh_connection` | Always `no_std` with `alloc`; no `std` feature. `tatami_ssh_keys/ed25519` adds pure-Rust verification, fingerprints, strict SPKI conversion and SSHFP values; `known-hosts` (parser/policy over bytes) and `openssh-key` (private-key decoding from bytes) stay `no_std` and do no I/O. |
 | Portable binding state with optional host integration | `tatami_ssh_tcp`, `tatami_ssh_quic` | Always `no_std` with `alloc`; `std` exposes `io` modules. `tatami_ssh_tcp/kex` is **portable `no_std` crypto** (pure Rust, entropy injected via `rand_core`; `getrandom` only under `std`). |
 | Host-only backend | `tatami_ssh_quic/quinn-backend` | Enables `std`; pulls `quinn-proto`, `rustls`, `ring` (C/assembly), `rcgen`. Never present in default, `tcp`-only or portable builds (`check-workspace.sh` verifies both directions). |
-| Application composition | `tatami_ssh` | Portable `client`/`server` modules; `std` exposes `host::{environment,files,process,pty}` (`files`: bounded reads of explicitly named files, owner-only private keys on Unix) and, with `kex` or `quic-diag`, `trust` (pin or `known_hosts` selection); `kex` = `tcp` + portable crypto + `known-hosts`; `quic-diag` = `std` + `quic` + backend + `known-hosts` + `openssh-key`, adding `--transport quic` to the `tatami-client`/`tatami-server` binaries (W-35). |
+| Application composition | `tatami_ssh` | Portable `client`/`server` modules; `std` exposes `host::{environment,files,process,pty}` (`files`: bounded reads of explicitly named files, owner-only private keys on Unix) and, with `kex` or `quic-diag`, `trust` (pin or `known_hosts` selection); `kex` = `tcp` + portable crypto + `known-hosts`; `quic-diag` = `std` + `quic` + backend + `known-hosts` + `openssh-key`, adding `--transport quic` to the `tatami`/`tatamid` binaries (W-35). |
 
 `alloc` provides owned collections without requiring `std`. A final application
 that uses them needs an allocator; the libraries do not install one. Passing a
@@ -89,16 +89,16 @@ no-allocation mode for them.
 | `tcp` | TCP | None |
 | `quic` | QUIC | None |
 | `tcp,quic` | TCP and QUIC | None |
-| `std,tcp` | TCP with `std` | Facade and TCP; `tatami-client probe`, `tatami-server observe` |
+| `std,tcp` | TCP with `std` | Facade and TCP; `tatami probe`, `tatamid observe` |
 | `std,quic` | QUIC with `std` | Facade and QUIC (no backend) |
 | `std,tcp,quic` | Both with `std` | Facade and both bindings |
 | `kex` (implies `tcp`) | TCP + `tatami_ssh_tcp/kex` + `tatami_ssh_keys/{ed25519,known-hosts}` | None; portable — `check-workspace.sh` checks it on `thumbv7em-none-eabi` (required in CI) and that it pulls no `ssh-key`/`rustls`/`ring` |
-| `std,tcp,kex` | as above with `std` | `tatami-client handshake` (pin or `--known-hosts`) |
+| `std,tcp,kex` | as above with `std` | `tatami handshake` (pin or `--known-hosts`) |
 | `quic-diag` (implies `std,quic`) | QUIC + `tatami_ssh_quic/quinn-backend` + `tatami_ssh_keys/{known-hosts,openssh-key}` | `tatami_ssh::quic_diag` (no binaries without `tcp`) |
-| `std,tcp,quic-diag` | TCP with `std` + QUIC backend | `tatami-client probe`, `tatami-client handshake --transport quic`, `tatami-server observe [--transport quic]` |
+| `std,tcp,quic-diag` | TCP with `std` + QUIC backend | `tatami probe`, `tatami handshake --transport quic`, `tatamid observe [--transport quic]` |
 | `std,tcp,kex,quic-diag` | everything above | every command of both binaries (W-35) |
 | `+openssh-hashed-hosts` (with any of the above) | + `tatami_ssh_keys/openssh-hashed-hosts` → `tatami_ssh_openssh_compat` (`hmac`, `sha1`) | none; `--known-hosts` accepts hashed `\|1\|` names instead of refusing them as `unsupported_configuration`. Not part of `kex` or `quic-diag` (W-42) |
-| `+rsa`, `+ecdsa-p256` (imply `std,kex`) | + `tatami_ssh_keys/{rsa,ecdsa-p256}`, `tatami_ssh_quic/{rsa,ecdsa-p256}` with `quic-diag`, and `ring` for `host::signature` | `tatami-client handshake` offers and verifies `rsa-sha2-512`/`rsa-sha2-256`/`ecdsa-sha2-nistp256` (`--host-key-algorithms` forces a list); `tatami-server observe --transport quic --host-key` accepts RSA / P-256 OpenSSH keys (W-43) |
+| `+rsa`, `+ecdsa-p256` (imply `std,kex`) | + `tatami_ssh_keys/{rsa,ecdsa-p256}`, `tatami_ssh_quic/{rsa,ecdsa-p256}` with `quic-diag`, and `ring` for `host::signature` | `tatami handshake` offers and verifies `rsa-sha2-512`/`rsa-sha2-256`/`ecdsa-sha2-nistp256` (`--host-key-algorithms` forces a list); `tatamid observe --transport quic --host-key` accepts RSA / P-256 OpenSSH keys (W-43) |
 
 Weak dependency feature forwarding (`tatami_ssh_tcp?/std`, `tatami_ssh_quic?/std`) ensures
 that `std` does not itself select a transport. Cargo features are additive and
@@ -143,8 +143,7 @@ locally; CI installs it and requires the step.
 | `crates/tatami_ssh/src/quic_diag/` (`quic-diag`) | Options, JSON Lines encoder and text reports for `--transport quic`; `--host-key` loading and SSH trust reporting (rounds 4–5) |
 | `crates/tatami_ssh/src/trust.rs` (`std` + `kex` or `quic-diag`) | `TrustConfig::{Pin, KnownHostsFile}`; `prepare(host, port)` reads the file and binds the lookup name before connecting; `TrustConfigError` (round 5, W-41) |
 | `crates/tatami_ssh/src/host/files.rs` (`std`) | Bounded reads on the opened handle; private keys: Unix owner-only check, zeroizing buffer (round 5) |
-| `crates/tatami_ssh/tests/host_identity.rs` | Real `sshd` + `tatami-server --host-key` on one TCP/UDP port number, one `known_hosts` entry; skips without OpenSSH unless `TATAMI_REQUIRE_OPENSSH=1` (CI) (round 5) |
-| `crates/tatami_ssh/src/bin/tatami-{server,client}.rs` | `observe` and `probe`/`handshake` executables; `--transport quic` with `quic-diag` (W-35) |
+| `crates/tatami_ssh/tests/host_identity.rs` | Real `sshd` + the QUIC observer with `--host-key` on one TCP/UDP port number, one `known_hosts` entry; skips without OpenSSH unless `TATAMI_REQUIRE_OPENSSH=1` (CI) (round 5) |
 | `scripts/openssh-fixture.sh` | Reproducible loopback `sshd` with an ephemeral Ed25519 key; prints the pin and the exact handshake command (round 4) |
 | `docs/crypto-provider-audit.md` | Provider versions, features, MSRV, `no_std` evidence, MAC-list policy, QUIC backend constraints (round 4) |
 | `crates/tatami_ssh_tcp/src/io/seam.rs` | Internal `Conn`/`Clock` seam with a scripted connection and virtual clock for deterministic adapter tests (`std`, `pub(crate)`) |
@@ -160,7 +159,7 @@ locally; CI installs it and requires the step.
 | `crates/tatami_ssh/src/server.rs` | `server::observe`: listener options, JSON Lines encoder, RFC 3339 time (`std,tcp`) |
 | `crates/tatami_ssh/src/json.rs` | Small RFC 8259 serializer used for JSON Lines |
 | `crates/tatami_ssh/src/text.rs` | Escaping of untrusted bytes for terminal display (not JSON) |
-| `crates/tatami_ssh/src/bin/` | `tatami-client` (`probe`; `handshake` with `kex`) and `tatami-server` executables (`std,tcp`) |
+| `crates/tatami_ssh/src/bin/` | `tatami probe` and `tatamid observe` (`std,tcp`); `tatami handshake` on TCP with `kex`; `--transport quic` for `handshake` and `observe` with `quic-diag` (W-35) |
 | `crates/tatami_ssh/tests/` | End-to-end binary tests; JSON validated with `serde_json` (dev-dependency only) |
 | `docs/specification-inventory.md` | Which specifications touch which layer, and their status |
 | `docs/quic-observer-readiness.md` | QUIC handshake observer: backend decision, implementation corrections, what remains for an SSH-over-QUIC observer |

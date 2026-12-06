@@ -7,7 +7,11 @@ Rust-based SSH experiment
 
 Cargo packages and Rust imports use the `tatami_ssh` prefix: the facade is
 `tatami_ssh`, with libraries such as `tatami_ssh_wire` and `tatami_ssh_keys`.
-The executables are `tatami-client` and `tatami-server`.
+The executables are `tatami` (client) and `tatamid` (server).
+
+**CLI migration:** Update scripts to use `tatami` instead of `tatami-client` and
+`tatamid` instead of `tatami-server`, including in Cargo `--bin` arguments.
+The old names are not aliases.
 
 Genuine SSH over TCP, with QUIC explored as an alternate transport binding.
 All libraries are `no_std`; see `docs/architecture.md` for the package layout,
@@ -21,24 +25,24 @@ Round 6 established shared server identity over SSH/TCP and QUIC/TLS. The
 [staged hybrid KEX profile](docs/decisions.md#w-45--hybrid-tcp-client-kex-2026-12-05)
 changes only the TCP client's initial key exchange. Neither diagnostic logs in a user or runs a command.
 
-- **`tatami-client probe`** — connects to an SSH server, sends a client
+- **`tatami probe`** — connects to an SSH server, sends a client
   identification, and reports the server's identification and its initial
   `KEXINIT` proposal. It does **not** send a client `KEXINIT`, perform key
   exchange, obtain a host key, or authenticate. The output describes what the
   server *advertised*, not what was negotiated.
-- **`tatami-server observe`** — a TCP diagnostic listener. It sends
+- **`tatamid observe`** — a TCP diagnostic listener. It sends
   `SSH-2.0-tatami_observer_0.1.0`, records each connecting client's
   identification and initial `KEXINIT` proposal as JSON Lines, and closes.
   It sends **no** server `KEXINIT`, has no host key, and authenticates nobody.
   It observes early peer offers; it is **not an SSH service**.
-- **`tatami-client handshake`** (feature `kex`) — the active SSH/TCP client.
+- **`tatami handshake`** (feature `kex`) — the active SSH/TCP client.
   Its profile prefers `mlkem768x25519-sha256` ([RFC 10042 §2.3.3](https://www.rfc-editor.org/rfc/rfc10042.html#section-2.3.3))
   and can negotiate `curve25519-sha256` with a classical peer. It verifies
   the host signature (Ed25519, optionally RSA/SHA-2 or ECDSA P-256) and checks
   a fingerprint pin or explicitly named `known_hosts` file before `NEWKEYS`.
   The CLI requests `ssh-userauth` under `aes128-gcm@openssh.com`, then
   disconnects after `SERVICE_ACCEPT`. It never authenticates a user or rekeys.
-- **`tatami-server observe --transport quic` / `tatami-client handshake
+- **`tatamid observe --transport quic` / `tatami handshake
   --transport quic`** (feature `quic-diag`) — a QUIC v1 + TLS 1.3
   **handshake observer experiment** on `quinn-proto` + `rustls`, built into
   the same two binaries. It completes and reports handshakes; it carries
@@ -69,13 +73,13 @@ framing, control stream and session binding are open).
 ## Running the probe
 
 ```sh
-cargo run -p tatami_ssh --features std,tcp --bin tatami-client -- \
+cargo run -p tatami_ssh --features std,tcp --bin tatami -- \
   probe ssh.example.net --port 22
 
-cargo run -p tatami_ssh --features std,tcp --bin tatami-client -- \
+cargo run -p tatami_ssh --features std,tcp --bin tatami -- \
   probe 2001:db8::10 --port 2222 --connect-timeout 5s --read-timeout 5s
 
-cargo run -p tatami_ssh --features std,tcp --bin tatami-client -- --help
+cargo run -p tatami_ssh --features std,tcp --bin tatami -- --help
 ```
 
 Host and port are separate so IPv6 literals need no brackets. Exit status is
@@ -101,16 +105,16 @@ non-methods, `[preauth]` close in sshd's log.
 
 ```sh
 # Local diagnostic, finite duration and connection count.
-cargo run -p tatami_ssh --features std,tcp --bin tatami-server -- \
+cargo run -p tatami_ssh --features std,tcp --bin tatamid -- \
   observe --listen 127.0.0.1:2222 --timeout 5s \
   --max-concurrent 32 --max-connections 100 --run-for 10m --format jsonl
 
 # IPv6 banner-only observation.
-cargo run -p tatami_ssh --features std,tcp --bin tatami-server -- \
+cargo run -p tatami_ssh --features std,tcp --bin tatamid -- \
   observe --listen '[::1]:2222' --banner-only --run-for 1m --format jsonl
 
 # Explicit public bind, for you to run on the intended host.
-cargo run -p tatami_ssh --features std,tcp --bin tatami-server -- \
+cargo run -p tatami_ssh --features std,tcp --bin tatamid -- \
   observe --listen 0.0.0.0:2222 --format jsonl > observations.jsonl
 ```
 
@@ -144,7 +148,7 @@ Exit status: 0 clean finite/requested stop; 1 listener/output/runtime failure;
 
 Because no server `KEXINIT` is sent, a client that waits for it will end with
 `outcome: timeout` after the connection deadline, with its identification
-recorded. `tatami-client probe` against the observer produces exactly that
+recorded. `tatami probe` against the observer produces exactly that
 partial exchange on both sides (tested). OpenSSH sends its `KEXINIT` right
 after its identification, so it is fully observed.
 
@@ -166,7 +170,7 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 #   256 SHA256:<43 base64 characters> comment (ED25519)
 
 # On the client, with the SHA256: value printed above.
-cargo run -p tatami_ssh --features std,tcp,kex --bin tatami-client -- \
+cargo run -p tatami_ssh --features std,tcp,kex --bin tatami -- \
   handshake ssh.example.net --port 22 \
   --host-key-sha256 'SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8'
 
@@ -257,22 +261,21 @@ on sshd's. No authentication attempt appears in any log.
 ```sh
 # Server: generates a self-signed Ed25519 test identity into DIR on first run
 # and prints its certificate SHA-256 to stderr.
-cargo run -p tatami_ssh --features std,tcp,quic-diag --bin tatami-server -- \
+cargo run -p tatami_ssh --features std,tcp,quic-diag --bin tatamid -- \
   observe --transport quic --listen 127.0.0.1:4433 --alpn tatami-diag/0 \
   --identity-dir target/quic-identity --generate-identity \
   [--require-validation] [--timeout 5s] [--max-connections N] [--run-for 10m]
 
 # Client: pins that certificate fingerprint (not an SSH host-key fingerprint).
-cargo run -p tatami_ssh --features std,tcp,quic-diag --bin tatami-client -- \
+cargo run -p tatami_ssh --features std,tcp,quic-diag --bin tatami -- \
   handshake 127.0.0.1 --transport quic --port 4433 --server-name localhost \
   --alpn tatami-diag/0 --cert-sha256 'SHA256:…' --exporter-probe [--json]
 ```
 
-QUIC is a mode of the ordinary `tatami-client` and `tatami-server`
-binaries, not a separate program. `--transport` defaults to `tcp`, so
-existing TCP command lines are unchanged. Each transport accepts only its
-own options (for example `--alpn` is rejected without `--transport quic`,
-`--banner-only` with it) and keeps its own defaults (QUIC: UDP port 4433,
+QUIC is a mode of `tatami` and `tatamid`, not a separate program.
+`--transport` defaults to `tcp`. Each transport accepts only its own options
+(for example `--alpn` is rejected without `--transport quic`, `--banner-only`
+with it) and keeps its own defaults (QUIC: UDP port 4433,
 5 s handshake deadline). A build without `quic-diag` reports
 `--transport quic` as a usage error (exit 2), just as a build without `kex`
 does for the TCP handshake. Build with `--features std,tcp,kex,quic-diag`
@@ -301,16 +304,16 @@ entry (round 5). Build with `--features std,tcp,kex,quic-diag`:
 
 ```sh
 # QUIC: the key sshd uses on TCP, presented as an RFC 7250 raw public key.
-cargo run -p tatami_ssh --features std,tcp,kex,quic-diag --bin tatami-server -- \
+cargo run -p tatami_ssh --features std,tcp,kex,quic-diag --bin tatamid -- \
   observe --transport quic --listen 127.0.0.1:2222 \
   --alpn tatami-diag/0 --host-key /path/to/ssh_host_ed25519_key
 
 # TCP (sshd on 127.0.0.1:2222) and QUIC (UDP 2222) under the same entry.
-cargo run -p tatami_ssh --features std,tcp,kex,quic-diag --bin tatami-client -- \
+cargo run -p tatami_ssh --features std,tcp,kex,quic-diag --bin tatami -- \
   handshake 127.0.0.1 --transport tcp --port 2222 \
   --known-hosts /path/to/fixture_known_hosts
 
-cargo run -p tatami_ssh --features std,tcp,kex,quic-diag --bin tatami-client -- \
+cargo run -p tatami_ssh --features std,tcp,kex,quic-diag --bin tatami -- \
   handshake 127.0.0.1 --transport quic --port 2222 \
   --alpn tatami-diag/0 --known-hosts /path/to/fixture_known_hosts
 ```
@@ -329,7 +332,7 @@ cargo run -p tatami_ssh --features std,tcp,kex,quic-diag --bin tatami-client -- 
   for RSA (`rsa-sha2-512` / `rsa-sha2-256`; 2048, 3072 or 4096 bits and
   `e >= 65537` for QUIC signing, 2048–8192 bits for TCP verification) and
   ECDSA P-256 host keys, with SSHFP
-  algorithms 1 and 3. `tatami-client handshake --host-key-algorithms LIST`
+  algorithms 1 and 3. `tatami handshake --host-key-algorithms LIST`
   forces the TCP host-key algorithm list; `ssh-rsa` (RSA/SHA-1) is never
   offered or accepted. RSA and P-256 signatures are checked by `ring`, the
   provider rustls already uses; the portable crates stay free of C/asm
@@ -370,8 +373,8 @@ authenticated, and the QUIC report says `ssh_session: false`. Tatami has no
 TCP SSH server; OpenSSH is the TCP side.
 
 Observed during development (`crates/tatami_ssh/tests/host_identity.rs`, real
-`sshd` and `tatami-server --host-key` on the same TCP/UDP port number, one
-entry; skips when `/usr/sbin/sshd` or `ssh-keygen` is absent, fails instead
+`sshd` and the QUIC observer with `--host-key` on the same TCP/UDP port number,
+one entry; skips when `/usr/sbin/sshd` or `ssh-keygen` is absent, fails instead
 with `TATAMI_REQUIRE_OPENSSH=1`) against
 `OpenSSH_10.2p1`: both transports report the fingerprint `ssh-keygen -lf`
 prints and the SSHFP value `ssh-keygen -r` prints; changed key, unknown host,

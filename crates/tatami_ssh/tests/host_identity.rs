@@ -1,10 +1,10 @@
 //! One host identity across TCP and QUIC (round 5 acceptance).
 //!
 //! An ephemeral Ed25519 host key from the installed `ssh-keygen` is served
-//! by a real OpenSSH `sshd` on TCP port P and by `tatami-server observe
+//! by a real OpenSSH `sshd` on TCP port P and by `tatamid observe
 //! --transport quic --host-key` on UDP port P (the same number, so one
 //! `known_hosts` entry `[127.0.0.1]:P` covers both, as UDP 22 and TCP 22
-//! would). Both `tatami-client handshake` transports must accept it under
+//! would). Both `tatami handshake` transports must accept it under
 //! that one entry and report the fingerprint `ssh-keygen -lf` prints, and
 //! must refuse it for a changed key, unknown host, wrong port, negation,
 //! revocation (before and after the positive line), a replaced server key
@@ -42,8 +42,8 @@ use std::time::{Duration, Instant};
 use base64ct::{Base64, Encoding as _};
 use serde_json::Value;
 
-const CLIENT: &str = env!("CARGO_BIN_EXE_tatami-client");
-const SERVER: &str = env!("CARGO_BIN_EXE_tatami-server");
+const CLIENT: &str = env!("CARGO_BIN_EXE_tatami");
+const SERVER: &str = env!("CARGO_BIN_EXE_tatamid");
 const SSHD: &str = "/usr/sbin/sshd";
 const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
 const ALPN: &str = "tatami-diag/0";
@@ -150,7 +150,7 @@ fn keygen_sshfp(key: &Key) -> String {
 /// Captured sshd stderr lines.
 type Log = Arc<Mutex<Vec<String>>>;
 
-/// A `sshd` on TCP and a `tatami-server` QUIC observer on UDP, same port,
+/// A `sshd` on TCP and a `tatamid` QUIC observer on UDP, same port,
 /// same host key.
 struct Pair {
     port: u16,
@@ -285,7 +285,7 @@ fn start_quic(args: &[&str], port: u16) -> Result<(Child, Value), String> {
     let mut first = String::new();
     if stdout.read_line(&mut first).unwrap_or(0) == 0 {
         let st = child.wait().unwrap();
-        return Err(format!("tatami-server exited before listening ({st})"));
+        return Err(format!("tatamid exited before listening ({st})"));
     }
     // Keep draining so the server never blocks on a full pipe.
     thread::spawn(move || for _ in stdout.lines() {});

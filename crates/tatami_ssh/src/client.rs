@@ -27,7 +27,7 @@ pub mod probe {
     //! TCP initial-offer probe: options, structured report and text output.
     //!
     //! [`run`] returns data; it prints nothing. [`Report::write_text`]
-    //! renders the human-readable form used by `tatami-client probe`.
+    //! renders the human-readable form used by `tatami probe`.
 
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -478,7 +478,7 @@ pub mod handshake {
     //! pin or an explicit `known_hosts` file bound to the lookup name),
     //! connects, drives `tatami_ssh_tcp::io::handshake::run_handshake` with it
     //! and returns a [`Report`]; it prints nothing. [`Report::write_text`] renders the
-    //! human-readable form used by `tatami-client handshake` and
+    //! human-readable form used by `tatami handshake` and
     //! [`Report::to_json`] the machine-readable one (`--json`). Every
     //! peer-supplied byte string is escaped in the text form and rendered as
     //! lossy UTF-8 (plus bounded hex where fidelity matters) in JSON. Neither

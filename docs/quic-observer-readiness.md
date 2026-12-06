@@ -2,8 +2,8 @@
 
 Status through round 6. Observer **(a)** below — the TLS/QUIC handshake
 observer — is **implemented** as `tatami_ssh_quic::diag` behind the
-`quinn-backend` feature (W-31), exposed as `tatami-server observe
---transport quic` and `tatami-client handshake --transport quic` behind the
+`quinn-backend` feature (W-31). The current commands are `tatamid observe
+--transport quic` and `tatami handshake --transport quic` behind the
 facade feature `quic-diag` (W-35; originally separate `tatami-quic-*`
 binaries). Observer **(b)** — the SSH-over-QUIC observer — is **not
 started**; every mapping question it depends on remains open (P-03–P-05,
@@ -35,7 +35,7 @@ SSH payloads (W-44).
 | No SSH byte on the wire: every captured datagram checked for `SSH-` | `tests/inmem_handshake.rs::assert_no_ssh_bytes` |
 | 0-RTT never attempted (`zero_rtt_attempted: false` both ends) | `tests/inmem_handshake.rs` |
 | (Round 5) SSH host key as raw public key: SSH-blob pin and `known_hosts` succeed; wrong pin, changed key, revoked key, a port-22 entry for UDP 4433 and negated entries fail; a certificate peer is refused by SSH trust; an X.509 client is refused by a host-key server; a host key cannot be presented as a certificate; a trusted key with a foreign `CertificateVerify` signature fails | `tatami_ssh_quic/tests/host_key.rs` (in-memory) |
-| (Round 5) Same key served by OpenSSH `sshd` on TCP port P and `tatami-server --host-key` on UDP port P; one `known_hosts` entry accepts both; same fingerprint as `ssh-keygen -lf`; SSHFP from the QUIC raw key equals the TCP one and `ssh-keygen -r` | `tatami_ssh/tests/host_identity.rs` (passed locally with `OpenSSH_10.2p1`; skips without OpenSSH except under `TATAMI_REQUIRE_OPENSSH=1`, which CI sets) |
+| (Round 5) Same key served by OpenSSH `sshd` on TCP port P and the QUIC observer with `--host-key` on UDP port P; one `known_hosts` entry accepts both; same fingerprint as `ssh-keygen -lf`; SSHFP from the QUIC raw key equals the TCP one and `ssh-keygen -r` | `tatami_ssh/tests/host_identity.rs` (passed locally with `OpenSSH_10.2p1`; skips without OpenSSH except under `TATAMI_REQUIRE_OPENSSH=1`, which CI sets) |
 
 Round 6 tests also cover RSA and P-256 (`tatami_ssh_quic/tests/host_key_types.rs`,
 `tatami_ssh/tests/host_identity.rs`); see the [CI evidence](../README.md#checks).
@@ -181,7 +181,7 @@ migration.
 | Interoperability partner other than Tatami itself | — | none |
 
 Until these have recorded proposals in the checkpoint, no SSH byte is sent
-over QUIC and no SSH-over-QUIC mode exists on `tatami-client`/`tatami-server`.
+over QUIC and no SSH-over-QUIC mode exists on `tatami` or `tatamid`.
 The `--transport quic` usage text states that it is not an SSH client or
 service (W-16 spirit: a stub must never look like a running service; the
 separate `tatami-quic-*` binaries were removed by W-35).

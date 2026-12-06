@@ -1,4 +1,4 @@
-//! End-to-end tests for `tatami-client handshake`.
+//! End-to-end tests for `tatami handshake`.
 //!
 //! Compiled only with `std,tcp,kex`, which is when the command exists. Usage
 //! errors and the connect-refused case need nothing external. The
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const CLIENT: &str = env!("CARGO_BIN_EXE_tatami-client");
+const CLIENT: &str = env!("CARGO_BIN_EXE_tatami");
 const SSHD: &str = "/usr/sbin/sshd";
 const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
 const HYBRID_KEX: &str = "mlkem768x25519-sha256";
@@ -313,7 +313,7 @@ impl Sshd {
             .expect("sshd offers a supported KEX")
     }
 
-    /// Runs `tatami-client handshake` against this daemon.
+    /// Runs `tatami handshake` against this daemon.
     fn handshake(&self, pin: &str, extra: &[&str]) -> Output {
         let port = self.port();
         let mut args = vec![
@@ -378,7 +378,7 @@ fn help_documents_the_handshake_command() {
     let o = client(&["--help"]);
     assert_eq!(code(&o), 0);
     let out = stdout(&o);
-    assert!(out.contains("tatami-client handshake HOST"));
+    assert!(out.contains("tatami handshake HOST"));
     assert!(out.contains("--host-key-sha256 'SHA256:...'"));
     assert!(out.contains("[--require-hybrid-kex]"));
     assert!(out.contains("prefer mlkem768x25519-sha256 for key exchange"));

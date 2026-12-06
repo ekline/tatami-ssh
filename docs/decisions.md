@@ -3,7 +3,8 @@
 Protocol and architecture decisions (C-xx, P-xx, AQ-xx, D-xxx) are recorded in
 `tatami-ssh-design-state-checkpoint.md` §1 and are not duplicated here. This
 file records decisions about the Cargo workspace itself. Dates are the date the
-decision was recorded.
+decision was recorded. CLI names in dated entries are historical; see the
+[README](../README.md) for current `tatami` and `tatamid` commands.
 
 | ID | Date | Decision | Rationale / consequence |
 |---|---|---|---|

@@ -304,8 +304,8 @@ before any cryptographic work. `ssh-rsa` (RSA/SHA-1) is not a
 `SignatureScheme` value, so it can be neither offered nor accepted; as a
 public-key blob name it stays legal. Client order: `ssh-ed25519`,
 `ecdsa-sha2-nistp256`, `rsa-sha2-512`, `rsa-sha2-256` (OpenSSH's order for
-these), overridable with `HandshakeConfig::host_key_algorithms` /
-`tatami-client handshake --host-key-algorithms`.
+these), overridable with `HandshakeConfig::host_key_algorithms` (current CLI:
+`tatami handshake --host-key-algorithms LIST`).
 
 **RUSTSEC-2023-0071 (`rsa` crate, Marvin timing attack, no patched
 version).** Not applicable: the `rsa` crate is not a dependency (the facade

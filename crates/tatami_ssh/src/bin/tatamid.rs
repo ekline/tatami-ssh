@@ -1,4 +1,4 @@
-//! `tatami-server`: thin command-line entry point over `tatami_ssh::server`.
+//! `tatamid`: thin command-line entry point over `tatami_ssh::server`.
 //!
 //! The only command is `observe`. With `--transport tcp` (the default) it is
 //! a TCP diagnostic listener that records what connecting clients send up
@@ -25,24 +25,22 @@ use tatami_ssh::quic_diag::server as quic_server;
 use tatami_ssh::server::observe::{Options, prepare};
 use tatami_ssh::tcp::io::StopReason;
 
-const NAME: &str = "tatami-server";
+const NAME: &str = env!("CARGO_BIN_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
 Usage:
-  tatami-server observe [--listen ADDR] [--timeout DURATION]
-                        [--max-concurrent N] [--max-connections N]
-                        [--run-for DURATION] [--banner-only] [--format jsonl]
-  tatami-server observe --transport quic --alpn PROTO
-                        (--host-key FILE | --identity-dir DIR
-                         [--generate-identity])
-                        [--listen ADDR]
-                        [--require-validation] [--timeout DURATION]
-                        [--max-concurrent N] [--max-connections N]
-                        [--run-for DURATION] [--format jsonl]
-  tatami-server observe --help
-  tatami-server --help
-  tatami-server --version
+  tatamid observe [--listen ADDR] [--timeout DURATION]
+                  [--max-concurrent N] [--max-connections N]
+                  [--run-for DURATION] [--banner-only] [--format jsonl]
+  tatamid observe --transport quic --alpn PROTO
+                  (--host-key FILE | --identity-dir DIR [--generate-identity])
+                  [--listen ADDR] [--require-validation] [--timeout DURATION]
+                  [--max-concurrent N] [--max-connections N]
+                  [--run-for DURATION] [--format jsonl]
+  tatamid observe --help
+  tatamid --help
+  tatamid --version
 
 Commands:
   observe   With --transport tcp (the default): listen for TCP connections,

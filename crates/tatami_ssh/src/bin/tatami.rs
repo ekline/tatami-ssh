@@ -1,4 +1,4 @@
-//! `tatami-client`: thin command-line entry point over `tatami_ssh::client`.
+//! `tatami`: thin command-line entry point over `tatami_ssh::client`.
 //!
 //! Exit status: 0 for a complete requested observation or handshake, 1 for
 //! an incomplete observation, an incomplete or failed handshake (including
@@ -24,25 +24,25 @@ use tatami_ssh::quic_diag::client as quic_client;
 #[cfg(feature = "kex")]
 use tatami_ssh::tcp::negotiate::KexPolicy;
 
-const NAME: &str = "tatami-client";
+const NAME: &str = env!("CARGO_BIN_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
 Usage:
-  tatami-client probe HOST [--port PORT] [--connect-timeout DURATION]
-                           [--read-timeout DURATION]
-  tatami-client handshake HOST (--host-key-sha256 'SHA256:...' |
-                           --known-hosts FILE) [--transport tcp] [--port PORT]
-                           [--connect-timeout DURATION] [--timeout DURATION]
-                           [--host-key-algorithms LIST] [--require-hybrid-kex]
-                           [--no-ext-info] [--no-strict-kex] [--json]
-  tatami-client handshake HOST --transport quic --alpn PROTO
-                           (--host-key-sha256 'SHA256:...' | --known-hosts FILE
-                            | --cert-sha256 FINGERPRINT | --root-cert FILE)
-                           [--port PORT] [--server-name NAME]
-                           [--exporter-probe] [--timeout DURATION] [--json]
-  tatami-client --help
-  tatami-client --version
+  tatami probe HOST [--port PORT] [--connect-timeout DURATION]
+                    [--read-timeout DURATION]
+  tatami handshake HOST (--host-key-sha256 'SHA256:...' | --known-hosts FILE)
+                        [--transport tcp] [--port PORT]
+                        [--connect-timeout DURATION] [--timeout DURATION]
+                        [--host-key-algorithms LIST] [--require-hybrid-kex]
+                        [--no-ext-info] [--no-strict-kex] [--json]
+  tatami handshake HOST --transport quic --alpn PROTO
+                        (--host-key-sha256 'SHA256:...' | --known-hosts FILE
+                         | --cert-sha256 FINGERPRINT | --root-cert FILE)
+                        [--port PORT] [--server-name NAME]
+                        [--exporter-probe] [--timeout DURATION] [--json]
+  tatami --help
+  tatami --version
 
 Commands:
   probe       Connect to HOST:PORT over TCP, send a client identification,
@@ -132,7 +132,7 @@ Options (handshake --transport quic):
   --cert-sha256 FP           Accept only the server certificate whose DER
                              hashes to FP ('SHA256:' + 43 unpadded base64
                              chars, as printed by
-                             `tatami-server observe --transport quic`). FP is
+                             `tatamid observe --transport quic`). FP is
                              a certificate fingerprint,
                              not an SSH host-key fingerprint. The TLS
                              signature is still verified.
