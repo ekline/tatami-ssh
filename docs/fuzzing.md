@@ -1,11 +1,10 @@
 # Fuzzing
 
-Status through round 6: 21 targets. Coverage-guided libFuzzer harnesses exist for
-every implemented protocol surface, including (round 4) the KEX/service/
-EXT_INFO codecs, key and signature blobs, algorithm negotiation, AES-GCM
-packet protection and the complete client handshake state machine, and
-(round 5) strict SPKI conversion, `known_hosts` parsing/matching/decisions
-and the OpenSSH private-key validation adapter. Round 6 extended existing
+Through round 6, 21 coverage-guided libFuzzer targets exercised the protocol
+code. Round 4 covered the KEX/service/EXT_INFO codecs, key and signature
+blobs, negotiation, AES-GCM packets and the classical client handshake.
+Round 5 added strict SPKI conversion, `known_hosts` policy and OpenSSH
+private-key validation. Round 6 extended existing
 targets for RSA/P-256 rather than adding new targets. Nothing
 here fuzzes the upstream TLS/QUIC stack, authentication or SFTP (see
 [Future targets](#future-targets)); the QUIC diagnostic adapter is covered by
@@ -169,6 +168,26 @@ Entry points covered by these targets or by deterministic tests:
 | `tatami_ssh::server::observe::{Encoder, observation_record, summary_record, rfc3339}` | `observation_records` |
 | `tatami_ssh_tcp::io` drivers (probe and listener) | deterministic scripted I/O tests (below), loopback tests, CLI tests |
 | `tatami_ssh::client::probe::{run, Report::write_text}`, `server::observe::{prepare, run_jsonl}`, CLI parsing | `crates/tatami_ssh/tests/{cli,observe_cli}.rs` only (socket/process bound; not fuzzed) |
+
+### RFC 10042: negotiation is not agreement
+
+`tcp_negotiation` compares all three policies' offers and selections with its
+own RFC 4253 model; `handshake_report_json` distinguishes advertised names
+from `selected.kex`. Neither check establishes that an exchange completed.
+
+For `mlkem768x25519-sha256`, the `tcp_handshake` test peer reads the 1216-byte
+`C_INIT`, encapsulates to the client's ML-KEM-768 key, and builds the 1120-byte
+`S_REPLY`. It signs its own transcript and derives keys to check protected
+packets, using `string(K)` rather than the classical `mpint`. Cases include
+wrong-length shares, an all-zero X25519 result and a modified ciphertext:
+none permits a classical retry or `NEWKEYS`. Old inputs without a policy
+byte retain the classical oracle; all keys and encapsulation coins are synthetic.
+
+The harness shares `fips203` with the client: it is an independent SSH
+protocol oracle, not an independent implementation of ML-KEM. The fixed
+[OpenSSL and Python vectors](../crates/tatami_ssh_tcp/src/hybrid.rs) are a
+separate unit-test oracle. The campaign and coverage figures below predate
+hybrid KEX.
 
 ### Record-size policy (characterised, not assumed)
 

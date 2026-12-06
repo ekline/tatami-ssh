@@ -17,8 +17,9 @@ decisions. Protocol design state lives in
 
 ## Status
 
-Round 6 is complete. Tatami can verify the same server identity over SSH/TCP
-and QUIC/TLS. Neither diagnostic logs in a user or runs a command.
+Round 6 established shared server identity over SSH/TCP and QUIC/TLS. The
+[staged hybrid KEX profile](docs/decisions.md#w-45--hybrid-tcp-client-kex-2026-12-05)
+changes only the TCP client's initial key exchange. Neither diagnostic logs in a user or runs a command.
 
 - **`tatami-client probe`** — connects to an SSH server, sends a client
   identification, and reports the server's identification and its initial
@@ -30,15 +31,13 @@ and QUIC/TLS. Neither diagnostic logs in a user or runs a command.
   identification and initial `KEXINIT` proposal as JSON Lines, and closes.
   It sends **no** server `KEXINIT`, has no host key, and authenticates nobody.
   It observes early peer offers; it is **not an SSH service**.
-- **`tatami-client handshake`** (feature `kex`) — a genuine SSH transport
-  handshake against a real server: `curve25519-sha256` key exchange,
-  Ed25519 (optionally RSA/SHA-2 or ECDSA P-256) host-key verification, trust from an
-  operator-supplied fingerprint pin or an explicitly named `known_hosts`
-  file, `aes128-gcm@openssh.com` protected packets in both
-  directions, strict KEX, `EXT_INFO` receive, `SERVICE_REQUEST` /
-  `SERVICE_ACCEPT` for `ssh-userauth`, then a protected `DISCONNECT`. It
-  never authenticates a user and never rekeys. Verified against a local
-  `OpenSSH_10.2p1` sshd (see below).
+- **`tatami-client handshake`** (feature `kex`) — the active SSH/TCP client.
+  Its profile prefers `mlkem768x25519-sha256` ([RFC 10042 §2.3.3](https://www.rfc-editor.org/rfc/rfc10042.html#section-2.3.3))
+  and can negotiate `curve25519-sha256` with a classical peer. It verifies
+  the host signature (Ed25519, optionally RSA/SHA-2 or ECDSA P-256) and checks
+  a fingerprint pin or explicitly named `known_hosts` file before `NEWKEYS`.
+  The CLI requests `ssh-userauth` under `aes128-gcm@openssh.com`, then
+  disconnects after `SERVICE_ACCEPT`. It never authenticates a user or rekeys.
 - **`tatami-server observe --transport quic` / `tatami-client handshake
   --transport quic`** (feature `quic-diag`) — a QUIC v1 + TLS 1.3
   **handshake observer experiment** on `quinn-proto` + `rustls`, built into
@@ -172,7 +171,7 @@ cargo run -p tatami_ssh --features std,tcp,kex --bin tatami-client -- \
   --host-key-sha256 'SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8'
 
 # Options: [--connect-timeout 10s] [--timeout 10s] [--no-ext-info]
-#          [--no-strict-kex] [--json]
+#          [--no-strict-kex] [--require-hybrid-kex] [--json]
 ```
 
 Exactly one trust source is **required**: the pin, or `--known-hosts FILE`
@@ -192,19 +191,32 @@ also in `trust_error`) when no decision was made; the message is in `outcome`.
 `~/.ssh/known_hosts` is never read implicitly; there is no prompt and no
 enrollment (`docs/decisions.md` W-32, W-37).
 
-What it does: identification exchange, `KEXINIT` (offering
-`curve25519-sha256`, the enabled host-key algorithms, `aes128-gcm@openssh.com`,
-compression `none`, plus the
-`ext-info-c`, `kex-strict-c-v00@openssh.com` and `kex-strict-c` markers),
-`KEX_ECDH_INIT`/`REPLY`, verification of the negotiated signature over the
-exchange hash, host trust check, `NEWKEYS` both ways with sequence-number reset under strict KEX,
-protected `SERVICE_REQUEST("ssh-userauth")`, `EXT_INFO` receive
-(`server-sig-algs` recorded, nothing enabled), `SERVICE_ACCEPT`, protected
-`DISCONNECT` (`tatami diagnostic complete`). What it does **not** do: send
-`USERAUTH_REQUEST` (not even `none`; `user_authenticated` is always `false`),
-rekey (a server `KEXINIT` after `NEWKEYS` ends the run as
-`RekeyNotSupported` after a `DISCONNECT`), open channels, or negotiate any
-other algorithm (`docs/decisions.md` W-29, W-33).
+`HandshakeConfig::kex_policy` controls the real methods in the TCP client's `KEXINIT`:
+
+| Policy | Methods offered in client preference order |
+|---|---|
+| `KexPolicy::PreferHybrid` (default) | `mlkem768x25519-sha256`, then `curve25519-sha256`. The first one also offered by the server wins. |
+| `KexPolicy::RequireHybrid` (CLI: `--require-hybrid-kex`) | `mlkem768x25519-sha256` only. A classical-only peer fails negotiation before `NEWKEYS`. |
+| `KexPolicy::ClassicalOnly` (library only) | `curve25519-sha256` only, retaining the original KEX profile. |
+
+Fallback is a choice during negotiation, not a retry after a bad hybrid
+reply, signature or trust decision. In `--json`, `advertised.server.kex_algorithms` is the peer's
+list; `selected.kex` is the choice, not proof that the handshake completed.
+Hybrid here means **ML-KEM-768 plus X25519 for SSH key exchange only**: not
+the RFC's NIST-curve variants, SNTRUP, post-quantum signatures, or TLS/QUIC.
+
+The optional `ext-info-c`, `kex-strict-c-v00@openssh.com` and `kex-strict-c`
+markers follow the real methods; they cannot be selected for key exchange. For either
+method, the client verifies the host's signature over the exchange hash and
+checks trust before `NEWKEYS`. Packet protection remains `aes128-gcm@openssh.com`
+with `none` compression. When strict KEX is negotiated, `NEWKEYS` resets
+that direction's sequence number.
+The CLI requests `ssh-userauth`, can receive `EXT_INFO` (`server-sig-algs`
+recorded, nothing enabled), and sends a protected `DISCONNECT` after
+`SERVICE_ACCEPT`. It never sends `USERAUTH_REQUEST` (not even `none`), so
+`user_authenticated` is always `false`. It opens no channels and does not
+rekey: a server `KEXINIT` after `NEWKEYS` ends the diagnostic with
+`RekeyNotSupported`.
 
 Exit status: `0` only for `Completed`; `1` for any other outcome (untrusted
 host key, mismatched pin, unusable `known_hosts` file, negotiation failure,
@@ -212,21 +224,26 @@ protocol error, timeout, connection refused); `2` usage error. The text
 report or `--json` object goes to stdout, progress to stderr; no key
 material appears in either.
 
-A reproducible local fixture starts an ephemeral-key OpenSSH sshd on loopback
-and prints the exact pin and command:
+To try hybrid locally, use an `sshd` that supports the method (upstream
+[OpenSSH ≥9.9](https://www.openssh.com/txt/release-9.9)). The fixture starts
+it on loopback with an ephemeral Ed25519 host key and prints a pinned client
+command. Append `--require-hybrid-kex` to that command to rule out fallback.
 
 ```sh
-scripts/openssh-fixture.sh start [--port PORT] [--profile default|matching|mismatch]
+scripts/openssh-fixture.sh start --profile hybrid
 scripts/openssh-fixture.sh pin      # SHA256:… from ssh-keygen -lf on the fixture key
 scripts/openssh-fixture.sh status
 scripts/openssh-fixture.sh stop     # kills sshd, deletes the key
 ```
 
-Observed against `OpenSSH_10.2p1` during development
+`--profile hybrid` restricts the daemon to `mlkem768x25519-sha256` and fails
+to start if it is unsupported. Use `--profile matching` for classical-only
+KEX, `default` for the daemon's defaults, or `mismatch` for a cipher mismatch.
+`start` also accepts `--port PORT`.
+
+Historical observations with the **classical** profile against `OpenSSH_10.2p1`
 (`crates/tatami_ssh_tcp/tests/openssh_handshake.rs`,
-`crates/tatami_ssh/tests/handshake_cli.rs`; the tests skip when
-`/usr/sbin/sshd` is absent, unless `TATAMI_REQUIRE_OPENSSH=1` makes that a
-failure, as CI sets it): default sshd — `Completed`, strict KEX
+`crates/tatami_ssh/tests/handshake_cli.rs`): default sshd — `Completed`, strict KEX
 negotiated under `kex-strict-s-v00@openssh.com`, `EXT_INFO` with
 `server-sig-algs` received, sshd log `Received disconnect …: tatami
 diagnostic complete [preauth]`; wrong pin — `HostNotTrusted`, no `NEWKEYS`
@@ -384,10 +401,28 @@ reachable only through `tatami_ssh_openssh_compat` with
 `openssh-hashed-hosts`, docs and (when the `thumbv7em-none-eabi` target is installed) core/alloc-only
 builds, including `tatami_ssh_tcp --features kex` and `tatami_ssh_keys --features
 known-hosts,openssh-key` with no standard library. CI runs it on Rust 1.85.0
-and stable, with OpenSSH installed and `TATAMI_REQUIRE_OPENSSH=1` so the
-OpenSSH interoperability tests fail rather than skip.
+and stable with `TATAMI_REQUIRE_OPENSSH=1`: missing OpenSSH tools fail the
+classical interop gate. The TCP hybrid tests try the exact `KexAlgorithms`
+setting on the installed `sshd`, rather than trusting its banner or default
+list. Only cases needing hybrid can skip when the daemon rejects the method;
+older daemons still exercise fallback and `RequireHybrid` refusal. A separate
+CI job sets `TATAMI_REQUIRE_OPENSSH_HYBRID=1` so missing tools or missing
+hybrid support fail that job. To request the same check locally:
 
-**Round 6 validation (`d7bb394`):** [workspace CI](https://github.com/ekline/tatami-ssh/actions/runs/36355563768)
+```sh
+TATAMI_REQUIRE_OPENSSH_HYBRID=1 cargo test --locked -p tatami_ssh_tcp \
+  --features std,kex --test openssh_handshake
+```
+
+**Hybrid KEX validation (2026-12-05):** The Rust 1.100.0 host gate passed
+923 test executions across feature sets with both OpenSSH requirements set.
+Against `OpenSSH_10.6p1`, a hybrid-only server and pinned client reached
+protected `SERVICE_ACCEPT` and `DISCONNECT`; a classical-only server was
+refused with `RequireHybrid`, and a wrong pin stopped the client before
+`NEWKEYS`. On Rust 1.85.0, the portable TCP `kex` profile passed its 121
+library tests and `cargo check` for `thumbv7em-none-eabi` without `std`.
+
+**Round 6 validation (`d7bb394`, before hybrid KEX):** [workspace CI](https://github.com/ekline/tatami-ssh/actions/runs/36355563768)
 passed on stable and Rust 1.85.0, including required OpenSSH interop and
 `thumbv7em-none-eabi` builds. The local workspace gate passed 895 tests on
 each toolchain, with none failed or ignored. [Fuzz CI](https://github.com/ekline/tatami-ssh/actions/runs/36355563773)
@@ -396,11 +431,10 @@ this is separate from the shorter local runs without ASan.
 
 ## Fuzzing
 
-Twenty-one coverage-guided libFuzzer targets live in isolated workspaces under
-`fuzz/` and cover the implemented parsers, encoders and state machines
-(including negotiation, GCM packets, key blobs, the handshake, SPKI
-conversion, `known_hosts` and the private-key loader) with independent
-oracles. See `docs/fuzzing.md` for setup, commands, oracles,
+The 21 libFuzzer targets live in isolated workspaces under `fuzz/`. They
+check KEX negotiation, handshake transcripts and GCM packets, as well as key
+blobs, SPKI conversion, `known_hosts` and private-key loading. The [hybrid harness](docs/fuzzing.md#rfc-10042-negotiation-is-not-agreement)
+checks the SSH protocol, not the ML-KEM primitive in isolation. See `docs/fuzzing.md` for setup, commands, oracles,
 seeds, findings and CI policy. Quick start with rustup (`cargo-fuzz` is
 installed with **stable** and run under the pinned nightly, W-34):
 

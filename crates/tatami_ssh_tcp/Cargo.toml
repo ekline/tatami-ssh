@@ -13,11 +13,11 @@ default = []
 # Exposes the `io` module: OS socket and runtime adapters, plus OS entropy.
 # Portable binding state does not require this feature.
 std = ["dep:getrandom"]
-# Portable key exchange and packet protection for the first interoperability
-# profile (curve25519-sha256, ssh-ed25519, aes128-gcm@openssh.com). Pure
-# Rust, no_std + alloc. See docs/crypto-provider-audit.md.
+# Portable RFC 8731 and RFC 10042 key exchange and packet protection.
+# Pure Rust, no_std + alloc; only `std` enables OS entropy.
 kex = [
     "dep:x25519-dalek",
+    "dep:fips203",
     "dep:sha2",
     "dep:aes-gcm",
     "dep:rand_core",
@@ -32,7 +32,10 @@ tatami_ssh_keys = { workspace = true }
 tatami_ssh_auth = { workspace = true }
 tatami_ssh_connection = { workspace = true }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["zeroize", "static_secrets"], optional = true }
-sha2 = { version = "0.10.9", default-features = false, optional = true }
+fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-768"], optional = true }
+# The combiner and KDF hash secrets. 0.11 adds hash-state zeroization;
+# 0.11.0 is the last release supporting the workspace's Rust 1.85.
+sha2 = { version = "=0.11.0", default-features = false, features = ["zeroize"], optional = true }
 aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"], optional = true }
 rand_core = { version = "0.6.4", default-features = false, optional = true }
 zeroize = { version = "1.9.0", default-features = false, features = ["zeroize_derive"], optional = true }

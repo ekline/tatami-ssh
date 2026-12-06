@@ -5,12 +5,11 @@
 //! with a consumer in the workspace are listed; add others as codecs arrive.
 //!
 //! Numbers 30–49 are reserved for the negotiated key-exchange method
-//! (RFC 4253 §12). The two listed here carry the names RFC 5656 gives them
-//! for the ECDH family (which RFC 8731 `curve25519-sha256` reuses); under a
-//! finite-field DH method the same numbers are `SSH_MSG_KEXDH_INIT` /
-//! `SSH_MSG_KEXDH_REPLY`. [`name`] reports the ECDH names because that is
-//! the only KEX family this workspace implements; the number alone never
-//! identifies the message.
+//! (RFC 4253 §12). `curve25519-sha256` (RFC 8731) and `mlkem768x25519-sha256`
+//! (RFC 10042) use the same outer `string` layout for 30 and 31, but the
+//! negotiated method determines what those strings contain (see [`crate::kex`]).
+//! [`name`] uses the RFC 5656 ECDH names for diagnostics; the number alone
+//! does not identify the method or even guarantee this layout.
 
 /// `SSH_MSG_DISCONNECT` (RFC 4253 §11.1).
 pub const DISCONNECT: u8 = 1;
@@ -30,11 +29,9 @@ pub const EXT_INFO: u8 = 7;
 pub const KEXINIT: u8 = 20;
 /// `SSH_MSG_NEWKEYS` (RFC 4253 §7.3).
 pub const NEWKEYS: u8 = 21;
-/// `SSH_MSG_KEX_ECDH_INIT` (RFC 5656 §7.1; RFC 8731 §3). Method-specific
-/// number 30; see the module documentation.
+/// Method-specific init, named `SSH_MSG_KEX_ECDH_INIT` in RFC 5656 §7.1.
 pub const KEX_ECDH_INIT: u8 = 30;
-/// `SSH_MSG_KEX_ECDH_REPLY` (RFC 5656 §7.1; RFC 8731 §3). Method-specific
-/// number 31; see the module documentation.
+/// Method-specific reply, named `SSH_MSG_KEX_ECDH_REPLY` in RFC 5656 §7.1.
 pub const KEX_ECDH_REPLY: u8 = 31;
 /// `SSH_MSG_CHANNEL_OPEN` (RFC 4254 §5.1).
 pub const CHANNEL_OPEN: u8 = 90;

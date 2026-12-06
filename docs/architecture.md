@@ -1,8 +1,7 @@
 # Workspace architecture
 
-Status: round 6 complete. Package boundaries are an implementation
-starting point; unresolved protocol choices remain unresolved and are tracked
-in `tatami-ssh-design-state-checkpoint.md`.
+Status: round 6, with a subsequent TCP client KEX update (W-45). Open
+protocol choices are tracked in `tatami-ssh-design-state-checkpoint.md`.
 
 All eight workspace libraries declare `no_std`; host adapters opt into `std`.
 The original seven packages are joined by `tatami_ssh_openssh_compat` (W-42).
@@ -46,7 +45,10 @@ protocol code. No async runtime is used anywhere (W-14). The TLS exporter's
 0.6.7 (OpenSSH private-key container, `alloc` only), audited in the same
 document (W-37, W-39). Round 6 confined `hmac`/`sha1` to
 `tatami_ssh_openssh_compat`, reachable only through the opt-in
-`openssh-hashed-hosts` feature (W-42, audit "SHA-1 boundary").
+`openssh-hashed-hosts` feature (W-42, audit "SHA-1 boundary"). W-45 adds
+`fips203` 0.5.0 (ML-KEM-768 only) to the existing portable TCP `kex` feature;
+TCP uses `sha2` 0.11 with `zeroize` for hashes that process shared secrets.
+Neither change selects a TLS backend.
 
 ## Dependencies
 
@@ -121,7 +123,7 @@ locally; CI installs it and requires the step.
 | `crates/tatami_ssh_wire/src/ident.rs` | Shared identification *content* syntax: borrowed parser, content encoder, version classification; `OwnedIdentification` behind `alloc` |
 | `crates/tatami_ssh_wire/src/{kexinit,transport,channel}.rs` | `KEXINIT`, `DISCONNECT`/`IGNORE`/`DEBUG`/`UNIMPLEMENTED`/`SERVICE_REQUEST`/`SERVICE_ACCEPT`, and channel-opening payload codecs |
 | `crates/tatami_ssh_wire/src/primitives.rs` (`Mpint`) | RFC 4251 §5 `mpint`: borrowed two's-complement read, minimal-encoding check, positive-magnitude write; tested against the RFC's five examples (round 4) |
-| `crates/tatami_ssh_wire/src/kex.rs` | `KEX_ECDH_INIT` / `KEX_ECDH_REPLY` (RFC 5656 §4 structure) and `NEWKEYS` codecs; syntactic only (round 4) |
+| `crates/tatami_ssh_wire/src/kex.rs` | Method-specific init/reply (30/31; shared outer layout for RFC 8731 and RFC 10042) and `NEWKEYS` codecs; syntactic only |
 | `crates/tatami_ssh_wire/src/ext_info.rs` | `EXT_INFO` lazy decoder/encoder, known extension names (RFC 8308) (round 4) |
 | `crates/tatami_ssh_wire/src/algorithms.rs` | Name constants for the first interoperability profile and markers (round 4) |
 | `crates/tatami_ssh_keys/src/{blob,fingerprint,trust}.rs` | `PublicKeyBlob`/`SignatureBlob` codecs; `Sha256Fingerprint` (`SHA256:` base64, OpenSSH presentation); `HostTrustPolicy`, `TrustDecision`, `PinnedSha256`, `NoTrustPolicy` (round 4) |
@@ -131,11 +133,11 @@ locally; CI installs it and requires the step.
 | `crates/tatami_ssh_keys/src/openssh_key.rs` (`openssh-key`) | Unencrypted Ed25519 `openssh-key-v1` decoding via `ssh-key`, derivation check, zeroizing PKCS#8 (round 5, W-39) |
 | `crates/tatami_ssh_tcp/src/{ident,packet}.rs` | Identification *exchange* (terminators, prelude, 255-byte rule, version policy) over the shared syntax; initial unprotected packet framing |
 | `crates/tatami_ssh_tcp/src/negotiate.rs` (`kex`) | Client proposal; RFC 4253 §7.1 negotiation; strict-KEX spelling pairing; `first_kex_packet_follows`; AEAD-implies-no-MAC rule (W-30) (round 4) |
-| `crates/tatami_ssh_tcp/src/transcript.rs` (`kex`) | X25519 agreement (RFC 7748 §6.1 vectors, all-zero abort), exchange hash `H`, session id, RFC 4253 §7.2 key derivation (round 4) |
+| `crates/tatami_ssh_tcp/src/{transcript,hybrid}.rs` (`kex`) | X25519 and ML-KEM-768/X25519 client agreement, method-specific `K` encoding, exchange hash `H`, session ID and RFC 4253 §7.2 key derivation |
 | `crates/tatami_ssh_tcp/src/gcm.rs` (`kex`) | `aes128-gcm@openssh.com` seal/open (RFC 5647: length as AAD, 64-bit invocation counter, never reset) (round 4) |
 | `crates/tatami_ssh_tcp/src/handshake.rs` (`kex`) | Portable `ClientHandshake` state machine and `HandshakeReport`; scripted fixture server for tests (round 4) |
 | `crates/tatami_ssh_tcp/src/io/handshake.rs` (`std`+`kex`) | Blocking driver with connect + overall deadlines and OS entropy (round 4) |
-| `crates/tatami_ssh_tcp/tests/openssh_handshake.rs` | Interop against a locally spawned OpenSSH `sshd` (skips if absent; fails instead with `TATAMI_REQUIRE_OPENSSH=1`, set in CI) (round 4) |
+| `crates/tatami_ssh_tcp/tests/openssh_handshake.rs` | Loopback OpenSSH interop; `TATAMI_REQUIRE_OPENSSH=1` requires the tools, `TATAMI_REQUIRE_OPENSSH_HYBRID=1` also requires `sshd` to accept the hybrid method |
 | `crates/tatami_ssh_quic/src/diag/{mod,identity,tls,server,client,inmem,udp}.rs` (`quinn-backend`) | QUIC/TLS diagnostic handshake observer: sans-I/O `ServerCore`/`ClientCore`, recording `ResolvesServerCert`, pinned certificate and RFC 7250 raw-public-key verifiers, rcgen test identities, in-memory pair for tests, UDP adapter (round 4); `HostKeyIdentity` and `SshHostKeyVerifier` for SSH host keys as raw public keys (round 5, W-40) |
 | `crates/tatami_ssh_quic/tests/{inmem_handshake,loopback,exporter,rpk,host_key}.rs` | Evidence for the QUIC experiment (see `quic-observer-readiness.md`) (round 4; `host_key` round 5) |
 | `crates/tatami_ssh/src/quic_diag/` (`quic-diag`) | Options, JSON Lines encoder and text reports for `--transport quic`; `--host-key` loading and SSH trust reporting (rounds 4–5) |
@@ -185,7 +187,7 @@ both strict-KEX spellings (`kex-strict-*-v00@openssh.com`, `kex-strict-*`) as
 non-methods, and `classify_strict_kex_name` yields role and spelling. Round 4
 added `kex` (`KEX_ECDH_INIT`/`REPLY`, `NEWKEYS`), `ext_info` (lazy, bounded)
 and the `SERVICE_REQUEST`/`SERVICE_ACCEPT` codecs; all remain syntactic
-(the 32-byte X25519 length rule lives in `tatami_ssh_tcp::transcript`).
+(method-specific share lengths are checked in `tatami_ssh_tcp`, not the wire codec).
 
 **Identification (round 3 split).** `tatami_ssh_wire::ident::Identification::parse`
 validates complete content without a terminator: the `SSH-` prefix, both
@@ -252,27 +254,53 @@ oracles; committed seeds reach the deep states; `scripts/fuzz.sh` wraps
 build/replay/run/reproduce/minimize/coverage; CI runs bounded campaigns.
 Details, execution evidence and findings are in `fuzzing.md`.
 
-**TCP handshake (round 4).** `tatami_ssh_tcp/kex` implements the first
-interoperability profile (W-29), extended with host-key choices in round 6.
-`negotiate` builds the client `KEXINIT` (one method, the enabled host-key
-algorithms, one AEAD cipher, `none` compression,
-`hmac-sha2-256` listed only to satisfy the non-empty name-list syntax, W-30)
-and applies RFC 4253 §7.1 selection with markers excluded on both sides,
-strict-KEX markers matched only within the same spelling, and
-`first_kex_packet_follows` evaluated on the first real method. `transcript`
-performs X25519, rejects an all-zero shared secret, computes `H` over
-`V_C, V_S, I_C, I_S, K_S, Q_C, Q_S, K` with the received `KEXINIT` bytes
-verbatim (EID 4533), sets `session_id = H`, and derives the four GCM
-keys/IVs (§7.2). `gcm` seals and opens `aes128-gcm@openssh.com` packets with
-the 4-byte length as AAD and a 64-bit invocation counter that is never reset
-or reused. `handshake::ClientHandshake` is a sans-I/O validator: it stops at
+**TCP client handshake (`kex`; W-29 with the staged W-45 profile).** `HandshakeConfig::kex_policy`
+sets the method list in `ClientProposal`: `PreferHybrid` (default) offers
+`mlkem768x25519-sha256`, then `curve25519-sha256`; `RequireHybrid` and
+`ClassicalOnly` offer just the corresponding method. `negotiate` selects
+the first common method in client order (RFC 4253 §7.1). It excludes markers
+on both sides, pairs strict-KEX markers only within the same spelling, and
+evaluates `first_kex_packet_follows` on the first real method. Host-key
+algorithms are negotiated separately. `hmac-sha2-256` is listed only for
+non-empty MAC-list syntax (W-30); compression stays `none` (W-44).
+
+All entropy is drawn at setup, before the server's choice is known: a
+16-byte cookie; if hybrid is offered, two independent 32-byte ML-KEM seeds
+(`d`, `z`); a 32-byte X25519 scalar; then an independent 32-byte padding
+seed. A draw failure aborts setup. The padding generator supplies packet
+padding only. Never reuse seeds or ephemeral keys across sessions.
+
+The negotiated method determines the share carried in messages 30 and 31:
+
+- **RFC 8731:** the two shares are 32-byte X25519 public values; the shared
+  secret `K` is encoded as a positive SSH `mpint`.
+- **[RFC 10042 §2](https://www.rfc-editor.org/rfc/rfc10042.html#section-2):**
+  in `SSH_MSG_KEX_HYBRID_INIT`, `C_INIT` is one SSH `string`: the 1184-byte
+  ML-KEM-768 encapsulation key followed by the client's 32-byte X25519 value
+  (1216 bytes).
+  In `SSH_MSG_KEX_HYBRID_REPLY`, `S_REPLY` is one `string`: the 1088-byte
+  ciphertext followed by the server's 32-byte X25519 value (1120 bytes).
+  RFC 10042 §2.1 requires checking the whole length before decapsulation;
+  a length or agreement error calls for `SSH_DISCONNECT_KEY_EXCHANGE_FAILED`,
+  not a classical retry.
+  `K = SHA-256(K_PQ || K_CL)` hashes two fixed 32-byte secrets, PQ first.
+  Use `string(K)` in both `H` and the KDF: no trimming, sign byte or byte reversal.
+
+Both methods reject an all-zero X25519 shared secret. `transcript` hashes the
+identifications, verbatim `KEXINIT` payloads (EID 4533), host-key blob,
+complete client and server shares, and method-encoded `K`. The first `H` is
+the session ID; RFC 4253 §7.2 derives the two GCM keys and two IVs. `gcm`
+seals and opens `aes128-gcm@openssh.com` packets with the 4-byte length as
+AAD and a 64-bit invocation counter that is never reused under the same key.
+
+`handshake::ClientHandshake` is a sans-I/O validator: it stops at
 `Step::TrustDecisionRequired` after the negotiated host-key signature over `H` verifies,
 and only a `Trusted` answer (from `tatami_ssh_keys::trust::HostTrustPolicy`;
 the CLI uses `PinnedSha256`, W-32, or since round 5 `KnownHostsPolicy`,
 W-37) lets `NEWKEYS` be sent. Under strict KEX
 the server `KEXINIT` must be the first packet, only KEX messages are accepted
 before the initial exchange completes, and sequence numbers reset per
-direction at each `NEWKEYS`. After `NEWKEYS` it sends
+direction at `NEWKEYS`. After `NEWKEYS` the diagnostic sends
 `SERVICE_REQUEST("ssh-userauth")`, accepts `EXT_INFO` only as the first
 protected packet (`server-sig-algs` recorded; nothing is enabled), and on
 `SERVICE_ACCEPT` sends a protected `DISCONNECT` and finishes `Completed`. A
@@ -280,10 +308,8 @@ server `KEXINIT` after `NEWKEYS` yields `RekeyNotSupported`; a
 `USERAUTH_REQUEST` is never sent (W-33). Pre-KEX packets/bytes and protected
 packets are budgeted; reports never contain key material. `io::handshake`
 drives it over a blocking socket with connect and overall deadlines and OS
-entropy. Verified against a locally spawned `OpenSSH_10.2p1` in
-`tatami_ssh_tcp/tests/openssh_handshake.rs` and `tatami_ssh/tests/handshake_cli.rs`
-(default sshd completes; wrong pin stops before `NEWKEYS`; profile-restricted
-sshd completes; `Ciphers=aes256-ctr` fails negotiation cleanly).
+entropy. See the [OpenSSH fixture](../README.md#running-the-tcp-handshake)
+for interop.
 
 **Keys (round 4).** `tatami_ssh_keys` owns the algorithm-agnostic public-key
 and signature blob codecs (key-format name and signature-algorithm name are

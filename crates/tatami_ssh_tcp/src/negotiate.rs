@@ -1,5 +1,5 @@
-//! Algorithm negotiation (RFC 4253 §7.1) for the first interoperability
-//! profile, plus the client's own `KEXINIT` proposal.
+//! Algorithm negotiation (RFC 4253 §7.1) for the TCP client and its
+//! `KEXINIT` proposal.
 //!
 //! # Rules applied
 //!
@@ -7,11 +7,11 @@
 //!   server also lists. Marker pseudo-algorithms (`ext-info-*`,
 //!   `kex-strict-*`; see [`classify_kex_name`]) are excluded on *both* sides
 //!   before the comparison and can never be selected (RFC 8308 §2.2,
-//!   draft-ietf-sshm-strict-kex-02 §3.1).
+//!   draft-ietf-sshm-strict-kex-02 §3.1). [`KexPolicy`] determines which
+//!   methods the client offers and in what order.
 //! - **Host key**: the first algorithm in the client's list that the server
-//!   also lists. RFC 4253 additionally requires the chosen algorithm to be
-//!   capable of what the key-exchange method needs; `curve25519-sha256`
-//!   needs only a signature-capable key, which every host-key algorithm is.
+//!   also lists. Both supported key exchanges require a signature-capable
+//!   host key, which every scheme the client offers provides.
 //!   The client offers a [`HostKeyAlgorithms`] list: by default (see
 //!   `HandshakeConfig::host_key_algorithms`) every scheme it can verify, in
 //!   [`SignatureScheme::PREFERENCE`] order — `ssh-ed25519`,
@@ -147,13 +147,35 @@ impl Default for HostKeyAlgorithms {
     }
 }
 
-/// The client's `KEXINIT` proposal: the fixed first-profile algorithm lists,
-/// the host-key algorithms to offer, the two optional markers and an
-/// injected cookie.
+/// Key-exchange methods to advertise, in client preference order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KexPolicy {
+    /// Offer `mlkem768x25519-sha256` first, then `curve25519-sha256`.
+    #[default]
+    PreferHybrid,
+    /// Offer only `mlkem768x25519-sha256`; a classical-only peer cannot negotiate.
+    RequireHybrid,
+    /// Offer only `curve25519-sha256` for library compatibility fixtures.
+    ClassicalOnly,
+}
+
+/// A negotiated key-exchange method recognized by the TCP client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KexMethod {
+    /// `mlkem768x25519-sha256` (RFC 10042).
+    MlKem768X25519,
+    /// `curve25519-sha256` (RFC 8731).
+    Curve25519,
+}
+
+/// The client's `KEXINIT` proposal, including its key-exchange policy,
+/// host-key algorithms, optional markers and injected cookie.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientProposal {
     /// Sixteen random bytes supplied by the caller's entropy source.
     pub cookie: [u8; COOKIE_LEN],
+    /// Real methods to offer in `kex_algorithms`, before any markers.
+    pub kex_policy: KexPolicy,
     /// Offer `ext-info-c` (RFC 8308 §2.1).
     pub advertise_ext_info: bool,
     /// Offer both strict-KEX client markers (draft-ietf-sshm-strict-kex-02
@@ -164,11 +186,17 @@ pub struct ClientProposal {
 }
 
 impl ClientProposal {
-    /// `kex_algorithms` in the order sent: the real method first, then the
-    /// markers.
+    /// `kex_algorithms` in the order sent: real methods first, then markers.
     #[must_use]
     pub fn kex_algorithms(&self) -> Vec<&'static [u8]> {
-        let mut names = alloc::vec![algorithms::CURVE25519_SHA256];
+        let mut names = match self.kex_policy {
+            KexPolicy::PreferHybrid => alloc::vec![
+                algorithms::MLKEM768X25519_SHA256,
+                algorithms::CURVE25519_SHA256
+            ],
+            KexPolicy::RequireHybrid => alloc::vec![algorithms::MLKEM768X25519_SHA256],
+            KexPolicy::ClassicalOnly => alloc::vec![algorithms::CURVE25519_SHA256],
+        };
         if self.advertise_ext_info {
             names.push(algorithms::EXT_INFO_C);
         }
@@ -328,10 +356,9 @@ pub struct Negotiated {
 }
 
 impl Negotiated {
-    /// Fails unless every selected algorithm is one this crate implements
-    /// (the first interoperability profile). [`negotiate`] is a pure
-    /// RFC 4253 §7.1 function over arbitrary proposals; the handshake calls
-    /// this afterwards so an unexpected selection is reported, not assumed.
+    /// Fails unless every selected algorithm is one this crate implements.
+    /// [`negotiate`] applies RFC 4253 §7.1 to arbitrary proposals; the
+    /// handshake calls this afterwards to reject an unsupported selection.
     pub fn check_profile(&self) -> Result<(), NegotiationError> {
         let unsupported = |field: &'static str, name: &str| {
             Err(NegotiationError::UnsupportedSelection {
@@ -339,7 +366,7 @@ impl Negotiated {
                 name: String::from(name),
             })
         };
-        if self.kex.as_bytes() != algorithms::CURVE25519_SHA256 {
+        if self.kex_method().is_none() {
             return unsupported("kex_algorithms", &self.kex);
         }
         if self.host_key_scheme().is_none() {
@@ -370,6 +397,16 @@ impl Negotiated {
             );
         }
         Ok(())
+    }
+
+    /// The selected key exchange, or `None` for an unrecognized wire name.
+    #[must_use]
+    pub fn kex_method(&self) -> Option<KexMethod> {
+        match self.kex.as_bytes() {
+            algorithms::MLKEM768X25519_SHA256 => Some(KexMethod::MlKem768X25519),
+            algorithms::CURVE25519_SHA256 => Some(KexMethod::Curve25519),
+            _ => None,
+        }
     }
 
     /// The negotiated host signature scheme, if it is one this crate knows
@@ -620,7 +657,7 @@ mod tests {
 
     fn client_lists() -> Lists {
         Lists {
-            kex: "curve25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com,kex-strict-c",
+            kex: "mlkem768x25519-sha256,curve25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com,kex-strict-c",
             ..Lists::default()
         }
     }
@@ -631,20 +668,24 @@ mod tests {
         negotiate(&KexInit::decode(&c).unwrap(), &KexInit::decode(&s).unwrap())
     }
 
-    #[test]
-    fn proposal_encodes_expected_lists_and_marker_order() {
-        let p = ClientProposal {
+    fn proposal(kex_policy: KexPolicy) -> ClientProposal {
+        ClientProposal {
             cookie: [7; 16],
+            kex_policy,
             advertise_ext_info: true,
             offer_strict_kex: true,
             host_key_algorithms: HostKeyAlgorithms::ED25519_ONLY,
-        };
-        let bytes = p.encode().unwrap();
+        }
+    }
+
+    #[test]
+    fn proposal_encodes_expected_lists_and_marker_order() {
+        let bytes = proposal(KexPolicy::default()).encode().unwrap();
         let k = KexInit::decode(&bytes).unwrap();
         assert_eq!(k.cookie, &[7; 16]);
         assert_eq!(
             k.kex_algorithms.as_str(),
-            "curve25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com,kex-strict-c"
+            "mlkem768x25519-sha256,curve25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com,kex-strict-c"
         );
         assert_eq!(k.server_host_key_algorithms.as_str(), "ssh-ed25519");
         assert_eq!(
@@ -666,10 +707,9 @@ mod tests {
         assert_eq!(k.empty_algorithm_lists().count(), 0);
 
         let minimal = ClientProposal {
-            cookie: [0; 16],
             advertise_ext_info: false,
             offer_strict_kex: false,
-            host_key_algorithms: HostKeyAlgorithms::default(),
+            ..proposal(KexPolicy::ClassicalOnly)
         };
         let bytes = minimal.encode().unwrap();
         let k = KexInit::decode(&bytes).unwrap();
@@ -691,6 +731,7 @@ mod tests {
         let all = HostKeyAlgorithms::preferred(|_| true).unwrap();
         let p = ClientProposal {
             cookie: [0; 16],
+            kex_policy: KexPolicy::default(),
             advertise_ext_info: false,
             offer_strict_kex: false,
             host_key_algorithms: all,
@@ -771,7 +812,7 @@ mod tests {
             first_kex_packet_follows: false,
         };
         let n = run(&client_lists(), &server).unwrap();
-        assert_eq!(n.kex, "curve25519-sha256");
+        assert_eq!(n.kex, "mlkem768x25519-sha256");
         assert_eq!(n.host_key, "ssh-ed25519");
         assert_eq!(n.encryption_client_to_server, "aes128-gcm@openssh.com");
         assert_eq!(n.encryption_server_to_client, "aes128-gcm@openssh.com");
@@ -793,6 +834,51 @@ mod tests {
             }
         );
         n.check_profile().unwrap();
+    }
+
+    fn select(policy: KexPolicy, server_kex: &'static str) -> Result<Negotiated, NegotiationError> {
+        let c = proposal(policy).encode().unwrap();
+        let s = payload(&Lists {
+            kex: server_kex,
+            ..Lists::default()
+        });
+        negotiate(&KexInit::decode(&c).unwrap(), &KexInit::decode(&s).unwrap())
+    }
+
+    #[test]
+    fn policy_selects_the_first_allowed_method() {
+        use KexMethod::{Curve25519, MlKem768X25519};
+        use KexPolicy::{ClassicalOnly, PreferHybrid, RequireHybrid};
+
+        // Server prefers classical and puts a marker before either method.
+        let both = "ext-info-s,curve25519-sha256,mlkem768x25519-sha256";
+        for (policy, server, expected) in [
+            (PreferHybrid, both, MlKem768X25519),
+            (PreferHybrid, "curve25519-sha256", Curve25519),
+            (RequireHybrid, "mlkem768x25519-sha256", MlKem768X25519),
+            (ClassicalOnly, both, Curve25519),
+        ] {
+            let n = select(policy, server).unwrap();
+            assert_eq!(n.kex_method(), Some(expected), "{policy:?} / {server}");
+            n.check_profile().unwrap();
+        }
+    }
+
+    #[test]
+    fn disjoint_methods_fail_even_if_the_peer_echoes_client_markers() {
+        for (policy, server) in [
+            (KexPolicy::RequireHybrid, "curve25519-sha256,ext-info-c"),
+            (
+                KexPolicy::ClassicalOnly,
+                "mlkem768x25519-sha256,kex-strict-c",
+            ),
+        ] {
+            assert_eq!(
+                select(policy, server),
+                Err(NegotiationError::NoCommonKex),
+                "{policy:?}"
+            );
+        }
     }
 
     #[test]
@@ -840,6 +926,7 @@ mod tests {
         };
         let n = run(&client, &server).unwrap();
         assert_eq!(n.kex, "a-method");
+        assert_eq!(n.kex_method(), None);
         assert_eq!(
             n.check_profile(),
             Err(NegotiationError::UnsupportedSelection {
@@ -1045,15 +1132,15 @@ mod tests {
 
         // Flag set, first methods and host keys agree (markers skipped).
         let server = Lists {
-            kex: "kex-strict-s-v00@openssh.com,curve25519-sha256",
+            kex: "kex-strict-s-v00@openssh.com,mlkem768x25519-sha256",
             first_kex_packet_follows: true,
             ..Lists::default()
         };
         assert!(!run(&client_lists(), &server).unwrap().server_guess_wrong);
 
-        // Flag set, different first method.
+        // Flag set, both methods in common but different first method.
         let server = Lists {
-            kex: "other,curve25519-sha256",
+            kex: "curve25519-sha256,mlkem768x25519-sha256",
             first_kex_packet_follows: true,
             ..Lists::default()
         };
@@ -1061,6 +1148,7 @@ mod tests {
 
         // Flag set, same method, different first host key.
         let server = Lists {
+            kex: "mlkem768x25519-sha256",
             host_key: "rsa-sha2-512,ssh-ed25519",
             first_kex_packet_follows: true,
             ..Lists::default()

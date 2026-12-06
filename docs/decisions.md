@@ -70,6 +70,35 @@ in Tatami. This decision concerns transport compression, not opaque files an
 application has already compressed. TCP enforcement and tests live in
 `crates/tatami_ssh_tcp/src/negotiate.rs`.
 
+## W-45 — Hybrid TCP client KEX (2026-12-05)
+
+The first stage of hybrid KEX extends W-29 for the **initial TCP client exchange**.
+[RFC 10042 §2.3.3](https://www.rfc-editor.org/rfc/rfc10042.html#section-2.3.3)
+defines `mlkem768x25519-sha256`, and [OpenSSH 9.9](https://www.openssh.com/txt/release-9.9)
+added the method. Combining ML-KEM-768 with X25519 addresses the risk of
+later decryption of recorded traffic when the hybrid is negotiated. It does
+not make the host signature post-quantum.
+
+- **Default:** `PreferHybrid` offers the hybrid first and `curve25519-sha256`
+  second. This keeps classical peers reachable without a second connection.
+- **No fallback:** set `HandshakeConfig::kex_policy` to `KexPolicy::RequireHybrid`
+  (TCP CLI: `--require-hybrid-kex`) to offer only the hybrid. Library callers
+  can instead select `ClassicalOnly` to retain W-29's single-method offer.
+- **Unchanged:** extension and strict-KEX markers are not methods. Host
+  signature verification and pin or `known_hosts` trust still gate `NEWKEYS`;
+  packet protection, `none` compression and the diagnostic's pre-auth stop
+  are unchanged. No TCP server KEX, on-wire rekey, PQ signatures or TLS/QUIC
+  changes are part of this decision.
+
+This revises the inventory's *local sequencing decision* to wait for group14
+before adding a second method. [RFC 10042 §4](https://www.rfc-editor.org/rfc/rfc10042.html#section-4)
+registers the hybrid as SHOULD implement; offering it first is Tatami's
+policy. The [RFC 9142 §4](https://www.rfc-editor.org/rfc/rfc9142.html#section-4)
+MUST for `diffie-hellman-group14-sha256` remains unmet.
+RFC 10042's other two methods and SNTRUP are outside this profile. See the
+[specification inventory](specification-inventory.md#5-crypto-profile-status)
+and [provider review](crypto-provider-audit.md#tcp-hybrid-kex-w-45).
+
 ## Package naming (2026-09-27)
 
 All Cargo packages and Rust crate identifiers use the `tatami_ssh` prefix.

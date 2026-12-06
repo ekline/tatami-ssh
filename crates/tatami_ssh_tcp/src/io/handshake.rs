@@ -19,7 +19,8 @@
 //! `run_handshake` (connect success) until the state machine finishes and
 //! covers every write and read. The time remaining is recomputed before
 //! each socket operation; a write or read that runs out of it ends the run
-//! as [`HandshakeEnd::TimedOut`] with the phase reached.
+//! as [`HandshakeEnd::TimedOut`] with the phase reached. A write failure on
+//! the final KEX rejection notice does not replace the protocol failure.
 //!
 //! # Entropy
 //!
@@ -320,6 +321,9 @@ fn drive_on<C: Conn, K: Clock>(
             Step::Finished(outcome) => return Some(HandshakeEnd::Finished(*outcome)),
             Step::Send => match write_all_by(conn, clock, &handshake.take_output(), deadline) {
                 Ok(()) => continue,
+                // A best-effort DISCONNECT after rejection. Return the recorded
+                // failure on the next step, not a secondary socket error.
+                Err(_) if handshake.phase() == Phase::Finished => continue,
                 Err(e) => e,
             },
             Step::TrustDecisionRequired(identity) => {
@@ -395,6 +399,7 @@ mod tests {
     fn config() -> HandshakeConfig {
         HandshakeConfig {
             software_version: String::from("tatami_0.1.0"),
+            kex_policy: crate::negotiate::KexPolicy::ClassicalOnly,
             ..HandshakeConfig::default()
         }
     }
@@ -566,6 +571,24 @@ mod tests {
     }
 
     #[test]
+    fn rejected_reply_survives_a_failed_disconnect_write() {
+        let mut script = strict();
+        script.signature[0] ^= 1;
+        let out = run(
+            std::vec![data(&to_newkeys(&script))],
+            std::vec![
+                WriteEvent::Accept(usize::MAX), // identification and KEXINIT
+                WriteEvent::Accept(usize::MAX), // client share
+                WriteEvent::Err(io::ErrorKind::BrokenPipe), // DISCONNECT
+            ],
+        );
+        assert_eq!(out.outcome(), &HandshakeOutcome::SignatureInvalid);
+        assert_eq!(out.report.outcome, Some(HandshakeOutcome::SignatureInvalid));
+        assert!(!out.report.newkeys_sent && !out.report.newkeys_received);
+        assert_eq!(out.conn.write_calls, 3);
+    }
+
+    #[test]
     fn wrong_pin_writes_no_newkeys() {
         let script = strict();
         let wrong = PinnedSha256(Sha256Fingerprint::from_bytes([0x42; 32]));
@@ -619,7 +642,11 @@ mod tests {
         assert_eq!(out.outcome(), &HandshakeOutcome::SignatureInvalid);
         assert_eq!(out.report.signature_valid, Some(false));
         assert_eq!(out.report.trust, None);
-        let (_, rest) = split_client_output(&out.conn.written, 2);
+        assert!(!out.report.newkeys_sent);
+        let (payloads, rest) = split_client_output(&out.conn.written, 3);
+        let notice = tatami_ssh_wire::transport::Disconnect::decode(&payloads[2]).unwrap();
+        assert_eq!(notice.reason_code, 3, "SSH_DISCONNECT_KEY_EXCHANGE_FAILED");
+        assert_eq!(notice.description, b"key exchange failed");
         assert!(rest.is_empty());
     }
 

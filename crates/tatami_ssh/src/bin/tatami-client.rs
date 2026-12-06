@@ -21,6 +21,8 @@ use tatami_ssh::client::probe::{Options, run};
 use tatami_ssh::client::handshake;
 #[cfg(feature = "quic-diag")]
 use tatami_ssh::quic_diag::client as quic_client;
+#[cfg(feature = "kex")]
+use tatami_ssh::tcp::negotiate::KexPolicy;
 
 const NAME: &str = "tatami-client";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -30,9 +32,9 @@ Usage:
   tatami-client probe HOST [--port PORT] [--connect-timeout DURATION]
                            [--read-timeout DURATION]
   tatami-client handshake HOST (--host-key-sha256 'SHA256:...' |
-                           --known-hosts FILE) [--port PORT]
+                           --known-hosts FILE) [--transport tcp] [--port PORT]
                            [--connect-timeout DURATION] [--timeout DURATION]
-                           [--host-key-algorithms LIST]
+                           [--host-key-algorithms LIST] [--require-hybrid-kex]
                            [--no-ext-info] [--no-strict-kex] [--json]
   tatami-client handshake HOST --transport quic --alpn PROTO
                            (--host-key-sha256 'SHA256:...' | --known-hosts FILE
@@ -49,14 +51,14 @@ Commands:
               sent; a server that waits for the client's proposal will time
               out with a partial result. TCP only.
   handshake   With --transport tcp (the default): connect to HOST:PORT and
-              perform the key exchange (curve25519-sha256,
-              aes128-gcm@openssh.com, strict KEX; host keys ssh-ed25519,
-              and with --features rsa / ecdsa-p256 also rsa-sha2-512,
-              rsa-sha2-256 and ecdsa-sha2-nistp256; never ssh-rsa/SHA-1):
-              verify the host signature, decide trust with the pin
+              prefer mlkem768x25519-sha256 for key exchange, with
+              curve25519-sha256 as a compatibility fallback. Use
+              aes128-gcm@openssh.com and offer strict KEX. Verify the host
+              signature (ssh-ed25519; with --features rsa / ecdsa-p256 also
+              rsa-sha2-512, rsa-sha2-256 and ecdsa-sha2-nistp256; never
+              ssh-rsa/SHA-1). Check the host key against the pin
               (--host-key-sha256) or the known_hosts file (--known-hosts),
-              exchange NEWKEYS, request the ssh-userauth service and
-              disconnect.
+              exchange NEWKEYS, request the ssh-userauth service and disconnect.
               No user is ever authenticated. Requires a build with
               --features std,tcp,kex.
 
@@ -107,6 +109,9 @@ Options (handshake, TCP):
                              this build verifies, in the order ssh-ed25519,
                              ecdsa-sha2-nistp256, rsa-sha2-512,
                              rsa-sha2-256. ssh-rsa (RSA/SHA-1) is refused.
+  --require-hybrid-kex       Offer only mlkem768x25519-sha256 for key exchange;
+                             fail negotiation instead of falling back to
+                             curve25519-sha256. Host-key trust is unchanged.
   --no-ext-info              Do not offer ext-info-c
   --no-strict-kex            Do not offer the strict-KEX markers
   --json                     Print one JSON object instead of the text report
@@ -356,6 +361,7 @@ fn parse_tcp_handshake(mut it: std::slice::Iter<'_, String>) -> Result<Command, 
                 let v = value(&mut it, "--host-key-algorithms")?;
                 config.host_key_algorithms = Some(parse_host_key_algorithms(v)?);
             }
+            "--require-hybrid-kex" => config.kex_policy = KexPolicy::RequireHybrid,
             "--no-ext-info" => config.advertise_ext_info = false,
             "--no-strict-kex" => config.offer_strict_kex = false,
             "--json" => json = true,
@@ -778,6 +784,9 @@ mod tests {
             "3s",
             "--connect-timeout",
             "1s",
+            "--require-hybrid-kex",
+            "--transport",
+            "tcp",
             "--no-ext-info",
             "--no-strict-kex",
             "--json",
@@ -790,6 +799,7 @@ mod tests {
         assert_eq!(o.trust.pin().unwrap().to_string(), PIN);
         assert_eq!(o.io.overall_timeout, Duration::from_secs(3));
         assert_eq!(o.io.connect_timeout, Duration::from_secs(1));
+        assert_eq!(o.config.kex_policy, KexPolicy::RequireHybrid);
         assert!(!o.config.advertise_ext_info);
         assert!(!o.config.offer_strict_kex);
         assert!(json);
@@ -802,6 +812,7 @@ mod tests {
         assert_eq!(o.port, 22);
         assert_eq!(o.io.overall_timeout, Duration::from_secs(10));
         assert_eq!(o.io.connect_timeout, Duration::from_secs(10));
+        assert_eq!(o.config.kex_policy, KexPolicy::PreferHybrid);
         assert!(o.config.advertise_ext_info);
         assert!(o.config.offer_strict_kex);
         assert!(!json);

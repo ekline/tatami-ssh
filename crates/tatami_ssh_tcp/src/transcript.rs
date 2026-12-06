@@ -1,11 +1,11 @@
 //! Exchange hash, shared secret and key derivation for `curve25519-sha256`
-//! (RFC 4253 §§7.2, 8; RFC 5656 §4; RFC 8731 §3).
+//! (RFC 8731 §3) and `mlkem768x25519-sha256` (RFC 10042 §2).
 //!
 //! # Exchange hash
 //!
 //! ```text
 //! H = SHA-256( string V_C || string V_S || string I_C || string I_S ||
-//!              string K_S || string Q_C || string Q_S || mpint  K )
+//!              string K_S || string Q_C || string Q_S || encoded K )
 //! ```
 //!
 //! - `V_C`, `V_S`: identification content **without** `CR LF`
@@ -14,16 +14,18 @@
 //!   excluding packet framing (the received bytes verbatim, RFC 4253 erratum
 //!   4533).
 //! - `K_S`: the complete host-key blob.
-//! - `Q_C`, `Q_S`: the 32-byte X25519 public values as `string`.
-//! - `K`: the 32-byte shared secret encoded as a positive `mpint` — leading
-//!   zero bytes stripped, a `0x00` prefix added when the high bit is set
-//!   (RFC 8731 §3, [`tatami_ssh_wire::Writer::write_mpint_positive`]).
+//! - Classical: `Q_C`, `Q_S` are the 32-byte X25519 public values; `K` is
+//!   the X25519 output interpreted in network byte order and encoded as a
+//!   positive `mpint` (RFC 8731 §3.1).
+//! - Hybrid: `Q_C`, `Q_S` are the complete `C_INIT` and `S_REPLY` strings.
+//!   `K = SHA-256(K_PQ || K_CL)`, with both inputs exactly 32 bytes; `K` is
+//!   an SSH `string`, including any leading zero or high bit (RFC 10042 §§2.4–5).
 //!
 //! # Key derivation (RFC 4253 §7.2)
 //!
 //! `K1 = HASH(K || H || X || session_id)`, `K2 = HASH(K || H || K1)`,
 //! `K3 = HASH(K || H || K1 || K2)`, …, concatenated to the needed length,
-//! with `K` again as its `mpint` encoding. Letters: `A` IV client→server,
+//! with `K` in the same encoding as in `H`. Letters: `A` IV client→server,
 //! `B` IV server→client, `C` encryption key client→server, `D` encryption key
 //! server→client, `E`/`F` integrity keys (unused with an AEAD). For
 //! `aes128-gcm@openssh.com` the key is 16 bytes and the IV 12 bytes
@@ -38,11 +40,10 @@
 //!
 //! # Secret handling
 //!
-//! The ephemeral scalar, the shared secret, its `mpint` encoding, the
-//! derivation state and the derived keys are zeroized on drop. None of them
-//! implement `Debug`; [`ExchangeHash`] and [`SessionId`] do (they are public
-//! values). Entropy is injected through [`rand_core::CryptoRngCore`] and only
-//! the fallible `try_fill_bytes` is used.
+//! Ephemeral secrets, the encoded `K`, secret hash state and derived keys
+//! are zeroized on drop. No secret material is exposed by `Debug`.
+//! Entropy is injected through [`rand_core::CryptoRngCore`]; only the
+//! fallible `try_fill_bytes` is used.
 
 use core::fmt;
 
@@ -50,11 +51,14 @@ use rand_core::CryptoRngCore;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tatami_ssh_wire::Writer;
-use tatami_ssh_wire::primitives::mpint_positive_len;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Length of an X25519 public value and of the shared secret.
+#[path = "hybrid.rs"]
+mod hybrid;
+pub(crate) use hybrid::{ClientEphemeral, PendingEphemeral};
+
+/// Length of an X25519 public value and of the raw X25519 shared secret.
 pub const X25519_LEN: usize = 32;
 /// Length of the exchange hash (SHA-256).
 pub const HASH_LEN: usize = 32;
@@ -71,7 +75,14 @@ pub enum KexError {
         /// Length received.
         found: usize,
     },
-    /// The shared secret was all zero; the peer's value was a low-order
+    /// The entire `S_REPLY` was not exactly 1120 bytes (RFC 10042 §2.1).
+    HybridServerShareLength {
+        /// Length received.
+        found: usize,
+    },
+    /// The ML-KEM provider failed to process the ciphertext.
+    MlKemDecapsulation,
+    /// The X25519 shared secret was all zero; the peer's value was a low-order
     /// point (RFC 7748 §6.1, RFC 8731 §3: MUST abort).
     AllZeroSharedSecret,
 }
@@ -82,6 +93,14 @@ impl fmt::Display for KexError {
             KexError::ServerEphemeralLength { found } => {
                 write!(f, "Q_S is {found} bytes, expected {X25519_LEN}")
             }
+            KexError::HybridServerShareLength { found } => {
+                write!(
+                    f,
+                    "S_REPLY is {found} bytes, expected {}",
+                    hybrid::S_REPLY_LEN
+                )
+            }
+            KexError::MlKemDecapsulation => f.write_str("ML-KEM-768 decapsulation failed"),
             KexError::AllZeroSharedSecret => f.write_str("X25519 shared secret is all zero"),
         }
     }
@@ -107,18 +126,14 @@ impl EphemeralKeyPair {
     /// Draws 32 bytes from `rng` with `try_fill_bytes` and derives the
     /// public value. An entropy failure is returned, never panicked on.
     pub fn generate(rng: &mut dyn CryptoRngCore) -> Result<Self, rand_core::Error> {
-        let mut bytes = Zeroizing::new([0u8; X25519_LEN]);
+        let mut bytes = Zeroizing::new([0; X25519_LEN]);
         rng.try_fill_bytes(bytes.as_mut())?;
-        Ok(Self::from_secret_bytes(*bytes))
-    }
-
-    fn from_secret_bytes(bytes: [u8; X25519_LEN]) -> Self {
         // `StaticSecret` (not `EphemeralSecret`) only because the scalar is
         // built from injected bytes; it is still used exactly once and
         // zeroized on drop by the provider.
-        let secret = StaticSecret::from(bytes);
+        let secret = StaticSecret::from(*bytes);
         let public = PublicKey::from(&secret).to_bytes();
-        EphemeralKeyPair { secret, public }
+        Ok(EphemeralKeyPair { secret, public })
     }
 
     /// `Q_C`, the value to send in `KEX_ECDH_INIT`.
@@ -136,53 +151,59 @@ impl EphemeralKeyPair {
                 .map_err(|_| KexError::ServerEphemeralLength {
                     found: server_public.len(),
                 })?;
+        let shared = self.agree_raw(q_s)?;
+        Ok(SharedSecret::encode(shared.as_bytes(), KEncoding::Mpint))
+    }
+
+    fn agree_raw(self, q_s: &[u8; X25519_LEN]) -> Result<x25519_dalek::SharedSecret, KexError> {
         let shared = self.secret.diffie_hellman(&PublicKey::from(*q_s));
-        let k = Zeroizing::new(shared.to_bytes());
-        // Constant-time: the comparison result is what matters, but the
-        // secret bytes should not steer early exits anywhere.
-        if k.ct_eq(&[0u8; X25519_LEN]).into() {
+        if shared.as_bytes().ct_eq(&[0u8; X25519_LEN]).into() {
             return Err(KexError::AllZeroSharedSecret);
         }
-        Ok(SharedSecret(k))
+        Ok(shared)
     }
 }
 
-/// The X25519 shared secret `K`. Zeroized on drop; no `Debug`.
-pub struct SharedSecret(Zeroizing<[u8; X25519_LEN]>);
-
-impl SharedSecret {
-    /// Test-only constructor for synthetic secrets (mpint edge cases).
-    #[cfg(test)]
-    pub(crate) fn from_bytes(bytes: [u8; X25519_LEN]) -> Self {
-        SharedSecret(Zeroizing::new(bytes))
-    }
-
-    /// `K` as a positive `mpint` including its length prefix, which is the
-    /// form both the exchange hash and key derivation consume.
-    fn mpint(&self) -> MpintK {
-        let len = mpint_positive_len(self.0.as_ref());
-        let mut buf = Zeroizing::new([0u8; MPINT_K_MAX]);
-        let mut w = Writer::new(&mut buf[..len]);
-        w.write_mpint_positive(self.0.as_ref())
-            .expect("buffer sized by mpint_positive_len");
-        debug_assert_eq!(w.position(), len);
-        MpintK { buf, len }
-    }
+enum KEncoding {
+    Mpint,
+    String,
 }
 
-/// Largest `mpint` encoding of a 32-byte magnitude: length prefix, optional
-/// `0x00`, 32 bytes.
-const MPINT_K_MAX: usize = 4 + 1 + X25519_LEN;
+// Length prefix + at most one mpint sign byte + 32 bytes.
+const MAX_ENCODED_K: usize = 4 + 1 + HASH_LEN;
 
-/// The `mpint` encoding of `K`, zeroized on drop.
-struct MpintK {
-    buf: Zeroizing<[u8; MPINT_K_MAX]>,
+/// The SSH shared secret `K`, already encoded for both `H` and the KDF.
+/// Zeroized on drop; no `Debug` or raw-secret accessor.
+#[derive(ZeroizeOnDrop)]
+pub struct SharedSecret {
+    buf: [u8; MAX_ENCODED_K],
     len: usize,
 }
 
-impl MpintK {
-    fn as_slice(&self) -> &[u8] {
+impl SharedSecret {
+    fn encode(raw: &[u8; HASH_LEN], encoding: KEncoding) -> Self {
+        let mut k = Self {
+            buf: [0; MAX_ENCODED_K],
+            len: 0,
+        };
+        let mut w = Writer::new(&mut k.buf);
+        match encoding {
+            KEncoding::Mpint => w.write_mpint_positive(raw),
+            KEncoding::String => w.write_string(raw),
+        }
+        .expect("buffer fits the largest encoding of a 32-byte K");
+        k.len = w.position();
+        k
+    }
+
+    fn encoded(&self) -> &[u8] {
         &self.buf[..self.len]
+    }
+
+    /// Test-only constructor for synthetic classical secrets (mpint edge cases).
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: [u8; X25519_LEN]) -> Self {
+        Self::encode(&bytes, KEncoding::Mpint)
     }
 }
 
@@ -244,9 +265,9 @@ pub struct ExchangeHashInputs<'a> {
     pub i_s: &'a [u8],
     /// Server host-key blob as received.
     pub k_s: &'a [u8],
-    /// Client ephemeral public value.
+    /// Complete client share (`Q_C` or `C_INIT`), excluding the string prefix.
     pub q_c: &'a [u8],
-    /// Server ephemeral public value as received.
+    /// Complete server share (`Q_S` or `S_REPLY`) as received, excluding the string prefix.
     pub q_s: &'a [u8],
 }
 
@@ -256,7 +277,7 @@ fn update_string(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-/// Computes `H` (RFC 5656 §4 layout with RFC 8731 §3's `mpint K`).
+/// Computes `H` with the `K` encoding selected by the exchange (RFC 8731 §3 or RFC 10042 §2.5).
 #[must_use]
 pub fn exchange_hash(inputs: &ExchangeHashInputs<'_>, k: &SharedSecret) -> ExchangeHash {
     let mut hash = Sha256::new();
@@ -265,7 +286,7 @@ pub fn exchange_hash(inputs: &ExchangeHashInputs<'_>, k: &SharedSecret) -> Excha
     ] {
         update_string(&mut hash, part);
     }
-    hash.update(k.mpint().as_slice());
+    hash.update(k.encoded());
     ExchangeHash(hash.finalize().into())
 }
 
@@ -321,17 +342,14 @@ pub fn derive_key(
     session_id: &SessionId,
     out: &mut [u8],
 ) {
-    let k_mpint = k.mpint();
     let mut base = Sha256::new();
-    base.update(k_mpint.as_slice());
+    base.update(k.encoded());
     base.update(h.0);
-    let mut block: Zeroizing<[u8; HASH_LEN]> = Zeroizing::new(
-        base.clone()
-            .chain_update([letter])
-            .chain_update(session_id.0)
-            .finalize()
-            .into(),
-    );
+    let mut block = Zeroizing::new([0u8; HASH_LEN]);
+    base.clone()
+        .chain_update([letter])
+        .chain_update(session_id.0)
+        .finalize_into((&mut *block).into());
     let mut filled = 0;
     loop {
         let n = HASH_LEN.min(out.len() - filled);
@@ -340,8 +358,8 @@ pub fn derive_key(
         if filled == out.len() {
             break;
         }
-        base.update(*block);
-        *block = base.clone().finalize().into();
+        base.update(block.as_ref());
+        base.clone().finalize_into((&mut *block).into());
     }
 }
 
@@ -518,7 +536,7 @@ pub(crate) mod fixtures {
         )
     }
 
-    fn kexinit(cookie: &[u8; 16], kex: &[u8]) -> alloc::vec::Vec<u8> {
+    pub(super) fn kexinit(cookie: &[u8; 16], kex: &[u8]) -> alloc::vec::Vec<u8> {
         let mut out = alloc::vec![20u8];
         out.extend_from_slice(cookie);
         for list in [
@@ -692,7 +710,7 @@ mod tests {
         let pair = alice();
         assert_eq!(pair.public(), &ALICE_PUBLIC);
         let k = pair.agree(&BOB_PUBLIC).unwrap();
-        assert_eq!(k.0.as_ref(), &SHARED_K);
+
         // Bob's side, computed with the provider directly, agrees.
         let bob = StaticSecret::from(BOB_SECRET);
         assert_eq!(PublicKey::from(&bob).to_bytes(), BOB_PUBLIC);
@@ -702,8 +720,7 @@ mod tests {
             SHARED_K
         );
         // The mpint form of this K has no padding: first byte 0x4a < 0x80.
-        let m = k.mpint();
-        let m = m.as_slice();
+        let m = k.encoded();
         assert_eq!(m.len(), 4 + 32);
         assert_eq!(&m[..4], &[0, 0, 0, 32]);
         assert_eq!(&m[4..], &SHARED_K);
@@ -795,8 +812,7 @@ mod tests {
             *b = i as u8;
         }
         let k = SharedSecret::from_bytes(leading_zero);
-        let m = k.mpint();
-        let m = m.as_slice();
+        let m = k.encoded();
         assert_eq!(m.len(), 4 + 31);
         assert_eq!(&m[..4], &[0, 0, 0, 31], "leading zero stripped");
         assert_eq!(m[4], 0x01);
@@ -808,8 +824,7 @@ mod tests {
         let mut high_bit = leading_zero;
         high_bit[0] = 0x80;
         let k = SharedSecret::from_bytes(high_bit);
-        let m = k.mpint();
-        let m = m.as_slice();
+        let m = k.encoded();
         assert_eq!(m.len(), 4 + 33);
         assert_eq!(&m[..4], &[0, 0, 0, 33], "0x00 prefix added");
         assert_eq!(&m[4..6], &[0x00, 0x80]);

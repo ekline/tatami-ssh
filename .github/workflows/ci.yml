@@ -12,7 +12,8 @@ env:
 jobs:
   check:
     name: check (${{ matrix.toolchain }})
-    runs-on: ubuntu-latest
+    # Keep the legacy interop suite required on Noble's pre-ML-KEM OpenSSH.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -47,5 +48,26 @@ jobs:
         run: scripts/check-workspace.sh
         env:
           CHECK_EMBEDDED_REQUIRED: "1"
-          # OpenSSH interop tests must run, never skip, in CI.
+          # The classical OpenSSH fixtures must run even without ML-KEM.
           TATAMI_REQUIRE_OPENSSH: "1"
+
+  openssh-hybrid:
+    name: OpenSSH RFC 10042 interop
+    runs-on: ubuntu-24.04
+    # Debian 13 ships OpenSSH 10.0p1 (ML-KEM supported since 9.9) and
+    # Rust 1.85. Pin the distro release but take its signed security updates.
+    container: debian:trixie-slim
+    env:
+      TATAMI_REQUIRE_OPENSSH: "1"
+      TATAMI_REQUIRE_OPENSSH_HYBRID: "1"
+    steps:
+      - name: Install OpenSSH and build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            openssh-server openssh-client cargo build-essential git ca-certificates
+          install -d -m 0755 /run/sshd
+          /usr/sbin/sshd -V
+      - uses: actions/checkout@v7
+      - name: Test pinned handshakes against real sshd (hybrid required)
+        run: cargo test --locked -p tatami_ssh_tcp --features std,kex --test openssh_handshake -- --nocapture

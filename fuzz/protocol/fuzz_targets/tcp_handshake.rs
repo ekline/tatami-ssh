@@ -4,11 +4,10 @@
 //!
 //! # Server side (all harness, providers called directly)
 //!
-//! The server has an X25519 key pair (`x25519_dalek`) and an Ed25519 host
-//! key (`ed25519_dalek::SigningKey`), both from fuzz bytes. After the client
-//! has sent `KEXINIT` and `KEX_ECDH_INIT`, the harness computes `K` from the
-//! client's `Q_C`, the exchange hash `H` with `sha2` over the RFC 5656 §4 /
-//! RFC 8731 §3 layout (its own `mpint` encoding), signs `H`, builds
+//! The server has an X25519 key pair and an Ed25519 host key from fuzz bytes.
+//! For RFC 10042 it encapsulates to the client's ML-KEM-768 key with `fips203`
+//! and encodes `K` as `string(SHA256(K_PQ || K_CL))`; for RFC 8731 it encodes
+//! `K_CL` as an `mpint`. The harness hashes the transcript itself, signs `H`, builds
 //! `KEX_ECDH_REPLY` by hand, derives the RFC 4253 §7.2 keys itself and seals
 //! the protected phase with `aes_gcm` in the RFC 5647 layout. Nothing here
 //! calls `tatami_ssh_tcp::{transcript, gcm, negotiate}`.
@@ -25,7 +24,9 @@
 //! names, empty lists, `first_kex_packet_follows`), guess packet, messages
 //! between `KEXINIT` and the reply, reply variant, messages before
 //! `NEWKEYS`, protected messages, tamper location, trust decision, chunk
-//! schedule. Interleaved messages include malformed bodies (exact
+//! schedule, then an optional policy byte (mod 3: 0/absent `ClassicalOnly`,
+//! 1 `PreferHybrid`, 2 `RequireHybrid`) and 32 ML-KEM encapsulation coins.
+//! Interleaved messages include malformed bodies (exact
 //! `MessageError` modelled), empty payloads and an unframeable length;
 //! protected ones also a misaligned clear length.
 //!
@@ -62,9 +63,10 @@
 //!   opens the protected packets with its own client→server keys): the
 //!   message numbers are exactly the modelled sequence from {KEXINIT,
 //!   KEX_ECDH_INIT, NEWKEYS, SERVICE_REQUEST, DISCONNECT}; message 50
-//!   (`USERAUTH_REQUEST`) never appears; `KEX_ECDH_INIT` carries a 32-byte
-//!   `Q_C`; `SERVICE_REQUEST` names `ssh-userauth`; a `DISCONNECT` uses
-//!   reason 11.
+//!   `USERAUTH_REQUEST`) never appears; message 30 carries one 32-byte `Q_C`
+//!   or 1216-byte `C_INIT`; an invalid KEX reply ends with an unprotected
+//!   `DISCONNECT` (reason 3), without retry or `NEWKEYS`. `SERVICE_REQUEST`
+//!   names `ssh-userauth`; the protected `DISCONNECT` uses reason 11.
 //! - Byte-at-a-time and fuzz-chunked delivery produce identical outcome,
 //!   report and client bytes; `room()` is respected; a bounded step loop
 //!   panics on livelock; the terminal outcome is stable and `input_ended`
@@ -72,12 +74,15 @@
 //! - An entropy source that fails is `HandshakeInitError::Entropy`.
 
 use ed25519_dalek::{Signer, SigningKey};
+use fips203::ml_kem_768::EncapsKey;
+use fips203::traits::{Encaps, SerDes};
 use libfuzzer_sys::fuzz_target;
+use rand_core::RngCore;
 use sha2::{Digest, Sha256};
 use tatami_ssh_fuzz_protocol::kex_support::crypto::{
     self, DirKeys, Gcm, HarnessRng, HashInputs, ed25519_key_blob, ed25519_sig_blob, string,
 };
-use tatami_ssh_fuzz_protocol::kex_support::lists::{Lists, gen_lists};
+use tatami_ssh_fuzz_protocol::kex_support::lists::{CLASSICAL, HYBRID, Lists, gen_lists};
 use tatami_ssh_fuzz_protocol::kex_support::negotiate_ref;
 use tatami_ssh_fuzz_protocol::tcp_support::{ChunkMode, Cursor};
 use tatami_ssh_keys::error::{BlobError, KeyError};
@@ -91,7 +96,7 @@ use tatami_ssh_tcp::handshake::{
     LimitKind, Phase, ProtocolViolation, SkippedMessage, Step,
 };
 use tatami_ssh_tcp::ident::IdentError;
-use tatami_ssh_tcp::negotiate::{Negotiated, NegotiationError, StrictKex};
+use tatami_ssh_tcp::negotiate::{KexPolicy, Negotiated, StrictKex};
 use tatami_ssh_tcp::packet::PacketError;
 use tatami_ssh_tcp::transcript::KexError;
 use tatami_ssh_wire::ext_info::{ExtInfo, ExtInfoError, OwnedExtInfo};
@@ -100,6 +105,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 const SOFTWARE: &str = "tatami_0.1.0";
 const MAX_STEPS: usize = 4096;
+const C_INIT_LEN: usize = 1184 + 32;
+const S_REPLY_LEN: usize = 1088 + 32;
 
 // ---------------------------------------------------------------------------
 // Scenario.
@@ -264,7 +271,7 @@ enum Reply {
     KsKey31,
     KsMalformed,
     QsZero,
-    QsShort,
+    BadShareLength(u8),
     Trailing,
     Truncated,
 }
@@ -299,6 +306,8 @@ struct Scenario {
     rng_seed: u64,
     server_secret: [u8; 32],
     host_seed: [u8; 32],
+    kex_policy: KexPolicy,
+    encaps_seed: [u8; 32],
     advertise_ext_info: bool,
     offer_strict_kex: bool,
     entropy_fail: bool,
@@ -322,6 +331,17 @@ struct Scenario {
     tamper: Option<(usize, usize, u8)>,
     trust: TrustDecision,
     chunk: ChunkMode,
+}
+
+impl Scenario {
+    fn client_proposal(&self, cookie: [u8; 16]) -> Lists {
+        Lists::tatami_client(
+            cookie,
+            self.kex_policy,
+            self.advertise_ext_info,
+            self.offer_strict_kex,
+        )
+    }
 }
 
 const SOFTWARES: [&[u8]; 4] = [
@@ -464,7 +484,7 @@ fn gen_scenario(data: &[u8]) -> Scenario {
     if flags & 0x80 == 0 {
         let one = |n: &[u8]| vec![n.to_vec()];
         if flags & 0x40 == 0 {
-            server.kex.insert(0, b"curve25519-sha256".to_vec());
+            server.kex.insert(0, CLASSICAL.to_vec());
         }
         server.host_key = one(b"ssh-ed25519");
         server.enc_c2s = one(b"aes128-gcm@openssh.com");
@@ -487,7 +507,8 @@ fn gen_scenario(data: &[u8]) -> Scenario {
     let before_reply = (0..usize::from(cur.u8()) % 3)
         .map(|_| gen_msg(&mut cur))
         .collect();
-    let reply = match cur.u8() % 24 {
+    let reply_byte = cur.u8();
+    let reply = match reply_byte % 24 {
         0..=11 => Reply::Valid,
         12 => Reply::WrongSig(cur.u8()),
         13 => Reply::SigOverWrongHash,
@@ -498,7 +519,7 @@ fn gen_scenario(data: &[u8]) -> Scenario {
         18 => Reply::KsKey31,
         19 => Reply::KsMalformed,
         20 => Reply::QsZero,
-        21 => Reply::QsShort,
+        21 => Reply::BadShareLength(reply_byte / 24),
         22 => Reply::Trailing,
         _ => Reply::Truncated,
     };
@@ -539,10 +560,19 @@ fn gen_scenario(data: &[u8]) -> Scenario {
     let n_sched = usize::from(cur.u8()) % 8;
     let sched = cur.take(n_sched).to_vec();
     let chunk = ChunkMode::from_selector(flags >> 4, &sched);
+    // Absent in the original corpus: keep the scripted X25519 transcripts.
+    let kex_policy = match cur.u8() % 3 {
+        0 => KexPolicy::ClassicalOnly,
+        1 => KexPolicy::PreferHybrid,
+        _ => KexPolicy::RequireHybrid,
+    };
+    let encaps_seed = cur.take_filled(32, 4).try_into().expect("32");
     Scenario {
         rng_seed,
         server_secret,
         host_seed,
+        kex_policy,
+        encaps_seed,
         advertise_ext_info: flags & 1 != 0,
         offer_strict_kex: flags & 2 == 0,
         entropy_fail: flags & 0x0f == 0x0c,
@@ -877,6 +907,17 @@ impl Model {
         self.outcome.is_some()
     }
 
+    fn hybrid(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|n| n.kex.as_bytes() == HYBRID)
+    }
+
+    fn invalid_reply(&mut self, outcome: HandshakeOutcome) {
+        self.client_messages.push(1); // KEY_EXCHANGE_FAILED, never a retry
+        self.exact(outcome);
+    }
+
     /// Counts one framed unprotected packet against the pre-KEX budget;
     /// `false` when the budget refuses it (the packet is then neither
     /// counted nor handled).
@@ -932,11 +973,11 @@ impl Model {
     fn reply(&mut self, sc: &Scenario) -> bool {
         match sc.reply {
             Reply::Truncated => {
-                self.exact(junk_reply_error());
+                self.invalid_reply(junk_reply_error());
                 return false;
             }
             Reply::Trailing => {
-                self.exact(HandshakeOutcome::ProtocolError(
+                self.invalid_reply(HandshakeOutcome::ProtocolError(
                     ProtocolViolation::Message {
                         number: 31,
                         error: MessageError::TrailingBytes { count: 1 },
@@ -945,7 +986,7 @@ impl Model {
                 return false;
             }
             Reply::KsMalformed => {
-                self.exact(HandshakeOutcome::ProtocolError(ProtocolViolation::HostKey(
+                self.invalid_reply(HandshakeOutcome::ProtocolError(ProtocolViolation::HostKey(
                     KeyError::Blob(BlobError::Field {
                         field: "algorithm",
                         offset: 0,
@@ -958,13 +999,13 @@ impl Model {
                 return false;
             }
             Reply::KsAlgRsa => {
-                self.exact(HandshakeOutcome::ProtocolError(ProtocolViolation::HostKey(
+                self.invalid_reply(HandshakeOutcome::ProtocolError(ProtocolViolation::HostKey(
                     KeyError::UnsupportedAlgorithm(b"ssh-dss".to_vec()),
                 )));
                 return false;
             }
             Reply::KsKey31 => {
-                self.exact(HandshakeOutcome::ProtocolError(ProtocolViolation::HostKey(
+                self.invalid_reply(HandshakeOutcome::ProtocolError(ProtocolViolation::HostKey(
                     KeyError::WrongLength {
                         field: "key",
                         expected: 32,
@@ -977,14 +1018,21 @@ impl Model {
         }
         self.host_key_seen = true;
         match sc.reply {
-            Reply::QsShort => {
-                self.exact(HandshakeOutcome::ProtocolError(ProtocolViolation::Kex(
-                    KexError::ServerEphemeralLength { found: 31 },
+            Reply::BadShareLength(selector) => {
+                let error = if self.hybrid() {
+                    KexError::HybridServerShareLength {
+                        found: bad_hybrid_len(selector),
+                    }
+                } else {
+                    KexError::ServerEphemeralLength { found: 31 }
+                };
+                self.invalid_reply(HandshakeOutcome::ProtocolError(ProtocolViolation::Kex(
+                    error,
                 )));
                 return false;
             }
             Reply::QsZero => {
-                self.exact(HandshakeOutcome::ProtocolError(ProtocolViolation::Kex(
+                self.invalid_reply(HandshakeOutcome::ProtocolError(ProtocolViolation::Kex(
                     KexError::AllZeroSharedSecret,
                 )));
                 return false;
@@ -995,7 +1043,7 @@ impl Model {
             | Reply::SigTrailing
             | Reply::SigShort => {
                 self.signature_valid = Some(false);
-                self.exact(HandshakeOutcome::SignatureInvalid);
+                self.invalid_reply(HandshakeOutcome::SignatureInvalid);
                 return false;
             }
             Reply::Valid => {}
@@ -1158,12 +1206,8 @@ impl Model {
     }
 }
 
-fn model(
-    sc: &Scenario,
-    negotiated: Result<Negotiated, NegotiationError>,
-    strict_eval: StrictKex,
-) -> Model {
-    let ours = Lists::tatami_client([0; 16], sc.advertise_ext_info, sc.offer_strict_kex);
+fn model(sc: &Scenario) -> Model {
+    let ours = sc.client_proposal([0; 16]);
     let mut m = Model {
         tiny_budget: sc.tiny_budget,
         outcome: None,
@@ -1249,10 +1293,10 @@ fn model(
     m.server_seen = true;
     let was_first = sc.pre_kexinit.is_empty();
     m.kexinit_was_first = Some(was_first);
-    let negotiated = match negotiated {
+    let negotiated = match negotiate_ref::negotiate(&ours, &sc.server) {
         Ok(n) => n,
         Err(e) => {
-            m.strict = strict_eval;
+            m.strict = negotiate_ref::strict(&ours, &sc.server);
             m.exact(HandshakeOutcome::NegotiationFailed(e));
             return m;
         }
@@ -1339,7 +1383,7 @@ fn model(
                     }
                     return m;
                 }
-                m.exact(junk_reply_error());
+                m.invalid_reply(junk_reply_error());
                 return m;
             }
             m.kex_phase_rule(n, true);
@@ -1473,9 +1517,47 @@ fn parse_unprotected(out: &[u8]) -> (Vec<Vec<u8>>, usize) {
     (payloads, pos)
 }
 
-fn run(sc: &Scenario) -> Run {
+/// Message 30 contains exactly one string, including for the two-part C_INIT.
+fn client_share(init: &[u8], hybrid: bool) -> &[u8] {
+    let len = if hybrid { C_INIT_LEN } else { 32 };
+    assert_eq!(init[0], 30);
+    assert_eq!(&init[1..5], &(len as u32).to_be_bytes());
+    assert_eq!(init.len(), 5 + len);
+    &init[5..]
+}
+
+fn bad_hybrid_len(selector: u8) -> usize {
+    let lengths = [S_REPLY_LEN - 1, S_REPLY_LEN + 1, 32, 1088, 0];
+    lengths[usize::from(selector) % lengths.len()]
+}
+
+/// Server share and the SSH encoding of K used by both H and the KDF.
+fn server_agreement(sc: &Scenario, share: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (ek, x) = share.split_at(share.len() - 32);
+    let x: [u8; 32] = x.try_into().expect("client X25519 value");
+    let secret = StaticSecret::from(sc.server_secret);
+    let public = PublicKey::from(&secret).to_bytes();
+    let k_cl = secret.diffie_hellman(&PublicKey::from(x)).to_bytes();
+    if ek.is_empty() {
+        return (public.to_vec(), crypto::mpint(&k_cl));
+    }
+    let ek = EncapsKey::try_from_bytes(ek.try_into().expect("1184 bytes"))
+        .expect("client ML-KEM encapsulation key");
+    let (k_pq, ct) = ek.encaps_from_seed(&sc.encaps_seed);
+    let k = Sha256::new()
+        .chain_update(k_pq.into_bytes())
+        .chain_update(k_cl)
+        .finalize();
+    let mut s_reply = ct.into_bytes().to_vec();
+    s_reply.extend(public);
+    assert_eq!(s_reply.len(), S_REPLY_LEN);
+    (s_reply, string(&k))
+}
+
+fn run(sc: &Scenario, hybrid: bool) -> Run {
     let config = HandshakeConfig {
         software_version: String::from(SOFTWARE),
+        kex_policy: sc.kex_policy,
         advertise_ext_info: sc.advertise_ext_info,
         offer_strict_kex: sc.offer_strict_kex,
         max_pre_kex_packets: if sc.tiny_budget {
@@ -1562,24 +1644,28 @@ fn run(sc: &Scenario) -> Run {
         );
         let i_c = payloads[0].clone();
         assert_eq!(i_c[0], 20);
-        let init = &payloads[1];
-        assert_eq!(init[0], 30, "second client message is KEX_ECDH_INIT");
-        assert_eq!(&init[1..5], &[0, 0, 0, 32], "Q_C is a 32-byte string");
-        assert_eq!(init.len(), 37);
-        let q_c: [u8; 32] = init[5..].try_into().expect("32");
+        let q_c = client_share(&payloads[1], hybrid);
         let v_c = format!("SSH-2.0-{SOFTWARE}").into_bytes();
 
         // Phase 2: the reply, built from the client's Q_C.
-        let server_secret = StaticSecret::from(sc.server_secret);
-        let q_s: [u8; 32] = PublicKey::from(&server_secret).to_bytes();
-        let k: [u8; 32] = server_secret
-            .diffie_hellman(&PublicKey::from(q_c))
-            .to_bytes();
-        let q_s_wire: Vec<u8> = match sc.reply {
-            Reply::QsZero => vec![0u8; 32],
-            Reply::QsShort => q_s[..31].to_vec(),
-            _ => q_s.to_vec(),
-        };
+        let (mut q_s_wire, encoded_k) = server_agreement(sc, q_c);
+        let x_offset = q_s_wire.len() - 32;
+        match sc.reply {
+            Reply::QsZero => q_s_wire[x_offset..].fill(0),
+            Reply::BadShareLength(selector) => {
+                let len = if hybrid { bad_hybrid_len(selector) } else { 31 };
+                if len == 32 {
+                    // A usable classical share is NOT a reason to downgrade.
+                    q_s_wire = q_s_wire[x_offset..].to_vec();
+                } else {
+                    q_s_wire.resize(len, 0x5a);
+                }
+            }
+            // Sign the changed transcript with the original K. Implicit
+            // rejection of a full-length ciphertext fails authentication.
+            Reply::SigOverWrongHash if hybrid => q_s_wire[0] ^= 1,
+            _ => {}
+        }
         let k_s_wire: Vec<u8> = match sc.reply {
             Reply::KsAlgRsa => {
                 let mut b = string(b"ssh-dss");
@@ -1600,9 +1686,9 @@ fn run(sc: &Scenario) -> Run {
             i_c: &i_c,
             i_s: &i_s,
             k_s: &k_s_wire,
-            q_c: &q_c,
+            q_c,
             q_s: &q_s_wire,
-            k: &k,
+            encoded_k: &encoded_k,
         });
         let sig: [u8; 64] = host.sign(&h).to_bytes();
         let sig_blob: Vec<u8> = match sc.reply {
@@ -1611,7 +1697,7 @@ fn run(sc: &Scenario) -> Run {
                 s[usize::from(flip) % 64] ^= 1 << (flip % 8);
                 ed25519_sig_blob(&s)
             }
-            Reply::SigOverWrongHash => {
+            Reply::SigOverWrongHash if !hybrid => {
                 let mut wrong = h;
                 wrong[0] ^= 0x80;
                 ed25519_sig_blob(&host.sign(&wrong).to_bytes())
@@ -1659,7 +1745,7 @@ fn run(sc: &Scenario) -> Run {
 
         // Phase 3: protected messages under the harness's derived keys.
         if d.outcome.is_none() && d.hs.phase() == Phase::Service {
-            let (c2s, s2c) = crypto::derive_gcm(&k, &h, &h);
+            let (c2s, s2c) = crypto::derive_gcm(&encoded_k, &h, &h);
             c2s_keys = Some(c2s);
             let mut sealer = Gcm::new(&s2c.key, &s2c.iv);
             let mut wire = Vec::new();
@@ -1829,11 +1915,7 @@ fn check_report(r: &HandshakeReport, m: &Model, sc: &Scenario, run: &Run) {
         "protected_packets_received"
     );
     // Sequence numbers: reset at NEWKEYS under strict KEX, else cumulative.
-    let unprotected_sent = m
-        .client_messages
-        .iter()
-        .filter(|&&n| matches!(n, 20 | 30 | 21))
-        .count() as u32;
+    let unprotected_sent = m.client_messages.len() as u32 - m.protected_sent;
     let (want_send, want_recv) = if m.strict_active {
         (
             if m.newkeys_sent {
@@ -1896,7 +1978,7 @@ fn check_report(r: &HandshakeReport, m: &Model, sc: &Scenario, run: &Run) {
 
 /// Parses the client output: identification line, unprotected packets,
 /// then protected packets opened with the harness's client→server keys.
-fn check_client_output(run: &Run, m: &Model) {
+fn check_client_output(run: &Run, m: &Model, sc: &Scenario) {
     let out = &run.output;
     let line_end = out
         .iter()
@@ -1908,13 +1990,22 @@ fn check_client_output(run: &Run, m: &Model) {
         format!("SSH-2.0-{SOFTWARE}\r\n").as_bytes()
     );
     let (unprotected, consumed) = parse_unprotected(&out[line_end..]);
+    let mut cookie = [0; 16];
+    HarnessRng::new(sc.rng_seed).fill_bytes(&mut cookie);
     let mut numbers: Vec<u8> = Vec::new();
     for p in &unprotected {
         assert!(!p.is_empty(), "client sent an empty payload");
         numbers.push(p[0]);
         match p[0] {
-            20 => assert!(p.len() > 17),
-            30 => assert_eq!(p.len(), 37),
+            20 => assert_eq!(*p, sc.client_proposal(cookie).payload(), "client KEXINIT"),
+            30 => {
+                client_share(p, m.hybrid());
+            }
+            1 => {
+                let disconnect = tatami_ssh_wire::transport::Disconnect::decode(p)
+                    .expect("well-formed unprotected DISCONNECT");
+                assert_eq!(disconnect.reason_code, 3, "KEY_EXCHANGE_FAILED");
+            }
             21 => assert_eq!(p.len(), 1),
             n => panic!("unexpected unprotected client message {n}"),
         }
@@ -1974,17 +2065,28 @@ fn check_client_output(run: &Run, m: &Model) {
 fn check_entropy_failure(sc: &Scenario) {
     let config = HandshakeConfig {
         software_version: String::from(SOFTWARE),
+        kex_policy: sc.kex_policy,
         ..HandshakeConfig::default()
     };
-    let mut rng = HarnessRng::failing_after(sc.rng_seed, usize::from(sc.host_seed[0]) % 80);
-    match ClientHandshake::new(config.clone(), &mut rng) {
-        Err(HandshakeInitError::Entropy(_)) => {}
-        other => panic!("short entropy must fail construction: {other:?}"),
+    assert_eq!(
+        HandshakeConfig::default().kex_policy,
+        KexPolicy::PreferHybrid
+    );
+    let needed = match sc.kex_policy {
+        KexPolicy::ClassicalOnly => 16 + 32 + 32,
+        KexPolicy::PreferHybrid | KexPolicy::RequireHybrid => 16 + 64 + 32 + 32,
+    };
+    for limit in [usize::from(sc.host_seed[0]) % needed, needed - 1] {
+        let mut rng = HarnessRng::failing_after(sc.rng_seed, limit);
+        match ClientHandshake::new(config.clone(), &mut rng) {
+            Err(HandshakeInitError::Entropy(_)) => {}
+            other => panic!("{limit}/{needed} bytes must fail construction: {other:?}"),
+        }
     }
     // A single feed beyond `room()` is rejected before copying and ends the
     // handshake; exactly `room()` bytes are accepted.
-    let mut hs =
-        ClientHandshake::new(config.clone(), &mut HarnessRng::new(sc.rng_seed)).expect("valid");
+    let mut rng = HarnessRng::failing_after(sc.rng_seed, needed);
+    let mut hs = ClientHandshake::new(config.clone(), &mut rng).expect("exact entropy budget");
     let room = hs.room();
     let extra = usize::from(sc.host_seed[1]) % 3 + 1;
     hs.feed(&vec![0x55u8; room + extra]);
@@ -2008,12 +2110,8 @@ fuzz_target!(|data: &[u8]| {
         check_entropy_failure(&sc);
         return;
     }
-    let ours = Lists::tatami_client([0; 16], sc.advertise_ext_info, sc.offer_strict_kex);
-    let negotiated = negotiate_ref::negotiate(&ours, &sc.server);
-    let strict_eval = negotiate_ref::strict(&ours, &sc.server);
-    let m = model(&sc, negotiated, strict_eval);
-
-    let a = run(&sc);
+    let m = model(&sc);
+    let a = run(&sc, m.hybrid());
     if std::env::var_os("TATAMI_FUZZ_TRACE").is_some() {
         eprintln!(
             "TRACE outcome={:?} client={:?}",
@@ -2022,14 +2120,14 @@ fuzz_target!(|data: &[u8]| {
     }
     check_outcome(&a.outcome, &m);
     check_report(&a.report, &m, &sc, &a);
-    check_client_output(&a, &m);
+    check_client_output(&a, &m, &sc);
 
     // Same scenario, byte-at-a-time: identical bytes, outcome and report.
     let one = Scenario {
         chunk: ChunkMode::ByteAtATime,
         ..sc.clone()
     };
-    let b = run(&one);
+    let b = run(&one, m.hybrid());
     assert_eq!(b.outcome, a.outcome, "chunking changed the outcome");
     assert_eq!(b.report, a.report, "chunking changed the report");
     assert_eq!(b.output, a.output, "chunking changed the client bytes");

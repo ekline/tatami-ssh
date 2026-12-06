@@ -2,8 +2,8 @@
 # Reproducible local OpenSSH sshd fixture for `tatami-client handshake`.
 #
 # Usage:
-#   scripts/openssh-fixture.sh start  [--port PORT] [--profile default|matching|mismatch]
-#   scripts/openssh-fixture.sh run    [--port PORT] [--profile default|matching|mismatch]
+#   scripts/openssh-fixture.sh start  [--port PORT] [--profile default|matching|hybrid|mismatch]
+#   scripts/openssh-fixture.sh run    [--port PORT] [--profile default|matching|hybrid|mismatch]
 #   scripts/openssh-fixture.sh pin
 #   scripts/openssh-fixture.sh status
 #   scripts/openssh-fixture.sh stop
@@ -20,7 +20,9 @@
 # Profiles add sshd options:
 #   default   no restriction (sshd's defaults; the profile is negotiated)
 #   matching  KexAlgorithms=curve25519-sha256 HostKeyAlgorithms=ssh-ed25519
-#             Ciphers=aes128-gcm@openssh.com  (exactly the Tatami profile)
+#             Ciphers=aes128-gcm@openssh.com  (classical compatibility)
+#   hybrid    as matching, but only mlkem768x25519-sha256 (RFC 10042);
+#             fails to start if this sshd does not support the method
 #   mismatch  Ciphers=aes256-ctr  (negotiation must fail: no common cipher)
 #
 # The fixture is a diagnostic aid for a loopback handshake only: no user can
@@ -103,18 +105,22 @@ launch() {
             -o ListenAddress=127.0.0.1 -h "$KEY" \
             -o UsePAM=no -o PidFile=none -o LogLevel=VERBOSE \
             -o MaxStartups=10 -o 'DenyUsers=*'
-        if grep -q '^persourcepenalties[[:space:]]' "$DIR/sshd.config"; then
+        if grep -iq '^PerSourcePenalties[[:space:]]' "$DIR/sshd.config"; then
             set -- "$@" -o PerSourcePenalties=no
         fi
         case "$profile" in
             default) ;;
-            matching)
-                set -- "$@" -o KexAlgorithms=curve25519-sha256 \
+            matching|hybrid)
+                kex=curve25519-sha256
+                if [ "$profile" = hybrid ]; then
+                    kex=mlkem768x25519-sha256
+                fi
+                set -- "$@" -o "KexAlgorithms=$kex" \
                     -o HostKeyAlgorithms=ssh-ed25519 \
                     -o Ciphers=aes128-gcm@openssh.com
                 ;;
             mismatch) set -- "$@" -o Ciphers=aes256-ctr ;;
-            *) die "unknown profile '$profile' (default, matching or mismatch)" ;;
+            *) die "unknown profile '$profile' (default, matching, hybrid or mismatch)" ;;
         esac
         say "starting: $SSHD $*"
         "$SSHD" "$@" >>"$LOG" 2>&1 &

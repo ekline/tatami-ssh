@@ -1,18 +1,16 @@
-//! Key-exchange message codecs: the ECDH pair of RFC 5656 §4 (used verbatim
-//! by RFC 8731 `curve25519-sha256`) and `SSH_MSG_NEWKEYS` (RFC 4253 §7.3).
+//! Key-exchange message codecs for `curve25519-sha256` (RFC 8731),
+//! `mlkem768x25519-sha256` (RFC 10042) and `SSH_MSG_NEWKEYS` (RFC 4253 §7.3).
 //!
-//! These decoders are syntactic. They check the message number, borrow each
-//! `string` field and reject trailing bytes. They do **not** check that an
-//! ephemeral public value has the length the negotiated method requires
-//! (32 bytes for X25519), that a host-key blob parses, or that a signature
-//! verifies: those are the key-exchange driver's and `tatami_ssh_keys`' job.
+//! Both methods use the same outer syntax for messages 30 and 31: one SSH
+//! `string` in the init, three in the reply. Each key-exchange share is a
+//! single `string`, even when it contains two concatenated hybrid components.
+//! The numbers are method-specific (RFC 4253 §12); use these codecs only
+//! when the negotiated method specifies this layout. See [`msg`].
 //!
-//! Field names in [`MessageError::Field`] are the ones RFC 5656 §4 uses in
-//! the message definitions (`Q_C`, `K_S`, `Q_S`, `signature`).
-//!
-//! Message numbers 30 and 31 are method-specific (RFC 4253 §12). A caller
-//! must only apply these decoders after negotiating an ECDH-family method;
-//! see [`msg`].
+//! These decoders check the message number, borrow each field and reject
+//! trailing bytes. They do not interpret shares or validate their lengths,
+//! host keys or signatures. [`MessageError::Field`] uses the RFC 5656 §4
+//! labels (`Q_C`, `K_S`, `Q_S`, `signature`) for both methods.
 
 use crate::EncodeError;
 use crate::error::MessageError;
@@ -20,15 +18,16 @@ use crate::message::{expect_message, field, finish};
 use crate::msg;
 use crate::primitives::{Reader, Writer};
 
-/// `SSH_MSG_KEX_ECDH_INIT` (RFC 5656 §4, message 30).
+/// Client init (message 30).
 ///
 /// ```text
-/// byte     SSH_MSG_KEX_ECDH_INIT
-/// string   Q_C, client's ephemeral public key octet string
+/// byte     30
+/// string   Q_C (classical) or C_INIT (hybrid)
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KexEcdhInit<'a> {
-    /// `Q_C`: the client's ephemeral public value, exactly as sent.
+    /// `Q_C` is the X25519 public value; `C_INIT` is the ML-KEM-768
+    /// encapsulation key followed by the X25519 public value.
     pub client_ephemeral: &'a [u8],
 }
 
@@ -52,12 +51,12 @@ impl<'a> KexEcdhInit<'a> {
     }
 }
 
-/// `SSH_MSG_KEX_ECDH_REPLY` (RFC 5656 §4, message 31).
+/// Server reply (message 31).
 ///
 /// ```text
-/// byte     SSH_MSG_KEX_ECDH_REPLY
+/// byte     31
 /// string   K_S, server's public host key
-/// string   Q_S, server's ephemeral public key octet string
+/// string   Q_S (classical) or S_REPLY (hybrid)
 /// string   the signature on the exchange hash
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +65,8 @@ pub struct KexEcdhReply<'a> {
     /// by the algorithm-specific body), exactly as sent. The exchange hash
     /// and the host fingerprint both cover these exact bytes.
     pub host_key_blob: &'a [u8],
-    /// `Q_S`: the server's ephemeral public value, exactly as sent.
+    /// `Q_S` is the X25519 public value; `S_REPLY` is the ML-KEM-768
+    /// ciphertext followed by the X25519 public value.
     pub server_ephemeral: &'a [u8],
     /// The signature blob over the exchange hash (`string algorithm`,
     /// `string signature`), exactly as sent.

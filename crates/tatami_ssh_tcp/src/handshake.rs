@@ -1,5 +1,5 @@
 //! Portable client key-exchange and service-negotiation state machine
-//! (`curve25519-sha256`, `aes128-gcm@openssh.com`, and the host signature
+//! (`mlkem768x25519-sha256` or `curve25519-sha256`, `aes128-gcm@openssh.com`, and the host signature
 //! schemes `ssh-ed25519`, `ecdsa-sha2-nistp256`, `rsa-sha2-512`,
 //! `rsa-sha2-256`).
 //!
@@ -19,8 +19,8 @@
 //!
 //! 1. Queues the client identification and `KEXINIT` for the host to send.
 //! 2. Reads the server identification (prelude lines allowed) and `KEXINIT`,
-//!    negotiates ([`crate::negotiate`]) and sends `KEX_ECDH_INIT`.
-//! 3. Reads `KEX_ECDH_REPLY`, parses `K_S`, computes the shared secret and
+//!    negotiates ([`crate::negotiate`]) and sends the selected method's init (30).
+//! 3. Reads the method's reply (31), parses `K_S`, computes the shared secret and
 //!    exchange hash ([`crate::transcript`]), verifies the host signature and
 //!    then **stops** with [`Step::TrustDecisionRequired`]. Nothing further is
 //!    sent until [`ClientHandshake::provide_trust`] answers.
@@ -75,9 +75,10 @@
 //!
 //! # Entropy and padding
 //!
-//! [`ClientHandshake::new`] draws, in this order, 16 cookie bytes, 32 bytes
-//! for the X25519 scalar and a 32-byte padding seed, all through the
-//! fallible `try_fill_bytes`. Padding bytes for every packet are expanded
+//! [`ClientHandshake::new`] draws, in this order, 16 cookie bytes, two independent
+//! 32-byte ML-KEM seeds when offering hybrid KEX, 32 bytes for X25519, and a
+//! separate 32-byte padding seed, all through fallible `try_fill_bytes`. Only the
+//! negotiated public share is sent. Padding bytes for every packet are expanded
 //! from the seed with SHA-256 in counter mode: padding is not key material
 //! (RFC 4253 §6 asks only that it be random-looking) and the RNG is not
 //! retained beyond construction.
@@ -129,15 +130,16 @@ use crate::ident::{
 pub use crate::initial::SkippedMessage;
 use crate::initial::{InitialLimits, InputBuffer, InputOverflow, MsgName};
 use crate::negotiate::{
-    ClientProposal, HostKeyAlgorithms, Negotiated, NegotiationError, StrictKex, negotiate,
+    ClientProposal, HostKeyAlgorithms, KexPolicy, Negotiated, NegotiationError, StrictKex,
+    negotiate,
 };
 use crate::packet::{
     HEADER_LEN, PacketError, PacketLimits, PacketStep, decode_initial_packet,
     encode_initial_packet_with,
 };
 use crate::transcript::{
-    EphemeralKeyPair, ExchangeHashInputs, KexError, KeySchedule, KeySet, SessionId, X25519_LEN,
-    exchange_hash,
+    ClientEphemeral, ExchangeHashInputs, KexError, KeySchedule, KeySet, PendingEphemeral,
+    SessionId, exchange_hash,
 };
 
 /// Software version token sent in the client identification.
@@ -154,6 +156,8 @@ pub const REKEY_DESCRIPTION: &[u8] = b"rekeying is not supported by this diagnos
 pub struct HandshakeConfig {
     /// `softwareversion` token for the client identification.
     pub software_version: String,
+    /// Allowed key exchanges. The default prefers RFC 10042, but permits RFC 8731.
+    pub kex_policy: KexPolicy,
     /// Offer `ext-info-c` and accept a server `EXT_INFO`.
     pub advertise_ext_info: bool,
     /// Offer both strict-KEX client markers.
@@ -186,6 +190,7 @@ impl Default for HandshakeConfig {
         let initial = InitialLimits::default();
         HandshakeConfig {
             software_version: String::from(DEFAULT_SOFTWARE_VERSION),
+            kex_policy: KexPolicy::default(),
             advertise_ext_info: true,
             offer_strict_kex: true,
             ident: IdentLimits::default(),
@@ -222,7 +227,7 @@ pub enum Phase {
     ServerIdentification,
     /// Waiting for the server `KEXINIT`.
     ServerKexInit,
-    /// `KEX_ECDH_INIT` sent; waiting for `KEX_ECDH_REPLY`.
+    /// The selected method's init (30) was sent; waiting for its reply (31).
     EcdhReply,
     /// Signature verified; waiting for [`ClientHandshake::provide_trust`].
     TrustDecision,
@@ -258,7 +263,7 @@ impl fmt::Display for Phase {
         f.write_str(match self {
             Phase::ServerIdentification => "awaiting server identification",
             Phase::ServerKexInit => "awaiting server KEXINIT",
-            Phase::EcdhReply => "awaiting KEX_ECDH_REPLY",
+            Phase::EcdhReply => "awaiting key exchange reply",
             Phase::TrustDecision => "awaiting host trust decision",
             Phase::ServerNewKeys => "awaiting server NEWKEYS",
             Phase::Service => "awaiting SERVICE_ACCEPT",
@@ -726,6 +731,11 @@ enum Flow {
     NeedMore,
 }
 
+enum ExchangeState {
+    Proposed(PendingEphemeral),
+    AwaitingReply(ClientEphemeral),
+}
+
 /// The portable client handshake state machine.
 pub struct ClientHandshake {
     config: HandshakeConfig,
@@ -741,8 +751,7 @@ pub struct ClientHandshake {
 
     i_c: Vec<u8>,
     client_kexinit: OwnedKexInit,
-    ephemeral: Option<EphemeralKeyPair>,
-    q_c: [u8; X25519_LEN],
+    ephemeral: Option<ExchangeState>,
 
     prelude: Vec<Vec<u8>>,
     server_ident: Option<OwnedIdentification>,
@@ -789,7 +798,7 @@ impl fmt::Debug for ClientHandshake {
 }
 
 impl ClientHandshake {
-    /// Builds the state machine, draws the cookie, the ephemeral scalar and
+    /// Builds the state machine, draws the cookie, ephemeral key material and
     /// the padding seed from `rng`, and queues the client identification and
     /// `KEXINIT` as the first output. Without a signature provider only
     /// `ssh-ed25519` host keys can be verified; see
@@ -836,7 +845,8 @@ impl ClientHandshake {
         let mut cookie = [0u8; 16];
         rng.try_fill_bytes(&mut cookie)
             .map_err(HandshakeInitError::Entropy)?;
-        let ephemeral = EphemeralKeyPair::generate(rng).map_err(HandshakeInitError::Entropy)?;
+        let ephemeral =
+            PendingEphemeral::draw(config.kex_policy, rng).map_err(HandshakeInitError::Entropy)?;
         let mut seed = [0u8; 32];
         rng.try_fill_bytes(&mut seed)
             .map_err(HandshakeInitError::Entropy)?;
@@ -845,6 +855,7 @@ impl ClientHandshake {
 
         let proposal = ClientProposal {
             cookie,
+            kex_policy: config.kex_policy,
             advertise_ext_info: config.advertise_ext_info,
             offer_strict_kex: config.offer_strict_kex,
             host_key_algorithms,
@@ -854,7 +865,6 @@ impl ClientHandshake {
             .expect("proposal encoder produces a decodable KEXINIT")
             .to_owned();
         let strict = StrictKex::offered(&KexInit::decode(&i_c).expect("decodable"));
-        let q_c = *ephemeral.public();
 
         let mut hs = ClientHandshake {
             ident_reader: IdentificationReader::new(config.ident),
@@ -868,8 +878,7 @@ impl ClientHandshake {
             padding,
             i_c,
             client_kexinit,
-            ephemeral: Some(ephemeral),
-            q_c,
+            ephemeral: Some(ExchangeState::Proposed(ephemeral)),
             prelude: Vec::new(),
             server_ident: None,
             server_kexinit: None,
@@ -1005,7 +1014,7 @@ impl ClientHandshake {
         if let Some(step) = self.step_until_service() {
             return step;
         }
-        match self.send_disconnect(COMPLETE_DESCRIPTION) {
+        match self.send_disconnect(disconnect_reason::BY_APPLICATION, COMPLETE_DESCRIPTION) {
             Ok(()) => {
                 self.pending_outcome = Some(HandshakeOutcome::Completed);
                 Step::Send
@@ -1023,11 +1032,11 @@ impl ClientHandshake {
     /// input is consumed until the caller takes the transport with [`Self::into_service`].
     pub fn step_until_service(&mut self) -> Option<Step> {
         loop {
-            if let Some(o) = &self.outcome {
-                return Some(Step::Finished(Box::new(o.clone())));
-            }
             if !self.out.is_empty() {
                 return Some(Step::Send);
+            }
+            if let Some(o) = &self.outcome {
+                return Some(Step::Finished(Box::new(o.clone())));
             }
             if let Some(o) = self.pending_outcome.take() {
                 self.finish(o);
@@ -1121,6 +1130,8 @@ impl ClientHandshake {
 
     fn finish(&mut self, outcome: HandshakeOutcome) {
         self.phase = Phase::Finished;
+        // Discard any earlier output. Only an explicitly queued final notice may follow.
+        self.out.clear();
         self.pending_outcome = None;
         self.ephemeral = None;
         self.keys = None;
@@ -1190,16 +1201,24 @@ impl ClientHandshake {
         self.bump_sequence(true)
     }
 
-    fn send_disconnect(&mut self, description: &[u8]) -> Result<(), HandshakeOutcome> {
+    fn send_disconnect(
+        &mut self,
+        reason_code: u32,
+        description: &[u8],
+    ) -> Result<(), HandshakeOutcome> {
         let mut buf = alloc::vec![0u8; 1 + 4 + 4 + description.len() + 4];
         let n = Disconnect {
-            reason_code: disconnect_reason::BY_APPLICATION,
+            reason_code,
             description,
             language_tag: b"",
         }
         .encode(&mut buf)
         .map_err(ProtocolViolation::Encode)?;
-        self.send_protected(&buf[..n])
+        if self.newkeys_sent {
+            self.send_protected(&buf[..n])
+        } else {
+            self.send_unprotected(&buf[..n])
+        }
     }
 
     fn step_identification(&mut self) -> Flow {
@@ -1395,18 +1414,27 @@ impl ClientHandshake {
                 return self.fail(HandshakeOutcome::NegotiationFailed(e));
             }
         };
+        let method = negotiated
+            .kex_method()
+            .expect("check_profile validated KEX");
         self.strict = negotiated.strict_kex;
         self.negotiated = Some(negotiated);
         if self.strict_active() && !was_first {
             return self
                 .strict_violation(String::from("KEXINIT was not the first packet received"));
         }
-        let mut buf = [0u8; 1 + 4 + X25519_LEN];
+        let Some(ExchangeState::Proposed(pending)) = self.ephemeral.take() else {
+            return self.unexpected(msg::KEXINIT);
+        };
+        // The negotiated method came from our own offer, never from a peer-chosen length.
+        let ephemeral = pending.select(method).expect("seeded every advertised KEX");
+        let mut buf = alloc::vec![0u8; 1 + 4 + ephemeral.public().len()];
         let n = KexEcdhInit {
-            client_ephemeral: &self.q_c,
+            client_ephemeral: ephemeral.public(),
         }
         .encode(&mut buf)
-        .expect("fixed-size buffer fits KEX_ECDH_INIT");
+        .expect("buffer sized for the local public share");
+        self.ephemeral = Some(ExchangeState::AwaitingReply(ephemeral));
         if let Err(o) = self.send_unprotected(&buf[..n]) {
             return self.fail(o);
         }
@@ -1414,11 +1442,27 @@ impl ClientHandshake {
         Flow::Continue
     }
 
+    fn fail_kex_reply(&mut self, outcome: HandshakeOutcome) -> Flow {
+        // RFC 10042 §2.1 / RFC 8731 §3. The rejection is final even if we cannot
+        // deliver the notice. Don't expose which check failed or try another KEX.
+        self.finish(outcome);
+        if self
+            .send_disconnect(
+                disconnect_reason::KEY_EXCHANGE_FAILED,
+                b"key exchange failed",
+            )
+            .is_err()
+        {
+            self.out.clear();
+        }
+        Flow::Continue
+    }
+
     fn on_ecdh_reply(&mut self, payload: &[u8]) -> Flow {
         let reply = match KexEcdhReply::decode(payload) {
             Ok(r) => r,
             Err(error) => {
-                return self.fail(
+                return self.fail_kex_reply(
                     ProtocolViolation::Message {
                         number: msg::KEX_ECDH_REPLY,
                         error,
@@ -1429,11 +1473,13 @@ impl ClientHandshake {
         };
         let blob = match PublicKeyBlob::decode(reply.host_key_blob) {
             Ok(b) => b,
-            Err(e) => return self.fail(ProtocolViolation::HostKey(KeyError::Blob(e)).into()),
+            Err(e) => {
+                return self.fail_kex_reply(ProtocolViolation::HostKey(KeyError::Blob(e)).into());
+            }
         };
         let host_key = match HostKey::from_blob(&blob) {
             Ok(k) => k,
-            Err(e) => return self.fail(ProtocolViolation::HostKey(e).into()),
+            Err(e) => return self.fail_kex_reply(ProtocolViolation::HostKey(e).into()),
         };
         let identity = HostIdentity::from_blob(&blob);
         self.host_key = Some(HostKeySummary {
@@ -1455,7 +1501,7 @@ impl ClientHandshake {
             return self.unexpected(msg::KEX_ECDH_REPLY);
         };
         if host_key.key_type() != scheme.key_type() {
-            return self.fail(
+            return self.fail_kex_reply(
                 ProtocolViolation::HostKey(KeyError::UnexpectedKeyType {
                     expected: scheme.key_type().name(),
                     found: blob.algorithm.to_vec(),
@@ -1464,12 +1510,13 @@ impl ClientHandshake {
             );
         }
 
-        let Some(ephemeral) = self.ephemeral.take() else {
+        let Some(ExchangeState::AwaitingReply(ephemeral)) = self.ephemeral.take() else {
             return self.unexpected(msg::KEX_ECDH_REPLY);
         };
+        let q_c = ephemeral.public().to_vec();
         let k = match ephemeral.agree(reply.server_ephemeral) {
             Ok(k) => k,
-            Err(e) => return self.fail(ProtocolViolation::Kex(e).into()),
+            Err(e) => return self.fail_kex_reply(ProtocolViolation::Kex(e).into()),
         };
         let v_s = self
             .server_ident
@@ -1486,7 +1533,7 @@ impl ClientHandshake {
                 i_c: &self.i_c,
                 i_s,
                 k_s: reply.host_key_blob,
-                q_c: &self.q_c,
+                q_c: &q_c,
                 q_s: reply.server_ephemeral,
             },
             &k,
@@ -1506,7 +1553,7 @@ impl ClientHandshake {
         if let Err(detail) = verified {
             self.signature_valid = Some(false);
             self.signature_error = Some(detail);
-            return self.fail(HandshakeOutcome::SignatureInvalid);
+            return self.fail_kex_reply(HandshakeOutcome::SignatureInvalid);
         }
         self.signature_valid = Some(true);
 
@@ -1596,7 +1643,9 @@ impl ClientHandshake {
             msg::SERVICE_ACCEPT => self.on_service_accept(payload),
             msg::DISCONNECT => self.on_disconnect(payload, false),
             msg::KEXINIT => {
-                if let Err(o) = self.send_disconnect(REKEY_DESCRIPTION) {
+                if let Err(o) =
+                    self.send_disconnect(disconnect_reason::BY_APPLICATION, REKEY_DESCRIPTION)
+                {
                     return self.fail(o);
                 }
                 self.pending_outcome = Some(HandshakeOutcome::RekeyNotSupported);
@@ -1793,7 +1842,10 @@ impl ServiceTransport {
     pub fn disconnect(mut self) -> Result<Vec<u8>, HandshakeOutcome> {
         self.live(|s| {
             s.check_protected_budget(s.protected_sent)?;
-            s.send_disconnect(b"service closed by application")?;
+            s.send_disconnect(
+                disconnect_reason::BY_APPLICATION,
+                b"service closed by application",
+            )?;
             Ok(s.take_output())
         })
     }
@@ -1856,7 +1908,7 @@ pub(crate) mod scripted {
         pub ext_info: bool,
     }
 
-    fn kexinit(cookie: u8, kex: &[u8], first: bool) -> Vec<u8> {
+    pub(super) fn kexinit(cookie: u8, kex: &[u8], first: bool) -> Vec<u8> {
         let mut out = alloc::vec![20u8];
         out.extend_from_slice(&[cookie; 16]);
         for list in [
@@ -2122,6 +2174,7 @@ mod tests {
     fn config() -> HandshakeConfig {
         HandshakeConfig {
             software_version: String::from("tatami_0.1.0"),
+            kex_policy: KexPolicy::ClassicalOnly, // fixed RFC 8731 transcript and signature
             ..HandshakeConfig::default()
         }
     }
@@ -2264,6 +2317,73 @@ mod tests {
             ClientHandshake::new(config(), &mut none),
             Err(HandshakeInitError::Entropy(_))
         ));
+    }
+
+    #[test]
+    fn hybrid_reply_cannot_switch_to_classical_even_when_both_were_offered() {
+        let mut rng = QueueRng::new(&[
+            &CLIENT_COOKIE,
+            &[1; 32],
+            &[2; 32],
+            &ALICE_SECRET,
+            &PADDING_SEED,
+        ]);
+        let mut hs = ClientHandshake::new(
+            HandshakeConfig {
+                kex_policy: KexPolicy::PreferHybrid,
+                ..config()
+            },
+            &mut rng,
+        )
+        .unwrap();
+        let mut wire = V_S.to_vec();
+        wire.extend_from_slice(b"\r\n");
+        wire.extend(packet(&kexinit(
+            0x53,
+            b"curve25519-sha256,mlkem768x25519-sha256,kex-strict-s",
+            false,
+        )));
+        // A valid classical-sized share is not a valid S_REPLY for the selected hybrid.
+        wire.extend(packet(&ecdh_reply(&SIGNATURE)));
+        wire.extend(packet(&[msg::NEWKEYS]));
+        hs.feed(&wire);
+        let mut written = Vec::new();
+        for _ in 0..2 {
+            // identification + KEXINIT, then the hybrid init
+            assert_eq!(hs.step(), Step::Send);
+            written.extend(hs.take_output());
+        }
+        assert_eq!(hs.step(), Step::Send); // the final DISCONNECT
+        let rejection = HandshakeOutcome::ProtocolError(ProtocolViolation::Kex(
+            KexError::HybridServerShareLength { found: 32 },
+        ));
+        assert_eq!(hs.report().outcome.as_ref(), Some(&rejection));
+        assert_eq!(
+            hs.input_ended(),
+            rejection,
+            "EOF cannot replace the rejection"
+        );
+        written.extend(hs.take_output());
+        assert_eq!(hs.step(), Step::Finished(Box::new(rejection)));
+        let packets = client_payloads(&written);
+        assert_eq!(packets.len(), 3);
+        assert_eq!(packets[0][0], msg::KEXINIT);
+        let init = KexEcdhInit::decode(&packets[1]).unwrap();
+        assert_eq!(init.client_ephemeral.len(), 1216);
+        assert_eq!(&init.client_ephemeral[1184..], &ALICE_PUBLIC);
+        let disconnect = Disconnect::decode(&packets[2]).unwrap();
+        assert_eq!(
+            disconnect.reason_code,
+            disconnect_reason::KEY_EXCHANGE_FAILED
+        );
+        let report = hs.report();
+        assert_eq!(
+            report.selected.unwrap().kex_method(),
+            Some(crate::negotiate::KexMethod::MlKem768X25519)
+        );
+        assert!(report.signature_valid.is_none() && report.trust.is_none());
+        assert!(!report.newkeys_sent && !report.newkeys_received);
+        assert!(hs.session_id().is_none());
     }
 
     // Coalesce all handshake bytes and a caller-chosen suffix into one read.
@@ -3584,6 +3704,7 @@ mod provider_tests {
     fn config(forced: Option<&[SignatureScheme]>) -> HandshakeConfig {
         HandshakeConfig {
             software_version: String::from("tatami_0.1.0"),
+            kex_policy: KexPolicy::ClassicalOnly,
             host_key_algorithms: forced.map(|l| HostKeyAlgorithms::new(l).unwrap()),
             ..HandshakeConfig::default()
         }

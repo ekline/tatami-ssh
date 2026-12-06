@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 const CLIENT: &str = env!("CARGO_BIN_EXE_tatami-client");
 const SSHD: &str = "/usr/sbin/sshd";
 const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+const HYBRID_KEX: &str = "mlkem768x25519-sha256";
+const CLASSICAL_KEX: &str = "curve25519-sha256";
 const VALID_PIN: &str = "SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8";
 
 fn client(args: &[&str]) -> Output {
@@ -65,6 +67,26 @@ fn openssh_available(test: &str) -> bool {
     true
 }
 
+fn sshd_config_value<'a>(config: &'a str, directive: &str) -> Option<&'a str> {
+    config.lines().find_map(|line| {
+        let (name, value) = line.trim().split_once(char::is_whitespace)?;
+        name.eq_ignore_ascii_case(directive)
+            .then(|| value.trim_start())
+    })
+}
+
+#[test]
+fn sshd_config_ignores_directive_case_but_preserves_values() {
+    for name in ["kexalgorithms", "KexAlgorithms"] {
+        let config = format!("{name}\tMethod-A,Method-B\nPerSourcePenalties no\n");
+        assert_eq!(
+            sshd_config_value(&config, "KexAlgorithms"),
+            Some("Method-A,Method-B")
+        );
+        assert_eq!(sshd_config_value(&config, "persourcepenalties"), Some("no"));
+    }
+}
+
 /// A fresh directory under the workspace `target/` (not `/tmp`, which is
 /// wiped between commands in some environments). Distinct from the
 /// directory `scripts/openssh-fixture.sh` uses.
@@ -92,6 +114,7 @@ struct Sshd {
     child: Child,
     port: u16,
     pin: String,
+    kex_algorithms: String,
     command_line: String,
     log: Arc<Mutex<Vec<String>>>,
     reader: Option<JoinHandle<()>>,
@@ -131,9 +154,11 @@ impl Sshd {
             .expect("run ssh-keygen");
         assert!(status.success(), "ssh-keygen failed: {status}");
 
+        let extra_args: Vec<_> = extra_options.iter().flat_map(|&opt| ["-o", opt]).collect();
         let config = Command::new(SSHD)
             .args(["-T", "-f", "/dev/null", "-h"])
             .arg(&key_path)
+            .args(&extra_args)
             .output()
             .expect("query sshd configuration");
         assert!(
@@ -142,9 +167,11 @@ impl Sshd {
             config.status,
             String::from_utf8_lossy(&config.stderr)
         );
-        let supports_penalties = String::from_utf8_lossy(&config.stdout)
-            .lines()
-            .any(|line| line.split_whitespace().next() == Some("persourcepenalties"));
+        let config = String::from_utf8_lossy(&config.stdout);
+        let supports_penalties = sshd_config_value(&config, "PerSourcePenalties").is_some();
+        let kex_algorithms = sshd_config_value(&config, "KexAlgorithms")
+            .expect("sshd -T reports its KEX methods")
+            .to_owned();
 
         // The operator's independent fingerprint source.
         let output = Command::new(SSH_KEYGEN)
@@ -197,10 +224,7 @@ impl Sshd {
         if supports_penalties {
             args.extend(["-o".to_string(), "PerSourcePenalties=no".to_string()]);
         }
-        for opt in extra_options {
-            args.push("-o".to_string());
-            args.push(opt.to_string());
-        }
+        args.extend(extra_args.into_iter().map(String::from));
         let command_line = format!("{SSHD} {}", args.join(" "));
         let mut child = Command::new(SSHD)
             .args(&args)
@@ -223,6 +247,7 @@ impl Sshd {
             child,
             port,
             pin,
+            kex_algorithms,
             command_line,
             log,
             reader: Some(reader),
@@ -274,6 +299,18 @@ impl Sshd {
 
     fn port(&self) -> String {
         self.port.to_string()
+    }
+
+    fn offers_kex(&self, method: &str) -> bool {
+        self.kex_algorithms.split(',').any(|k| k == method)
+    }
+
+    /// Expected selection from sshd's configuration, independent of the client report.
+    fn preferred_kex(&self) -> &'static str {
+        [HYBRID_KEX, CLASSICAL_KEX]
+            .into_iter()
+            .find(|method| self.offers_kex(method))
+            .expect("sshd offers a supported KEX")
     }
 
     /// Runs `tatami-client handshake` against this daemon.
@@ -343,6 +380,8 @@ fn help_documents_the_handshake_command() {
     let out = stdout(&o);
     assert!(out.contains("tatami-client handshake HOST"));
     assert!(out.contains("--host-key-sha256 'SHA256:...'"));
+    assert!(out.contains("[--require-hybrid-kex]"));
+    assert!(out.contains("prefer mlkem768x25519-sha256 for key exchange"));
     assert!(out.contains("ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"));
     assert!(out.contains("No user is ever authenticated"));
 }
@@ -504,7 +543,13 @@ fn correct_pin_against_sshd_exits_0() {
     );
 
     assert!(out.contains("Server identification: SSH-2.0-OpenSSH_"));
-    assert!(out.contains("    selected: curve25519-sha256"));
+    assert!(out.contains("    client advertised: [mlkem768x25519-sha256, curve25519-sha256,"));
+    let method = sshd.preferred_kex();
+    assert!(out.contains(&format!("    selected: {method}\n")));
+    assert_eq!(
+        out.contains("classical compatibility method selected"),
+        method == CLASSICAL_KEX
+    );
     assert!(out.contains("    selected: ssh-ed25519"));
     assert!(out.contains("    selected: aes128-gcm@openssh.com"));
     assert!(out.contains("    selected: implicit (AEAD)"));
@@ -624,7 +669,7 @@ fn json_output_against_sshd_parses() {
     assert_eq!(v["pinned_fingerprint_sha256"], sshd.pin.as_str());
     assert_eq!(v["host_key"]["algorithm"], "ssh-ed25519");
     assert_eq!(v["host_key"]["blob_len"], 51);
-    assert_eq!(v["selected"]["kex"], "curve25519-sha256");
+    assert_eq!(v["selected"]["kex"], sshd.preferred_kex());
     assert_eq!(
         v["selected"]["encryption_client_to_server"],
         "aes128-gcm@openssh.com"
@@ -641,21 +686,25 @@ fn json_output_against_sshd_parses() {
     assert_eq!(v["strict_kex"]["server_pre_standard"], true);
     assert_eq!(v["strict_kex"]["negotiated"], true);
     assert_eq!(v["kexinit_was_first_packet"], true);
+    assert_eq!(v["advertised"]["client"]["kex_algorithms"][0], HYBRID_KEX);
     assert_eq!(
-        v["advertised"]["client"]["kex_algorithms"][0],
-        "curve25519-sha256"
+        v["advertised"]["client"]["kex_algorithms"][1],
+        CLASSICAL_KEX
     );
     assert_eq!(
         v["advertised"]["client"]["encryption_client_to_server"][0],
         "aes128-gcm@openssh.com"
     );
-    assert!(
-        v["advertised"]["server"]["kex_algorithms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|k| k == "curve25519-sha256")
-    );
+    let server_kex = v["advertised"]["server"]["kex_algorithms"]
+        .as_array()
+        .unwrap();
+    for method in [HYBRID_KEX, CLASSICAL_KEX] {
+        assert_eq!(
+            server_kex.iter().any(|k| k == method),
+            sshd.offers_kex(method),
+            "sshd offer of {method}"
+        );
+    }
     assert!(
         v["server_identification"]["software_version"]
             .as_str()
@@ -691,6 +740,28 @@ fn json_output_against_sshd_parses() {
 }
 
 #[test]
+fn require_hybrid_kex_completes_only_when_sshd_offers_it() {
+    if !openssh_available("require_hybrid_kex_completes_only_when_sshd_offers_it") {
+        return;
+    }
+    let sshd = Sshd::start(&[]);
+    let o = sshd.handshake(&sshd.pin, &["--require-hybrid-kex", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).expect("handshake JSON");
+    if sshd.offers_kex(HYBRID_KEX) {
+        assert_eq!(code(&o), 0, "{v}");
+        assert_eq!(v["selected"]["kex"], HYBRID_KEX);
+        assert_eq!(v["outcome_code"], "completed");
+        assert_eq!(v["host_trusted"], true);
+        assert_eq!(v["key_exchange_completed"], true);
+    } else {
+        assert_eq!(code(&o), 1, "{v}");
+        assert!(v["selected"].is_null());
+        assert_eq!(v["negotiation_error_code"], "no_common_kex");
+        assert_eq!(v["newkeys_sent"], false);
+    }
+}
+
+#[test]
 fn mismatch_profile_sshd_fails_negotiation_and_exits_1() {
     if !openssh_available("mismatch_profile_sshd_fails_negotiation_and_exits_1") {
         return;
@@ -707,6 +778,7 @@ fn mismatch_profile_sshd_fails_negotiation_and_exits_1() {
     assert!(out.contains("    server advertised: [aes256-ctr]"));
     assert!(out.contains("    client advertised: [aes128-gcm@openssh.com]"));
     assert!(out.contains("  Result: failed; no common cipher client-to-server"));
+    assert!(!out.contains("classical compatibility method selected"));
     assert!(out.contains("Server host key: not received"));
     assert!(out.contains("  NEWKEYS sent: no"));
     assert!(!out.contains("Service accepted"));
@@ -749,6 +821,10 @@ fn matching_profile_sshd_with_markers_disabled_still_completes() {
     assert_eq!(code(&o), 0, "{out}\n{}", stderr(&o));
     assert!(out.contains(
         "    server advertised: [curve25519-sha256, ext-info-s, kex-strict-s-v00@openssh.com]"
+    ));
+    assert!(out.contains("    client advertised: [mlkem768x25519-sha256, curve25519-sha256]"));
+    assert!(out.contains(
+        "    selected: curve25519-sha256\n    note: classical compatibility method selected"
     ));
     assert!(out.contains("  Markers offered by client: []"));
     assert!(out.contains("  offered by client: (none)"));

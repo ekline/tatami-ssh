@@ -1,7 +1,7 @@
 //! End-to-end tests for the `tatami-client` and `tatami-server` binaries.
 //!
 //! Only compiled with `std,tcp`, which is when the binaries exist. The
-//! probe tests use a loopback fixture peer; nothing external is contacted.
+//! peer fixtures use loopback; nothing external is contacted.
 
 #![cfg(all(feature = "std", feature = "tcp"))]
 
@@ -36,19 +36,20 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-fn kexinit_packet() -> Vec<u8> {
+fn kexinit_packet(kex: &str, ciphers: [&str; 2], compression_s2c: &str) -> Vec<u8> {
     let mut buf = [0u8; 512];
     let mut w = Writer::new(&mut buf);
     w.write_u8(20).unwrap();
     w.write_bytes(&[1; 16]).unwrap();
-    w.write_string(b"curve25519-sha256,ext-info-s").unwrap();
+    w.write_string(kex.as_bytes()).unwrap();
     w.write_string(b"ssh-ed25519").unwrap();
-    w.write_string(b"aes128-ctr").unwrap();
-    w.write_string(b"aes256-ctr").unwrap();
+    for cipher in ciphers {
+        w.write_string(cipher.as_bytes()).unwrap();
+    }
     w.write_string(b"hmac-sha2-256").unwrap();
     w.write_string(b"hmac-sha2-512").unwrap();
     w.write_string(b"none").unwrap();
-    w.write_string(b"zlib").unwrap();
+    w.write_string(compression_s2c.as_bytes()).unwrap();
     w.write_string(b"").unwrap();
     w.write_string(b"").unwrap();
     w.write_bool(false).unwrap();
@@ -113,12 +114,113 @@ fn client_usage_errors_exit_2() {
 }
 
 #[test]
+fn require_hybrid_kex_is_only_a_tcp_handshake_option() {
+    for (bin, args) in [
+        (CLIENT, &["probe", "127.0.0.1"][..]),
+        (
+            SERVER,
+            &["observe", "--listen", "127.0.0.1:0", "--run-for", "100ms"],
+        ),
+        #[cfg(feature = "quic-diag")]
+        (CLIENT, &["handshake", "127.0.0.1", "--transport", "quic"]),
+        #[cfg(feature = "quic-diag")]
+        (SERVER, &["observe", "--transport", "quic"]),
+    ] {
+        let o = Command::new(bin)
+            .args(args)
+            .arg("--require-hybrid-kex")
+            .output()
+            .unwrap();
+        let err = stderr(&o);
+        assert_eq!(code(&o), 2, "{bin} {args:?}: {err}");
+        assert!(o.stdout.is_empty());
+        assert!(
+            err.lines()
+                .next()
+                .unwrap()
+                .contains("unknown option \"--require-hybrid-kex\""),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(feature = "kex")]
+#[test]
+fn handshake_reports_kex_offers_and_policy_selection_separately() {
+    use serde_json::{Value, json};
+
+    const HYBRID: &str = "mlkem768x25519-sha256";
+    const CLASSICAL: &str = "curve25519-sha256";
+    let both = format!("{CLASSICAL},{HYBRID}"); // The peer prefers classical.
+    for (server_offer, require, selected) in [
+        (both.as_str(), false, Some(HYBRID)),
+        (CLASSICAL, false, Some(CLASSICAL)),
+        (both.as_str(), true, Some(HYBRID)),
+        (CLASSICAL, true, None),
+    ] {
+        let packet = kexinit_packet(server_offer, ["aes128-gcm@openssh.com"; 2], "none");
+        let (port, peer) = fixture_peer(move |mut s| {
+            s.write_all(b"SSH-2.0-OfferFixture\r\n").unwrap();
+            s.write_all(&packet).unwrap();
+            // Stop after negotiation. Drain the client's output so it sees EOF, not a reset.
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            std::io::copy(&mut s, &mut std::io::sink()).unwrap();
+        });
+        let port = port.to_string();
+        let mut args = vec![
+            "handshake",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--host-key-sha256",
+            "SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8",
+            "--json",
+        ];
+        if require {
+            args.push("--require-hybrid-kex");
+        }
+        let o = client(&args);
+        assert_eq!(code(&o), 1, "{args:?}: {}", stderr(&o));
+        let v: Value = serde_json::from_slice(&o.stdout).expect("handshake JSON");
+        let mut client_offer = vec![HYBRID];
+        if !require {
+            client_offer.push(CLASSICAL);
+        }
+        client_offer.extend(["ext-info-c", "kex-strict-c-v00@openssh.com", "kex-strict-c"]);
+        assert_eq!(
+            v["advertised"]["client"]["kex_algorithms"],
+            json!(client_offer)
+        );
+        assert_eq!(
+            v["advertised"]["server"]["kex_algorithms"],
+            json!(server_offer.split(',').collect::<Vec<_>>())
+        );
+        if let Some(method) = selected {
+            assert_eq!(v["selected"]["kex"], method);
+            assert_eq!(v["outcome_code"], "eof");
+            assert!(v["negotiation_error_code"].is_null());
+        } else {
+            assert_eq!(v.get("selected"), Some(&Value::Null));
+            assert_eq!(v["outcome_code"], "negotiation_failed");
+            assert_eq!(v["negotiation_error_code"], "no_common_kex");
+        }
+        assert_eq!(v["key_exchange_completed"], false);
+        peer.join().unwrap();
+    }
+}
+
+#[test]
 fn client_complete_observation_exits_0() {
     let (port, peer) = fixture_peer(|mut s| {
         read_line(&mut s);
         s.write_all(b"Banner \x1b[31mred\x1b[0m\r\nSSH-2.0-Fixture_2 c\"omment\r\n")
             .unwrap();
-        s.write_all(&kexinit_packet()).unwrap();
+        s.write_all(&kexinit_packet(
+            "mlkem768x25519-sha256,curve25519-sha256,ext-info-s",
+            ["aes128-ctr", "aes256-ctr"],
+            "zlib",
+        ))
+        .unwrap();
     });
     let o = client(&[
         "probe",
@@ -139,7 +241,7 @@ fn client_complete_observation_exits_0() {
         "escape sequences must not reach stdout"
     );
     assert!(out.contains("Observation: complete"));
-    assert!(out.contains("KEX algorithms, in advertised order: [curve25519-sha256, ext-info-s]"));
+    assert!(out.contains("KEX algorithms, in advertised order: [mlkem768x25519-sha256, curve25519-sha256, ext-info-s]"));
     assert!(out.contains("ext-info-s: server extension-negotiation marker"));
     assert!(out.contains("Ciphers client->server: [aes128-ctr]"));
     assert!(out.contains("Ciphers server->client: [aes256-ctr]"));

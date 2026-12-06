@@ -2,14 +2,16 @@
 
 This audit records the first TCP/QUIC provider selections (round 4), shared
 host identity (round 5), and the [RSA and P-256 provider boundary](#rsa-and-ecdsa-p-256-host-keys-round-6)
-(round 6). The profile is deliberately small; unmet requirements such as
-RFC 9142's mandatory KEX are listed in `specification-inventory.md`.
+(round 6). The [TCP hybrid KEX update](#tcp-hybrid-kex-w-45) records the
+changes to that profile; earlier version tables and validation results are
+snapshots of their respective rounds. Unmet requirements such as RFC 9142's
+mandatory KEX are listed in `specification-inventory.md`.
 
 ## Method
 
-Every claim below was checked against the crate's own manifest and source in
+For the original selections, the review used the crate's own manifest and source in
 the local registry (`~/.cargo/registry/src/*/<crate>-<version>/Cargo.toml`)
-and against the resolved graph of this workspace:
+and the resolved graph of this workspace:
 
 ```sh
 cargo tree -p tatami_ssh_tcp  --features kex           -e features -f '{p} {f}'
@@ -79,7 +81,7 @@ inventory rather than hidden.
 
 ## Selected crates (portable set)
 
-All are pure Rust, `no_std`-capable, allocation only where noted, with no
+In the original W-29 profile, the selected crates were pure Rust, `no_std`-capable, allocation only where noted, with no
 C/assembly, OS or runtime dependency in the normal graph. The only `std`
 edge in `cargo tree -e features` is `semver` inside `rustc_version`, which
 is a **build-script** dependency of `curve25519-dalek` (compiler version
@@ -97,11 +99,9 @@ probing) and never part of the compiled library.
 | `subtle` | 2.6.1 | none | unset (documents 1.60) | none | Constant-time equality for fingerprint/pin and tag comparison | Avoids early-exit comparison on secret-adjacent values |
 | `base64ct` | 1.8.3 | `alloc` | **1.85** | none | none | Constant-time base64 for `SHA256:` fingerprints; no `std` |
 
-MSRV consequence: the highest `rust-version` in the portable set is 1.85
-(`zeroize`, `base64ct`), equal to the workspace MSRV, so nothing is raised.
-`Cargo.lock` pins these exact versions; `cargo update` would move `zeroize`
-and `base64ct` only within 1.85-compatible releases (Cargo resolver 3
-honours `rust-version`).
+The highest declared `rust-version` in the original portable set was 1.85
+(`zeroize`, `base64ct`), equal to the workspace MSRV.
+`Cargo.lock` pinned the versions in this table at the time of selection.
 
 Not selected: `ring`/`aws-lc-rs` for the SSH side (C/assembly, `std`), RSA
 or ECDSA crates (out of profile), `chacha20poly1305` (the profile picks one
@@ -110,6 +110,45 @@ without strict KEX, which is one more reason to land strict KEX first),
 `hmac` for SSH packets (no non-AEAD cipher to pair it with; `hmac` is used
 only for hashed `known_hosts` names, inside `tatami_ssh_openssh_compat`,
 see the SHA-1 boundary below).
+
+## TCP hybrid KEX (W-45)
+
+For the RFC 10042 client, `tatami_ssh_tcp/kex` adds one KEM alongside
+`x25519-dalek`. Selecting `ClassicalOnly` changes the offer at runtime; it
+is not a separate Cargo build without the KEM.
+
+- **ML-KEM-768:** [`fips203` 0.5.0](https://docs.rs/crate/fips203/0.5.0)
+  (MIT OR Apache-2.0, declared Rust 1.85) is a pure-Rust `no_std` implementation
+  of [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final). Defaults are off;
+  only `ml-kem-768` is enabled, not `ml-kem-512`, `ml-kem-1024` or
+  `default-rng`. The normal dependency graph adds `sha3` for the KEM and
+  uses `rand_core` 0.6, `subtle` and `zeroize`; it does not introduce an OS
+  RNG. Tatami calls `keygen_from_seed(d, z)` with fresh caller entropy and
+  `try_decaps` on an exact-length ciphertext. ML-KEM's implicit rejection
+  yields a secret, not a ciphertext-validity flag; agreement is authenticated
+  by the host signature on `H`.
+- **SSH hashing:** TCP pins [`sha2` 0.11.0](https://docs.rs/crate/sha2/0.11.0)
+  (Rust 1.85, defaults off) with `zeroize` for SHA-256 state and block
+  buffers that process secrets in the combiner, transcript and KDF. This is
+  **not** a workspace-wide upgrade: the key/fingerprint and Ed25519 paths
+  still use `sha2` 0.10. The algorithm on the wire remains SHA-256.
+
+**Evidence and limits.** Inspect the normal dependency graph without assuming
+a host build proves bare-metal support:
+
+```sh
+cargo tree --locked -p tatami_ssh_tcp --no-default-features --features kex \
+  --target thumbv7em-none-eabi -e normal -f '{p} {f}'
+```
+
+The provider's README describes NIST ACVP vectors in the upstream suite
+(not all shipped in the crate) and timing measurements. Neither was rerun
+for this review. Tatami's [`hybrid.rs`](../crates/tatami_ssh_tcp/src/hybrid.rs)
+contains an OpenSSL ML-KEM fixture and independent Python `hashlib` values
+for the SSH hash and key expansion. The [OpenSSH gate](../README.md#checks)
+tests protocol interoperability, not the primitive in isolation. No third-party
+audit or FIPS 140 module certification was verified for `fips203` or this
+integration. The fixtures do not establish constant-time behavior on every target.
 
 ## QUIC/TLS diagnostic backend (host-only)
 
@@ -294,16 +333,20 @@ an off-curve P-256 key parses but can never verify.
 
 ## Secret handling rules applied
 
-- Entropy is injected into portable code through `rand_core::CryptoRngCore`
-  (fallible `try_fill_bytes`); the OS adapter uses `getrandom`. Deterministic
-  RNGs exist only under `cfg(test)`.
-- Ephemeral X25519 scalars, the shared secret `K`, the exchange hash inputs
-  that contain `K`, and all derived keys/IVs live in `Zeroizing` wrappers or
-  types with `Drop` zeroization; they are copied at most once into the
-  provider's key schedule.
-- No secret implements `Debug` output: reports carry only the host-key
-  fingerprint, algorithm names, sizes and outcomes. Fuzz artifacts and JSON
-  records never include key material.
+- TCP draws from the caller's `rand_core::CryptoRngCore` at **setup**, via
+  fallible `try_fill_bytes` (`getrandom` in the `std` adapter). In order:
+  16-byte public cookie; if offering hybrid, independent 32-byte ML-KEM
+  seeds `d` and `z`; 32-byte X25519 scalar; independent 32-byte padding
+  seed. That is 144 bytes when hybrid is offered (even on classical fallback),
+  80 for `ClassicalOnly`. The padding generator supplies packet padding only,
+  never KEX entropy. Use fresh draws and ephemeral keys for every session
+  ([RFC 10042 §5](https://www.rfc-editor.org/rfc/rfc10042.html#section-5)).
+- Tatami wraps the ML-KEM seeds and component secrets or uses provider types
+  that zeroize on drop, including the decapsulation key and X25519 scalar.
+  Encoded `K` and derived keys/IVs are also zeroized. This is not a guarantee
+  that every transient compiler or provider copy is wiped.
+- Handshake reports contain public metadata and outcomes, not seeds, private
+  keys or shared secrets. Use only synthetic key material in fuzz fixtures.
 - Signature verification uses `ed25519_dalek::VerifyingKey::verify_strict`.
 - Host private keys (round 5): read into a zeroizing buffer reserved past
   the size bound so it never reallocates; the seed and the PKCS#8 form live

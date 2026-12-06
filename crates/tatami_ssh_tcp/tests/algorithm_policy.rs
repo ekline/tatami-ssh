@@ -14,7 +14,7 @@ use tatami_ssh_keys::blob::encode_ed25519_blob;
 use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
 use tatami_ssh_keys::sshfp::{Sshfp, TYPE_SHA256};
 use tatami_ssh_keys::trust::{HostIdentity, HostTrustPolicy, PinnedSha256};
-use tatami_ssh_tcp::negotiate::{ClientProposal, HostKeyAlgorithms};
+use tatami_ssh_tcp::negotiate::{ClientProposal, HostKeyAlgorithms, KexPolicy};
 use tatami_ssh_wire::kexinit::KexInit;
 
 /// SHA-1 host-key / signature algorithms (RFC 4253 `ssh-rsa` signatures,
@@ -59,13 +59,20 @@ fn proposals() -> Vec<ClientProposal> {
     ];
     for advertise_ext_info in [false, true] {
         for offer_strict_kex in [false, true] {
-            for host_key_algorithms in lists {
-                out.push(ClientProposal {
-                    cookie: [0x5a; 16],
-                    advertise_ext_info,
-                    offer_strict_kex,
-                    host_key_algorithms,
-                });
+            for kex_policy in [
+                KexPolicy::PreferHybrid,
+                KexPolicy::RequireHybrid,
+                KexPolicy::ClassicalOnly,
+            ] {
+                for host_key_algorithms in lists {
+                    out.push(ClientProposal {
+                        cookie: [0x5a; 16],
+                        kex_policy,
+                        advertise_ext_info,
+                        offer_strict_kex,
+                        host_key_algorithms,
+                    });
+                }
             }
         }
     }
@@ -76,6 +83,33 @@ fn names(list: &tatami_ssh_wire::namelist::NameList<'_>) -> Vec<String> {
     list.iter()
         .map(|n| String::from_utf8(n.to_vec()).unwrap())
         .collect()
+}
+
+#[test]
+fn each_kex_policy_puts_optional_markers_after_its_methods() {
+    for proposal in proposals() {
+        let methods = match proposal.kex_policy {
+            KexPolicy::PreferHybrid => "mlkem768x25519-sha256,curve25519-sha256",
+            KexPolicy::RequireHybrid => "mlkem768x25519-sha256",
+            KexPolicy::ClassicalOnly => "curve25519-sha256",
+        };
+        let ext = if proposal.advertise_ext_info {
+            ",ext-info-c"
+        } else {
+            ""
+        };
+        let strict = if proposal.offer_strict_kex {
+            ",kex-strict-c-v00@openssh.com,kex-strict-c"
+        } else {
+            ""
+        };
+        let payload = proposal.encode().unwrap();
+        let kexinit = KexInit::decode(&payload).unwrap();
+        assert_eq!(
+            kexinit.kex_algorithms.as_str(),
+            format!("{methods}{ext}{strict}")
+        );
+    }
 }
 
 #[test]

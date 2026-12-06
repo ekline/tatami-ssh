@@ -12,7 +12,8 @@
 //!            reason / trust-configuration error selector
 //! u16        port
 //! 32 bytes   pin digest
-//! u8 + bytes host name (len mod 40, lossy text)
+//! u8 + bytes host name (len mod 40, lossy text); (len / 40) mod 3 selects
+//!            PreferHybrid, RequireHybrid or ClassicalOnly for the attached report
 //! rest       server bytes fed to a `ClientHandshake` (no crypto is reached
 //!            with random bytes; identification, prelude, KEXINIT decoding
 //!            and negotiation failures are) whose `report()` is attached
@@ -42,6 +43,8 @@
 //!   `untrusted_reason` of `HostNotTrusted` is `reason.code()`,
 //!   `key_exchange_completed == newkeys_sent && newkeys_received`, counters
 //!   echo the report, `host_key.fingerprint_sha256 == fingerprint_sha256`.
+//!   Advertised KEX names (including markers) retain their order; a selected
+//!   method must be the first policy method also offered by the server.
 //! - `write_text` succeeds, contains `user_authenticated: false`,
 //!   `Rekeying: not supported by this diagnostic` and `(code: <outcome_code>)`,
 //!   and contains no raw control character other than `\n`.
@@ -57,6 +60,7 @@ use tatami_ssh::client::handshake::{Completion, Report, TrustConfig, TrustConfig
 use tatami_ssh::host::files::FileError;
 use tatami_ssh_fuzz_protocol::kex_support::base64;
 use tatami_ssh_fuzz_protocol::kex_support::crypto::HarnessRng;
+use tatami_ssh_fuzz_protocol::kex_support::lists::{Lists, methods};
 use tatami_ssh_fuzz_protocol::kex_support::negotiate_ref;
 use tatami_ssh_fuzz_protocol::tcp_support::Cursor;
 use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
@@ -68,7 +72,7 @@ use tatami_ssh_tcp::handshake::{
 };
 use tatami_ssh_tcp::initial::InputOverflow;
 use tatami_ssh_tcp::io::ConnectError;
-use tatami_ssh_tcp::negotiate::{Direction, NegotiationError};
+use tatami_ssh_tcp::negotiate::{Direction, KexPolicy, NegotiationError};
 
 const OUTCOME_CODES: [&str; 18] = [
     "completed",
@@ -356,9 +360,10 @@ fn completion(sel: u8, reason_sel: u8, phase: Phase, addr: SocketAddr) -> Comple
 }
 
 /// Feeds fuzz bytes to a fresh handshake and returns its report.
-fn handshake_report(server_bytes: &[u8], eof: bool) -> HandshakeReport {
+fn handshake_report(server_bytes: &[u8], eof: bool, kex_policy: KexPolicy) -> HandshakeReport {
     let config = HandshakeConfig {
         software_version: String::from("tatami_0.1.0"),
+        kex_policy,
         ..HandshakeConfig::default()
     };
     let mut rng = HarnessRng::new(0x5eed);
@@ -417,6 +422,50 @@ fn walk_keys(v: &J, path: &str) {
     }
 }
 
+fn check_advertised(record: &J, names: Vec<&str>) {
+    let markers: Vec<_> = names
+        .iter()
+        .copied()
+        .filter(|s| negotiate_ref::is_marker(s.as_bytes()))
+        .collect();
+    assert_eq!(record["kex_markers"], J::from(markers));
+    assert_eq!(record["kex_algorithms"], J::from(names));
+}
+
+fn check_report_kex(json: &J, h: &HandshakeReport, policy: KexPolicy) {
+    let ours = Lists::tatami_client([0; 16], policy, true, true);
+    check_advertised(
+        &json["advertised"]["client"],
+        ours.kex
+            .iter()
+            .map(|n| std::str::from_utf8(n).expect("ASCII name"))
+            .collect(),
+    );
+    let Some(server) = &h.advertised.server else {
+        assert!(h.selected.is_none());
+        return;
+    };
+    check_advertised(
+        &json["advertised"]["server"],
+        server.kex_algorithms.iter().map(String::as_str).collect(),
+    );
+    let first = methods(policy)
+        .iter()
+        .copied()
+        .find(|m| server.kex_algorithms.iter().any(|n| n.as_bytes() == *m));
+    if let Some(HandshakeOutcome::NegotiationFailed(e)) = &h.outcome {
+        assert!(h.selected.is_none());
+        assert_eq!(*e == NegotiationError::NoCommonKex, first.is_none());
+    } else {
+        let n = h
+            .selected
+            .as_ref()
+            .expect("selection after successful negotiation");
+        assert_eq!(Some(n.kex.as_bytes()), first);
+        assert_eq!(json["selected"]["kex"], n.kex);
+    }
+}
+
 fn check_fingerprint_text(s: &str, pin: &Sha256Fingerprint) {
     assert_eq!(s, pin.to_string());
     let body = s.strip_prefix("SHA256:").expect("prefix");
@@ -435,7 +484,13 @@ fuzz_target!(|data: &[u8]| {
     // The host is operator input (printed verbatim in the text form), so
     // it is kept to host-name characters; IPv6 literals exercise the
     // bracket rule.
-    let host_len = usize::from(cur.u8()) % 40;
+    let host_byte = cur.u8();
+    let host_len = usize::from(host_byte % 40);
+    let policy = match (host_byte / 40) % 3 {
+        0 => KexPolicy::PreferHybrid,
+        1 => KexPolicy::RequireHybrid,
+        _ => KexPolicy::ClassicalOnly,
+    };
     let host: String = cur
         .take(host_len)
         .iter()
@@ -451,7 +506,7 @@ fuzz_target!(|data: &[u8]| {
     let server_bytes = cur.rest();
 
     let handshake = if flags & 1 != 0 {
-        Some(handshake_report(server_bytes, flags & 8 != 0))
+        Some(handshake_report(server_bytes, flags & 8 != 0, policy))
     } else {
         None
     };
@@ -615,6 +670,7 @@ fuzz_target!(|data: &[u8]| {
                 json["advertised"]["server"].is_null(),
                 h.advertised.server.is_none()
             );
+            check_report_kex(&json, h, policy);
             assert!(json["strict_kex"].is_object());
             assert_eq!(json["selected"].is_null(), h.selected.is_none());
             assert_eq!(json["host_trusted"].is_null(), h.trust.is_none());

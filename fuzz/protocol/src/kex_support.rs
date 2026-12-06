@@ -12,8 +12,8 @@
 //!   the crate documents it (markers excluded, MAC skipped for an AEAD,
 //!   strict pairing by identical spelling, server guess correctness).
 //! - [`crypto`]: the harness's own server side, calling the providers
-//!   directly: X25519 with `x25519_dalek`, the RFC 5656 §4 / RFC 8731 §3
-//!   exchange hash and RFC 4253 §7.2 key expansion with `sha2`, `mpint`
+//!   directly: RFC 8731 / RFC 10042 agreement, the exchange hash and RFC
+//!   4253 §7.2 key expansion with `sha2`, SSH `string` and `mpint`
 //!   encoding by hand, AES-128-GCM sealing/opening in the RFC 5647 layout
 //!   with `aes_gcm`, and a deterministic `CryptoRngCore` for the client.
 //!   Nothing here calls `tatami_ssh_tcp::{transcript, gcm, negotiate}`.
@@ -93,10 +93,23 @@ pub mod base64 {
 /// The ten `KEXINIT` name lists and their hand assembly.
 pub mod lists {
     use super::Cursor;
+    use tatami_ssh_tcp::negotiate::KexPolicy;
 
-    /// Real key-exchange method names (none of them a marker).
+    pub const CLASSICAL: &[u8] = b"curve25519-sha256";
+    pub const HYBRID: &[u8] = b"mlkem768x25519-sha256";
+
+    /// Real methods in client preference order, independent of `ClientProposal`.
+    pub fn methods(policy: KexPolicy) -> &'static [&'static [u8]] {
+        match policy {
+            KexPolicy::PreferHybrid => &[HYBRID, CLASSICAL],
+            KexPolicy::RequireHybrid => &[HYBRID],
+            KexPolicy::ClassicalOnly => &[CLASSICAL],
+        }
+    }
+
+    /// Original method selectors 0..=5. The hybrid selector follows the markers.
     pub const KEX_METHODS: &[&[u8]] = &[
-        b"curve25519-sha256",
+        CLASSICAL,
         b"curve25519-sha256@libssh.org",
         b"ecdh-sha2-nistp256",
         b"diffie-hellman-group14-sha256",
@@ -218,8 +231,13 @@ pub mod lists {
         /// `HostKeyAlgorithms::ED25519_ONLY`, restated from the negotiate
         /// module documentation.
         #[must_use]
-        pub fn tatami_client(cookie: [u8; 16], ext_info: bool, strict: bool) -> Lists {
-            Self::tatami_client_with_host_keys(cookie, ext_info, strict, &[b"ssh-ed25519"])
+        pub fn tatami_client(
+            cookie: [u8; 16],
+            policy: KexPolicy,
+            ext_info: bool,
+            strict: bool,
+        ) -> Lists {
+            Self::tatami_client_with_host_keys(cookie, policy, ext_info, strict, &[b"ssh-ed25519"])
         }
 
         /// [`Lists::tatami_client`] offering `host_keys` (the scheme names of
@@ -227,11 +245,12 @@ pub mod lists {
         #[must_use]
         pub fn tatami_client_with_host_keys(
             cookie: [u8; 16],
+            policy: KexPolicy,
             ext_info: bool,
             strict: bool,
             host_keys: &[&[u8]],
         ) -> Lists {
-            let mut kex: Vec<Vec<u8>> = vec![b"curve25519-sha256".to_vec()];
+            let mut kex: Vec<_> = methods(policy).iter().map(|n| n.to_vec()).collect();
             if ext_info {
                 kex.push(b"ext-info-c".to_vec());
             }
@@ -276,6 +295,10 @@ pub mod lists {
             pool[idx].to_vec()
         } else if idx < table_len {
             MARKERS[idx - pool.len()].to_vec()
+        } else if with_markers && idx == table_len {
+            // Append RFC 10042 at 12, preserving marker indices and the widths
+            // of subsequent fuzz-name selectors in the existing corpora.
+            HYBRID.to_vec()
         } else {
             let len = 1 + (idx - table_len) % 12;
             cur.take_filled(len, 17)
@@ -332,7 +355,7 @@ pub mod lists {
 pub mod negotiate_ref {
     use tatami_ssh_tcp::negotiate::{Direction, Mac, Negotiated, NegotiationError, StrictKex};
 
-    use super::lists::{Lists, MARKERS};
+    use super::lists::{CLASSICAL, HYBRID, Lists, MARKERS};
 
     /// A `kex_algorithms` entry that is a marker, never a method.
     #[must_use]
@@ -461,7 +484,7 @@ pub mod negotiate_ref {
                 name: String::from(name),
             })
         };
-        if n.kex != "curve25519-sha256" {
+        if !matches!(n.kex.as_bytes(), HYBRID | CLASSICAL) {
             return bad("kex_algorithms", &n.kex);
         }
         if !HOST_KEY_SCHEMES.contains(&n.host_key.as_str()) {
@@ -569,12 +592,12 @@ pub mod crypto {
         pub k_s: &'a [u8],
         pub q_c: &'a [u8],
         pub q_s: &'a [u8],
-        pub k: &'a [u8; 32],
+        /// Complete SSH encoding of K: mpint for RFC 8731, string for RFC 10042.
+        pub encoded_k: &'a [u8],
     }
 
     /// `H = SHA256(string V_C || string V_S || string I_C || string I_S ||
-    /// string K_S || string Q_C || string Q_S || mpint K)` (RFC 5656 §4 with
-    /// RFC 8731 §3's `mpint K`).
+    /// string K_S || string client_share || string server_share || encoded K)`.
     #[must_use]
     pub fn exchange_hash(i: &HashInputs<'_>) -> [u8; 32] {
         let mut h = Sha256::new();
@@ -582,7 +605,7 @@ pub mod crypto {
             h.update((part.len() as u32).to_be_bytes());
             h.update(part);
         }
-        h.update(mpint(i.k));
+        h.update(i.encoded_k);
         h.finalize().into()
     }
 
@@ -590,15 +613,14 @@ pub mod crypto {
     /// `K2 = HASH(K || H || K1)`, ... concatenated and truncated to `n`.
     #[must_use]
     pub fn derive(
-        k: &[u8; 32],
+        encoded_k: &[u8],
         h: &[u8; 32],
         letter: u8,
         session_id: &[u8; 32],
         n: usize,
     ) -> Vec<u8> {
-        let k_mpint = mpint(k);
         let mut out: Vec<u8> = Sha256::new()
-            .chain_update(&k_mpint)
+            .chain_update(encoded_k)
             .chain_update(h)
             .chain_update([letter])
             .chain_update(session_id)
@@ -606,7 +628,7 @@ pub mod crypto {
             .to_vec();
         while out.len() < n {
             let next: [u8; 32] = Sha256::new()
-                .chain_update(&k_mpint)
+                .chain_update(encoded_k)
                 .chain_update(h)
                 .chain_update(&out)
                 .finalize()
@@ -626,16 +648,16 @@ pub mod crypto {
 
     /// Both directions: `A`/`C` client to server, `B`/`D` server to client.
     #[must_use]
-    pub fn derive_gcm(k: &[u8; 32], h: &[u8; 32], session_id: &[u8; 32]) -> (DirKeys, DirKeys) {
+    pub fn derive_gcm(encoded_k: &[u8], h: &[u8; 32], session_id: &[u8; 32]) -> (DirKeys, DirKeys) {
         let take16 = |v: Vec<u8>| -> [u8; 16] { v.try_into().expect("16") };
         let take12 = |v: Vec<u8>| -> [u8; 12] { v.try_into().expect("12") };
         let c2s = DirKeys {
-            iv: take12(derive(k, h, b'A', session_id, 12)),
-            key: take16(derive(k, h, b'C', session_id, 16)),
+            iv: take12(derive(encoded_k, h, b'A', session_id, 12)),
+            key: take16(derive(encoded_k, h, b'C', session_id, 16)),
         };
         let s2c = DirKeys {
-            iv: take12(derive(k, h, b'B', session_id, 12)),
-            key: take16(derive(k, h, b'D', session_id, 16)),
+            iv: take12(derive(encoded_k, h, b'B', session_id, 12)),
+            key: take16(derive(encoded_k, h, b'D', session_id, 16)),
         };
         (c2s, s2c)
     }

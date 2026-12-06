@@ -93,11 +93,12 @@ for name, data in KEY_BLOBS.items():
     write("key_blobs", name, data)
 
 # ---------------------------------------------------------------------------
-# tcp_negotiation: flags u8; lists per kex_support::lists::gen_lists:
+# tcp_negotiation: flags u8 (proposal mode tries all three KEX policies);
+# lists per kex_support::lists::gen_lists:
 # cookie 16, then ten lists of (count u8 mod 5, index bytes), flags u8
 # (bit0 first_kex_packet_follows, bit1 reserved u32 follows).
 # Index bytes: kex pool 0-5, markers 6-11 (ext-info-c, ext-info-s,
-# kex-strict-c-v00, kex-strict-s-v00, kex-strict-c, kex-strict-s);
+# kex-strict-c-v00, kex-strict-s-v00, kex-strict-c, kex-strict-s), 12 hybrid;
 # host keys 0-5; ciphers 0-5; macs 0-5; compressions 0-3; languages 0-2;
 # larger indices are fuzz names.
 # ---------------------------------------------------------------------------
@@ -120,6 +121,12 @@ def lists(cookie_seed, kex, hk, ec, es, mc, ms, cc, cs, lc=(), ls=(), flags=0, r
 AEAD_SERVER = dict(hk=(0,), ec=(0,), es=(0,), mc=(0,), ms=(0,), cc=(0,), cs=(0,))
 
 NEGOTIATION = {
+    # Prefer/Require select hybrid even though the server guessed classical;
+    # ClassicalOnly accepts that guess. The marker is never a method.
+    "proposal_classical_guess_before_hybrid": u8(0x07) + lcg_bytes(16, 50) + lists(51, (7, 0, 12, 11), flags=1, **AEAD_SERVER),
+    # Hybrid-only: ClassicalOnly refuses. Existing classical-only servers also
+    # cover PreferHybrid fallback and RequireHybrid refusal.
+    "proposal_hybrid_only": u8(0x07) + lcg_bytes(16, 52) + lists(53, (12, 7, 9), **AEAD_SERVER),
     # Our proposal (ext-info-c, strict) vs a matching strict server (pre-standard).
     "proposal_vs_strict_prestandard_server": u8(0x07) + lcg_bytes(16, 10) + lists(11, (0, 7, 9), **AEAD_SERVER),
     # Our proposal vs a server offering only the standard strict name.
@@ -227,7 +234,8 @@ for name, data in GCM.items():
 # n_prelude u8 (mod 3) + indices, n_pre u8 (mod 3) + msgs, server lists,
 # guess u8, n_before_reply u8 + msgs, reply u8 (mod 24), n_before_newkeys
 # u8 + msgs, send_newkeys u8 (0 = no), n_protected u8 (mod 5) + prots,
-# tamper u8 (+ idx, off, xor), trust u8 (mod 6: 0/1 untrusted), n_sched.
+# tamper u8 (+ idx, off, xor), trust u8 (mod 6: 0/1 untrusted), n_sched +
+# sizes, optional policy (0/absent classical, 1 prefer, 2 require), 32 coins.
 #
 # flags: bit0 ext-info-c, bit1 CLEAR = offer strict, bits 4-5 chunk mode,
 # bit6 do not prepend curve25519, bit7 raw fuzz server lists; low nibble
@@ -244,7 +252,7 @@ for name, data in GCM.items():
 
 
 def hs_seed(flags, ident=0, software=1, prelude=(), pre=b"\x00", server=None, guess=0, before_reply=b"\x00",
-            reply=b"\x00", before_newkeys=b"\x00", newkeys=1, prot=b"\x00", tamper=b"\x00", trust=5, sched=b"", seed=1):
+            reply=b"\x00", before_newkeys=b"\x00", newkeys=1, prot=b"\x00", tamper=b"\x00", trust=5, sched=b"", seed=1, policy=0):
     out = lcg_bytes(8, seed) + lcg_bytes(32, seed + 100) + lcg_bytes(32, seed + 200)
     out += u8(flags) + u8(ident) + u8(software)
     out += u8(len(prelude)) + bytes(prelude)
@@ -254,6 +262,8 @@ def hs_seed(flags, ident=0, software=1, prelude=(), pre=b"\x00", server=None, gu
     out += server
     out += u8(guess) + before_reply + reply + before_newkeys + u8(newkeys) + prot + tamper + u8(trust)
     out += u8(len(sched)) + sched
+    if policy:
+        out += u8(policy) + lcg_bytes(32, seed + 400)
     return out
 
 
@@ -285,7 +295,26 @@ PLAIN_SERVER = lists(3, (), **AEAD_SERVER)
 # harness does not prepend curve25519 (guess wrong).
 GUESS_SERVER = lists(4, (3, 0, 7, 9), flags=1, **AEAD_SERVER)
 
+HYBRID_SERVER = lists(7, (12, 7, 11), **AEAD_SERVER)  # also classical unless bit6 set
+
 HANDSHAKE = {
+    "prefer_hybrid_completed": hs_seed(0x01, server=HYBRID_SERVER, policy=1, prot=u8(2) + EXT_INFO_SIG_ALGS + SERVICE_USERAUTH),
+    "prefer_hybrid_classical_fallback": hs_seed(0x01, server=STRICT_SERVER, policy=1, prot=u8(1) + SERVICE_USERAUTH),
+    "require_hybrid_refuses_classical": hs_seed(0x01, server=STRICT_SERVER, policy=2),
+    "require_hybrid_completed": hs_seed(0x41, server=HYBRID_SERVER, policy=2, prot=u8(1) + SERVICE_USERAUTH),
+    # selector 21 mod 24: one short, one long, and a valid *classical* share
+    # instead of a hybrid S_REPLY. NEWKEYS follows the reply in the input.
+    "hybrid_share_1119": hs_seed(0x01, server=HYBRID_SERVER, policy=1, reply=u8(21)),
+    "hybrid_share_1121": hs_seed(0x01, server=HYBRID_SERVER, policy=2, reply=u8(45)),
+    "hybrid_classical_share_no_retry": hs_seed(0x01, server=HYBRID_SERVER, policy=1, reply=u8(69)),
+    "hybrid_zero_x25519": hs_seed(0x01, server=HYBRID_SERVER, policy=2, reply=u8(20)),
+    "hybrid_changed_ciphertext": hs_seed(0x01, server=HYBRID_SERVER, policy=1, reply=u8(13)),
+    "hybrid_truncated_reply": hs_seed(0x01, server=HYBRID_SERVER, policy=2, reply=u8(23)),
+    # The hybrid reply itself is the fourth packet; refuse it before agreement.
+    "hybrid_reply_over_packet_budget": hs_seed(0x08, server=lists(8, (12,), **AEAD_SERVER), policy=1,
+                                               pre=u8(1) + IGNORE, before_reply=u8(1) + IGNORE),
+    "entropy_prefer_hybrid": hs_seed(0x0C, policy=1),
+    "entropy_require_hybrid": hs_seed(0x0C, policy=2),
     "completed_strict_ext_info": hs_seed(0x01, server=STRICT_SERVER, prot=u8(2) + EXT_INFO_SIG_ALGS + SERVICE_USERAUTH, seed=1),
     "completed_standard_strict": hs_seed(0x01, server=STANDARD_STRICT_SERVER, prot=u8(1) + SERVICE_USERAUTH, seed=2),
     "completed_non_strict_lf_only_1_99": hs_seed(0x00, ident=5, server=PLAIN_SERVER, pre=u8(1) + IGNORE, prot=u8(1) + SERVICE_USERAUTH, seed=3),
@@ -340,27 +369,32 @@ for name, data in HANDSHAKE.items():
 # ---------------------------------------------------------------------------
 
 
-def rj_seed(sel, flags, port, host, server=b"", pin_seed=60):
-    return u8(sel) + u8(flags) + u16be(port) + lcg_bytes(32, pin_seed) + u8(len(host)) + host + server
+def rj_seed(sel, flags, port, host, server=b"", pin_seed=60, policy=0):
+    # Low remainder is the host length; the quotient selects prefer/require/classical.
+    return u8(sel) + u8(flags) + u16be(port) + lcg_bytes(32, pin_seed) + u8(40 * policy + len(host)) + host + server
 
 
 SERVER_IDENT = b"SSH-2.0-OpenSSH_9.6 Ubuntu\r\n"
-SERVER_KEXINIT = (
-    u8(20)
-    + lcg_bytes(16, 70)
-    + name_list([b"curve25519-sha256", b"ext-info-s", b"kex-strict-s"])
-    + name_list([b"ssh-ed25519"])
-    + name_list([b"aes128-gcm@openssh.com"])
-    + name_list([b"aes128-gcm@openssh.com"])
-    + name_list([b"hmac-sha2-256"])
-    + name_list([b"hmac-sha2-256"])
-    + name_list([b"none"])
-    + name_list([b"none"])
-    + name_list([])
-    + name_list([])
-    + u8(0)
-    + u32be(0)
-)
+CLASSICAL = b"curve25519-sha256"
+HYBRID = b"mlkem768x25519-sha256"
+
+
+def report_kexinit(*methods):
+    return (
+        u8(20)
+        + lcg_bytes(16, 70)
+        + name_list([*methods, b"ext-info-s", b"kex-strict-s"])
+        + name_list([b"ssh-ed25519"])
+        + name_list([b"aes128-gcm@openssh.com"]) * 2
+        + name_list([b"hmac-sha2-256"]) * 2
+        + name_list([b"none"]) * 2
+        + name_list([]) * 2
+        + u8(0)
+        + u32be(0)
+    )
+
+
+SERVER_KEXINIT = report_kexinit(CLASSICAL)
 
 
 def frame(payload):
@@ -372,6 +406,9 @@ def frame(payload):
 
 
 REPORT_JSON = {
+    "prefer_hybrid_selected_before_eof": rj_seed(10, 0x0B, 22, b"srv", SERVER_IDENT + frame(report_kexinit(CLASSICAL, HYBRID))),
+    "require_hybrid_classical_refusal": rj_seed(3, 0x03, 22, b"srv", SERVER_IDENT + frame(SERVER_KEXINIT), policy=1),
+    "classical_only_hybrid_refusal": rj_seed(3, 0x03, 22, b"srv", SERVER_IDENT + frame(report_kexinit(HYBRID)), policy=2),
     "complete_no_handshake": rj_seed(0, 0x06, 22, b"example.org"),
     "connect_failed_ipv6_host": rj_seed(15, 0x00, 2222, b"::1"),
     "not_started_with_elapsed": rj_seed(16, 0x04, 22, b"h"),

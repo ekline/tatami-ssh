@@ -1,11 +1,10 @@
 # Specification inventory
 
-Status through round 6; the errata survey in §4 is separately dated. This file records which
-specifications touch which package, what the workspace actually does with
-each today, and the next consequence. Algorithm and provider selection for
-the **first interoperability profile** is recorded in
-`crypto-provider-audit.md` (W-29–W-31); this file states what that profile
-covers and, explicitly, what it does not. QUIC wire choices remain open in
+Status through round 6, with a scoped update for the RFC 10042 TCP client
+method (W-45); the errata survey in §4 is separately dated. The
+[provider audit](crypto-provider-audit.md) records selections for the first
+interoperability profile and the hybrid update. This file records what those
+profiles cover and what they do not. QUIC wire choices remain open in
 `tatami-ssh-design-state-checkpoint.md` (P-04, P-06, AQ-002, AQ-006–AQ-008,
 AQ-018–AQ-023).
 
@@ -34,9 +33,10 @@ acting on it; **deferred** — nothing in the workspace depends on it yet.
 | [RFC 8332](https://www.rfc-editor.org/rfc/rfc8332.html) RSA with SHA-2 | `tatami_ssh_keys`, `tatami_ssh::host::signature` | implemented for RSA host keys (W-43): `ssh-rsa` blob with negotiated `rsa-sha2-512` or `rsa-sha2-256`; RSA/SHA-1 signatures refused | No user authentication. QUIC uses TLS 1.3 RSA-PSS with the same key, not SSH signature encoding. |
 | [RFC 8709](https://www.rfc-editor.org/rfc/rfc8709.html) Ed25519 / Ed448 host and user keys | `tatami_ssh_keys::{blob,ed25519}` (`ed25519`) | **implemented (profile-limited)**, round 4: `ssh-ed25519` public-key blob (§4) and signature blob (§6) decode with exact lengths; verification via `ed25519-dalek` `verify_strict`; RFC 8032 §7.1 TEST 1–3 vectors; invalid points rejected at construction. **Not** implemented: Ed448 (`ssh-ed448`), signing, user keys in userauth. | Host-key verification only; user-key use arrives with `tatami_ssh_auth`. |
 | [RFC 8758](https://www.rfc-editor.org/rfc/rfc8758.html) Deprecating RC4 (`arcfour*`) | `tatami_ssh_tcp::negotiate` | satisfied trivially: the cipher list contains only `aes128-gcm@openssh.com` | Record as MUST NOT when the list grows. |
-| [RFC 9142](https://www.rfc-editor.org/rfc/rfc9142.html) KEX method updates | `tatami_ssh_tcp::negotiate` | **partially met; MUST not implemented**: `curve25519-sha256` (SHOULD) implemented; `ext-info-c` (SHOULD) offered; **`diffie-hellman-group14-sha256` (MUST, §4) is NOT implemented**; `ecdh-sha2-nistp*` (SHOULD) not implemented; `diffie-hellman-group1-sha1` / `rsa1024-sha1` not offered | The profile does not claim RFC 9142 conformance (W-29). Adding group14-sha256 needs an FFC provider and the RFC 8268 bounds check. |
+| [RFC 9142](https://www.rfc-editor.org/rfc/rfc9142.html) KEX method updates | `tatami_ssh_tcp::negotiate` | **partially met; MUST not implemented**: `curve25519-sha256` (SHOULD) implemented; `ext-info-c` (SHOULD) offered; **`diffie-hellman-group14-sha256` (MUST, §4) is NOT implemented**; `ecdh-sha2-nistp{256,384,521}` and `diffie-hellman-group16-sha512` (SHOULD) not implemented; `diffie-hellman-group1-sha1` / `rsa1024-sha1` not offered | RFC 10042 adds a method; it does not satisfy or remove the group14 MUST. No RFC 9142 conformance claim (W-29, W-45). Group14 needs an FFC provider and the RFC 8268 bounds check. |
 | [RFC 5656](https://www.rfc-editor.org/rfc/rfc5656.html) §4 ECDH message structure (`KEX_ECDH_INIT` 30 / `KEX_ECDH_REPLY` 31, `K_S`, `Q_C`/`Q_S`, signature); §6 ECDSA | `tatami_ssh_wire::kex`, `tatami_ssh_tcp::transcript` | **§4 implemented (profile-limited)** as the message and exchange-hash structure used by RFC 8731 (round 4); **§6 implemented for P-256 host keys** (W-43) | P-384/P-521 host keys and `ecdh-sha2-nistp*` key exchange remain unsupported. |
-| [RFC 8731](https://www.rfc-editor.org/rfc/rfc8731.html) `curve25519-sha256`, `curve448-sha512` | `tatami_ssh_tcp::transcript` (`kex`) via `x25519-dalek` | **`curve25519-sha256` implemented (profile-limited)**, round 4: 32-byte `Q_C`/`Q_S` (`ServerEphemeralLength` otherwise), all-zero shared secret aborts (§3, RFC 7748 §6.1), `K` encoded as `mpint`, SHA-256 hash; RFC 7748 §6.1 Alice/Bob vectors as fixtures. `curve448-sha512` not implemented. | Second method only after the RFC 9142 MUST is addressed. |
+| [RFC 8731](https://www.rfc-editor.org/rfc/rfc8731.html) `curve25519-sha256`, `curve448-sha512` | `tatami_ssh_tcp::transcript` (`kex`) via `x25519-dalek` | **`curve25519-sha256` implemented (profile-limited)**, round 4: 32-byte `Q_C`/`Q_S` (`ServerEphemeralLength` otherwise), all-zero shared secret aborts (§3, RFC 7748 §6.1), `K` encoded as `mpint`, SHA-256 hash; RFC 7748 §6.1 Alice/Bob vectors as fixtures. `curve448-sha512` not implemented. | Retained as the classical fallback and as the only method in `ClassicalOnly` (W-45). |
+| [RFC 10042 §§2.1–2.5](https://www.rfc-editor.org/rfc/rfc10042.html#section-2) PQ/traditional hybrid SSH KEX (Informational) | `tatami_ssh_wire::kex`, `tatami_ssh_tcp::{negotiate,transcript,handshake}` (`kex`) | **Client, initial exchange only:** `mlkem768x25519-sha256` (§2.3.3). Messages 30/31 carry `C_INIT`/`S_REPLY`; each share is a single SSH string, ML-KEM bytes first. The SHA-256 combined secret is encoded as a `string` in `H` and in RFC 4253 §7.2 key derivation, not as an `mpint`. | Neither `mlkem768nistp256-sha256` nor `mlkem1024nistp384-sha384` is supported. SNTRUP ([RFC 9941](https://www.rfc-editor.org/rfc/rfc9941.html)) is a different, unsupported method. No change to host signatures or TLS. |
 | [RFC 7748](https://www.rfc-editor.org/rfc/rfc7748.html) X25519 | `x25519-dalek` behind `tatami_ssh_tcp::transcript` | implemented by provider; §6.1 test vectors used | Provider rules in `crypto-provider-audit.md`. |
 | [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032.html) Ed25519 | `ed25519-dalek` behind `tatami_ssh_keys::ed25519` | implemented by provider (verification only); §7.1 vectors used | Same. |
 | [RFC 5647](https://www.rfc-editor.org/rfc/rfc5647.html) AES-GCM for SSH (construction §§6–7) with negotiation per [draft-miller-sshm-aes-gcm-01 §2](https://datatracker.ietf.org/doc/html/draft-miller-sshm-aes-gcm-01) (expired 2026-05-14; no `draft-ietf-sshm-aes-gcm` successor existed at the audit date) and [OpenSSH `PROTOCOL` §1.6](https://raw.githubusercontent.com/openssh/openssh-portable/master/PROTOCOL) | `tatami_ssh_tcp::{gcm,negotiate}` | **implemented (profile-limited)**, round 4: `aes128-gcm@openssh.com` only; `packet_length` as AAD in clear; 12-byte nonce = 4-byte fixed + 64-bit invocation counter incremented per packet, never reset or reused under one key; 16-byte tag; AEAD name in the cipher lists only, MAC lists ignored when an AEAD is selected. RFC 5647's own names `AEAD_AES_128_GCM` / `AEAD_AES_256_GCM` and `aes256-gcm@openssh.com` are **not** offered. | Cite the draft as expired work-in-progress, not a standard. |
@@ -88,7 +88,7 @@ must not treat "RFC 8308 support" as a single switch.
 | **Updates** RFC 4254 | RFC 8308 | From the RFC 4254 errata page header. |
 | **Updates** RFC 4251 | RFC 8308 | From RFC 8308's own header; the RFC 4251 errata page shows no errata. |
 | **Updates** RFC 4250 | RFC 8268, 9142 | From those RFCs' headers; 9142 also updates 4432 and 4462. |
-| **Standalone** (no "Updates" header) | RFC 4256, 5656, 8731 | Register new names; do not change base-RFC text. |
+| **Standalone** (no "Updates" header) | RFC 4256, 5656, 8731, 10042 | Register new names; do not change base-RFC text. |
 | **Standalone** (TLS/QUIC side) | RFC 5705, 7250, 7301, 7748, 8032, 8410, 8446, 9000, 9001 | Touched only by the QUIC diagnostic experiment and the SSH crypto providers; see §1a. |
 | **Non-RFC references** | OpenSSH `PROTOCOL` (AES-GCM §1.6, strict KEX §1.9, ext-info-in-auth §1.10), draft-ietf-sshm-strict-kex-02 (active I-D, not an RFC), draft-miller-sshm-aes-gcm-01 (expired I-D, no WG successor at the audit date), draft-ietf-secsh-filexfer-02 (expired I-D) | Cite as work in progress / vendor documentation, never as standards. |
 | **Errata** | See §4 | Corrections to published text; verified errata are the only ones treated as authoritative here. |
@@ -98,6 +98,7 @@ must not treat "RFC 8308 support" as a single switch.
 Fetched from rfc-editor.org on 2026-09-20 for RFC 4250, 4251, 4252, 4253,
 4254, 8308 and 8332. Not fetched in this pass: RFC 4256, 5656, 6668, 8268,
 8709, 8731, 8758, 9142 — their errata status is **not verified** here.
+The W-45 profile update did not survey RFC 10042 errata.
 
 ### Verified (status "Verified" on rfc-editor.org)
 
@@ -134,11 +135,12 @@ No errata are recorded for RFC 4250, 4251, 8308 or 8332.
 
 ## 5. Crypto profile status
 
-The first interoperability profile (`curve25519-sha256`, `ssh-ed25519`,
-`aes128-gcm@openssh.com`, `none`, strict KEX, `ext-info-c`) is selected and
-implemented; providers, versions, MSRV and `no_std` evidence are in
-`crypto-provider-audit.md`. Round 6 adds opt-in RSA/SHA-2 and ECDSA P-256
-host signatures. Compression remains `none` by policy (W-44). Open gaps:
+[W-45](decisions.md#w-45--hybrid-tcp-client-kex-2026-12-05) extends the original
+W-29 profile: `PreferHybrid` offers `mlkem768x25519-sha256` before
+`curve25519-sha256`. `RequireHybrid` omits the classical method;
+`ClassicalOnly` omits the hybrid. This changes only KEX: Ed25519 (optionally
+RSA/SHA-2 or ECDSA P-256) host signatures, `aes128-gcm@openssh.com`, `none`
+compression, strict KEX and `ext-info-c` are unchanged. Open gaps include
 the RFC 9142 MUST (`diffie-hellman-group14-sha256`), `ecdh-sha2-nistp*`,
 OpenSSH certificates, a standalone packet MAC (RFC 6668; W-30), a second
 cipher, rekeying, the TCP server handshake, and user authentication. Recognising a name in a `KEXINIT` is

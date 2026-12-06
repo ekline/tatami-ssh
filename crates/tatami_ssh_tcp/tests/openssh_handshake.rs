@@ -6,9 +6,11 @@
 //! loopback port with stderr captured, waits for its "Server listening"
 //! line, runs the handshake, then kills the daemon and removes the key.
 //!
-//! When `/usr/sbin/sshd` or `/usr/bin/ssh-keygen` is not executable the
-//! tests print a skip notice and return, so CI without OpenSSH stays green;
-//! locally they run.
+//! Set `TATAMI_REQUIRE_OPENSSH=1` to fail instead of skipping if the tools
+//! are missing. Tests that configure an RFC 10042 peer also skip if that
+//! daemon rejects `mlkem768x25519-sha256`; `TATAMI_REQUIRE_OPENSSH_HYBRID=1`
+//! makes both the tools and hybrid support mandatory. Neither flag depends
+//! on the version banner or on sshd's default KEX list.
 
 #![cfg(all(feature = "std", feature = "kex"))]
 
@@ -22,15 +24,19 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
-use tatami_ssh_keys::trust::PinnedSha256;
-use tatami_ssh_tcp::handshake::{HandshakeConfig, HandshakeOutcome};
+use tatami_ssh_keys::trust::{PinnedSha256, TrustDecision, TrustSource, UntrustedReason};
+use tatami_ssh_tcp::handshake::{HandshakeConfig, HandshakeOutcome, HandshakeReport};
 use tatami_ssh_tcp::io::handshake::{
     HandshakeEnd, HandshakeIo, HandshakeRun, establish_service, run_handshake,
 };
-use tatami_ssh_tcp::negotiate::NegotiationError;
+use tatami_ssh_tcp::negotiate::{KexPolicy, NegotiationError};
+use tatami_ssh_wire::kexinit::{OwnedKexInit, classify_kex_name};
 
 const SSHD: &str = "/usr/sbin/sshd";
 const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+const HYBRID: &str = "mlkem768x25519-sha256";
+const CLASSICAL: &str = "curve25519-sha256";
+const REQUIRE_HYBRID: &str = "TATAMI_REQUIRE_OPENSSH_HYBRID";
 
 fn is_executable(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -44,8 +50,9 @@ fn openssh_available(test: &str) -> bool {
     for bin in [SSHD, SSH_KEYGEN] {
         if !is_executable(bin) {
             assert!(
-                std::env::var_os("TATAMI_REQUIRE_OPENSSH").is_none(),
-                "{test}: {bin} is not executable but TATAMI_REQUIRE_OPENSSH is set"
+                std::env::var_os("TATAMI_REQUIRE_OPENSSH").is_none()
+                    && std::env::var_os(REQUIRE_HYBRID).is_none(),
+                "{test}: {bin} is not executable but OpenSSH interoperability is required"
             );
             eprintln!(
                 "SKIP {test}: {bin} is not executable; OpenSSH interoperability not exercised"
@@ -90,19 +97,45 @@ struct Sshd {
 }
 
 impl Sshd {
-    /// Starts sshd, retrying on an ephemeral-port race ("Address already in
-    /// use" when another process bound the port between our probe bind and
-    /// sshd's bind). Bounded to a few attempts.
     fn start(extra_options: &[&str]) -> Sshd {
+        Self::start_retrying(extra_options)
+            .unwrap_or_else(|log| panic!("sshd exited early:\n{log}"))
+    }
+
+    /// Probe the daemon we actually use by configuring its exact KEX list.
+    /// Only its explicit rejection of the hybrid method is an optional skip;
+    /// a broken fixture or a failed handshake is always a test failure.
+    fn start_hybrid(test: &str, methods: &[&str]) -> Option<Sshd> {
+        if !openssh_available(test) {
+            return None;
+        }
+        let option = format!("KexAlgorithms={}", methods.join(","));
+        match Self::start_retrying(&[&option]) {
+            Ok(sshd) => Some(sshd),
+            Err(log) if log.contains(&format!("Unsupported KEX algorithm \"{HYBRID}\"")) => {
+                assert!(
+                    std::env::var_os(REQUIRE_HYBRID).is_none(),
+                    "{test}: {REQUIRE_HYBRID} is set:\n{log}"
+                );
+                eprintln!("SKIP {test}: {log}");
+                None
+            }
+            Err(log) => panic!("{test}: sshd exited early:\n{log}"),
+        }
+    }
+
+    /// Retry only an ephemeral-port race between our probe bind and sshd.
+    fn start_retrying(extra_options: &[&str]) -> Result<Sshd, String> {
         let mut last = String::new();
         for _ in 0..5 {
             match Self::try_start(extra_options) {
-                Ok(sshd) => return sshd,
                 Err(log) if log.contains("Address already in use") => last = log,
-                Err(log) => panic!("sshd exited early:\n{log}"),
+                result => return result,
             }
         }
-        panic!("sshd could not bind an ephemeral port after 5 attempts:\n{last}");
+        Err(format!(
+            "sshd could not bind an ephemeral port after 5 attempts:\n{last}"
+        ))
     }
 
     fn try_start(extra_options: &[&str]) -> Result<Sshd, String> {
@@ -128,7 +161,8 @@ impl Sshd {
         );
         let supports_penalties = String::from_utf8_lossy(&config.stdout)
             .lines()
-            .any(|line| line.split_whitespace().next() == Some("persourcepenalties"));
+            .filter_map(|line| line.split_whitespace().next())
+            .any(|name| name.eq_ignore_ascii_case("PerSourcePenalties"));
 
         // The operator's independent fingerprint source.
         let output = Command::new(SSH_KEYGEN)
@@ -189,6 +223,7 @@ impl Sshd {
         }
         let command_line = format!("{SSHD} {}", args.join(" "));
         let mut child = Command::new(SSHD)
+            .env("LC_ALL", "C")
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -340,18 +375,42 @@ fn assert_no_authentication_attempt(log: &str) {
     }
 }
 
-#[test]
-fn default_sshd_completes_the_profile_handshake() {
-    if !openssh_available("default_sshd_completes_the_profile_handshake") {
-        return;
+fn with_policy(kex_policy: KexPolicy) -> HandshakeConfig {
+    HandshakeConfig {
+        kex_policy,
+        ..HandshakeConfig::default()
     }
-    let sshd = Sshd::start(&[]);
-    let run = sshd.run(HandshakeConfig::default(), sshd.pin);
+}
+
+fn methods(proposal: &OwnedKexInit) -> Vec<&str> {
+    proposal
+        .kex_algorithms
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !classify_kex_name(name.as_bytes()).is_marker())
+        .collect()
+}
+
+fn assert_offers(run: &HandshakeRun, client: &[&str], server: &[&str]) {
+    let advertised = &run.report.advertised;
+    assert_eq!(
+        methods(&advertised.client),
+        client,
+        "client KEXINIT methods"
+    );
+    assert_eq!(
+        methods(advertised.server.as_ref().expect("server KEXINIT")),
+        server,
+        "sshd KEXINIT methods"
+    );
+}
+
+fn assert_completed(sshd: &Sshd, run: &HandshakeRun, expected_kex: &str) {
     let log = sshd.wait_for_log("tatami diagnostic complete");
-    sshd.print_evidence(&run, &log);
+    sshd.print_evidence(run, &log);
 
     assert_eq!(
-        outcome(&run),
+        outcome(run),
         &HandshakeOutcome::Completed,
         "{}",
         run.end.label()
@@ -363,7 +422,7 @@ fn default_sshd_completes_the_profile_handshake() {
         .expect("server identification");
     assert!(ident.software_version.starts_with("OpenSSH_"), "{ident:?}");
     let selected = r.selected.as_ref().expect("negotiated");
-    assert_eq!(selected.kex, "curve25519-sha256");
+    assert_eq!(selected.kex, expected_kex);
     assert_eq!(selected.host_key, "ssh-ed25519");
     assert_eq!(
         selected.encryption_client_to_server,
@@ -375,12 +434,17 @@ fn default_sshd_completes_the_profile_handshake() {
     );
     assert_eq!(selected.mac_client_to_server.as_str(), "implicit (AEAD)");
     assert_eq!(selected.compression_client_to_server, "none");
-    assert!(selected.ext_info, "OpenSSH offers ext-info-s");
-    assert!(
-        r.strict_kex.negotiated,
-        "OpenSSH offers kex-strict-s-v00@openssh.com"
+    let server = r.advertised.server.as_ref().expect("server KEXINIT");
+    let offers = |marker| server.kex_algorithms.iter().any(|k| k == marker);
+    assert_eq!(selected.ext_info, offers("ext-info-s"));
+    assert_eq!(
+        r.strict_kex.server_pre_standard,
+        offers("kex-strict-s-v00@openssh.com")
     );
-    assert!(r.strict_kex.server_pre_standard);
+    assert_eq!(
+        r.strict_kex.negotiated,
+        offers("kex-strict-s-v00@openssh.com") || offers("kex-strict-s")
+    );
     assert_eq!(r.kexinit_was_first_packet, Some(true));
     let host_key = r.host_key.as_ref().expect("host key");
     assert_eq!(host_key.algorithm, "ssh-ed25519");
@@ -390,7 +454,12 @@ fn default_sshd_completes_the_profile_handshake() {
     );
     assert_eq!(host_key.fingerprint.to_string(), sshd.fingerprint_text);
     assert_eq!(r.signature_valid, Some(true));
-    assert!(r.trust.map(|t| t.is_trusted()).unwrap_or(false));
+    assert_eq!(
+        r.trust,
+        Some(TrustDecision::Trusted {
+            source: TrustSource::PinnedFingerprint
+        })
+    );
     assert!(r.newkeys_sent && r.newkeys_received);
     let ext = r.ext_info.as_ref().expect("protected phase reached");
     assert!(ext.received, "OpenSSH sends EXT_INFO right after NEWKEYS");
@@ -423,6 +492,66 @@ fn default_sshd_completes_the_profile_handshake() {
         "no disconnect line:\n{log}"
     );
     assert_no_authentication_attempt(&log);
+}
+
+#[test]
+fn default_sshd_completes_the_profile_handshake() {
+    if !openssh_available("default_sshd_completes_the_profile_handshake") {
+        return;
+    }
+    let sshd = Sshd::start(&[]);
+    let run = sshd.run(HandshakeConfig::default(), sshd.pin);
+    let server = run
+        .report
+        .advertised
+        .server
+        .as_ref()
+        .expect("server KEXINIT");
+    let expected = if methods(server).contains(&HYBRID) {
+        HYBRID
+    } else {
+        CLASSICAL
+    };
+    assert_completed(&sshd, &run, expected);
+}
+
+#[test]
+fn default_prefers_hybrid_even_when_sshd_lists_classical_first() {
+    let Some(sshd) = Sshd::start_hybrid(
+        "default_prefers_hybrid_even_when_sshd_lists_classical_first",
+        &[CLASSICAL, HYBRID],
+    ) else {
+        return;
+    };
+    let config = HandshakeConfig::default();
+    assert_eq!(config.kex_policy, KexPolicy::PreferHybrid);
+    let run = sshd.run(config, sshd.pin);
+    assert_offers(&run, &[HYBRID, CLASSICAL], &[CLASSICAL, HYBRID]);
+    assert_completed(&sshd, &run, HYBRID);
+}
+
+#[test]
+fn require_hybrid_completes_against_hybrid_only_sshd() {
+    let Some(sshd) = Sshd::start_hybrid(
+        "require_hybrid_completes_against_hybrid_only_sshd",
+        &[HYBRID],
+    ) else {
+        return;
+    };
+    let run = sshd.run(with_policy(KexPolicy::RequireHybrid), sshd.pin);
+    assert_offers(&run, &[HYBRID], &[HYBRID]);
+    assert_completed(&sshd, &run, HYBRID);
+}
+
+#[test]
+fn classical_only_client_completes_against_sshd() {
+    if !openssh_available("classical_only_client_completes_against_sshd") {
+        return;
+    }
+    let sshd = Sshd::start(&[]);
+    let run = sshd.run(with_policy(KexPolicy::ClassicalOnly), sshd.pin);
+    assert_eq!(methods(&run.report.advertised.client), [CLASSICAL]);
+    assert_completed(&sshd, &run, CLASSICAL);
 }
 
 #[test]
@@ -463,12 +592,17 @@ fn service_handoff_leaves_the_verified_socket_open() {
     assert_no_authentication_attempt(&log);
 }
 
-#[test]
-fn wrong_pin_stops_before_newkeys_against_sshd() {
-    if !openssh_available("wrong_pin_stops_before_newkeys_against_sshd") {
-        return;
-    }
-    let sshd = Sshd::start(&[]);
+fn assert_before_newkeys(r: &HandshakeReport) {
+    assert!(!r.newkeys_sent);
+    assert!(!r.newkeys_received);
+    assert_eq!(r.protected_packets_sent, 0);
+    assert_eq!(r.protected_packets_received, 0);
+    assert!(r.ext_info.is_none(), "protected phase never began");
+    assert!(r.service_accepted.is_none());
+    assert!(!r.user_authenticated);
+}
+
+fn assert_wrong_pin(sshd: &Sshd, config: HandshakeConfig, expected_kex: &str) {
     // Flip one character of the operator's fingerprint (keep it valid
     // base64 so the pin still parses).
     let mut chars: Vec<char> = sshd.fingerprint_text.chars().collect();
@@ -478,12 +612,15 @@ fn wrong_pin_stops_before_newkeys_against_sshd() {
     assert_ne!(flipped, sshd.fingerprint_text);
     let wrong_pin: Sha256Fingerprint = flipped.parse().expect("flipped pin parses");
 
-    let run = sshd.run(HandshakeConfig::default(), wrong_pin);
+    let run = sshd.run(config, wrong_pin);
     let log = sshd.wait_for_log("Connection closed by");
     sshd.print_evidence(&run, &log);
 
-    assert!(
-        matches!(outcome(&run), HandshakeOutcome::HostNotTrusted { .. }),
+    assert_eq!(
+        outcome(&run),
+        &HandshakeOutcome::HostNotTrusted {
+            reason: UntrustedReason::FingerprintMismatch
+        },
         "{}",
         run.end.label()
     );
@@ -494,11 +631,8 @@ fn wrong_pin_stops_before_newkeys_against_sshd() {
         "the key is genuine, just not the pinned one"
     );
     assert_eq!(r.host_key.as_ref().unwrap().fingerprint, sshd.pin);
-    assert!(!r.newkeys_sent);
-    assert!(!r.newkeys_received);
-    assert_eq!(r.protected_packets_sent, 0);
-    assert!(r.ext_info.is_none(), "protected phase never began");
-    assert!(r.service_accepted.is_none());
+    assert_eq!(r.selected.as_ref().unwrap().kex, expected_kex);
+    assert_before_newkeys(r);
 
     // The connection closed during KEX: no disconnect message from us, no
     // service request, no authentication.
@@ -506,6 +640,26 @@ fn wrong_pin_stops_before_newkeys_against_sshd() {
     assert!(!log.contains("Received disconnect"), "{log}");
     assert!(!log.contains("tatami diagnostic complete"), "{log}");
     assert_no_authentication_attempt(&log);
+}
+
+#[test]
+fn wrong_pin_stops_before_newkeys_against_sshd() {
+    if !openssh_available("wrong_pin_stops_before_newkeys_against_sshd") {
+        return;
+    }
+    let sshd = Sshd::start(&["KexAlgorithms=curve25519-sha256"]);
+    assert_wrong_pin(&sshd, HandshakeConfig::default(), CLASSICAL);
+}
+
+#[test]
+fn wrong_pin_stops_before_newkeys_with_required_hybrid() {
+    let Some(sshd) = Sshd::start_hybrid(
+        "wrong_pin_stops_before_newkeys_with_required_hybrid",
+        &[HYBRID],
+    ) else {
+        return;
+    };
+    assert_wrong_pin(&sshd, with_policy(KexPolicy::RequireHybrid), HYBRID);
 }
 
 #[test]
@@ -519,43 +673,44 @@ fn sshd_restricted_to_the_profile_completes() {
         "Ciphers=aes128-gcm@openssh.com",
     ]);
     let run = sshd.run(HandshakeConfig::default(), sshd.pin);
-    let log = sshd.wait_for_log("tatami diagnostic complete");
-    sshd.print_evidence(&run, &log);
-
-    assert_eq!(
-        outcome(&run),
-        &HandshakeOutcome::Completed,
-        "{}",
-        run.end.label()
-    );
-    let r = &run.report;
-    let server = r.advertised.server.as_ref().expect("server KEXINIT");
-    // With the restriction the server's method list is exactly our method
-    // plus its markers.
-    assert!(
-        server
-            .kex_algorithms
-            .iter()
-            .any(|k| k == "curve25519-sha256")
-    );
-    assert!(
-        server
-            .kex_algorithms
-            .iter()
-            .all(|k| k == "curve25519-sha256"
-                || k.starts_with("ext-info")
-                || k.starts_with("kex-strict")),
-        "{:?}",
-        server.kex_algorithms
-    );
+    assert_offers(&run, &[HYBRID, CLASSICAL], &[CLASSICAL]);
+    assert_completed(&sshd, &run, CLASSICAL);
+    let server = run
+        .report
+        .advertised
+        .server
+        .as_ref()
+        .expect("server KEXINIT");
     assert_eq!(
         server.encryption_client_to_server,
         ["aes128-gcm@openssh.com"]
     );
     assert_eq!(server.server_host_key_algorithms, ["ssh-ed25519"]);
-    assert_eq!(r.selected.as_ref().unwrap().kex, "curve25519-sha256");
-    assert_eq!(r.service_accepted.as_deref(), Some("ssh-userauth"));
-    assert!(log.contains("tatami diagnostic complete"), "{log}");
+}
+
+#[test]
+fn require_hybrid_rejects_classical_only_sshd_before_newkeys() {
+    // No hybrid capability needed on sshd: this must run on older OpenSSH too.
+    if !openssh_available("require_hybrid_rejects_classical_only_sshd_before_newkeys") {
+        return;
+    }
+    let sshd = Sshd::start(&["KexAlgorithms=curve25519-sha256"]);
+    let run = sshd.run(with_policy(KexPolicy::RequireHybrid), sshd.pin);
+    let log = sshd.wait_for_log("no matching key exchange method found");
+    sshd.print_evidence(&run, &log);
+    assert_eq!(
+        outcome(&run),
+        &HandshakeOutcome::NegotiationFailed(NegotiationError::NoCommonKex)
+    );
+    assert_offers(&run, &[HYBRID], &[CLASSICAL]);
+    let r = &run.report;
+    assert!(r.selected.is_none() && r.host_key.is_none() && r.trust.is_none());
+    assert_before_newkeys(r);
+    assert!(
+        log.contains("no matching key exchange method found"),
+        "{log}"
+    );
+    assert!(log.contains(HYBRID), "our offer is in sshd's log:\n{log}");
     assert_no_authentication_attempt(&log);
 }
 

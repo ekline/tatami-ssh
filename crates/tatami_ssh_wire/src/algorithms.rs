@@ -1,11 +1,13 @@
-//! Algorithm, marker and service names used by the first interoperability
-//! profile (`docs/crypto-provider-audit.md`).
+//! Algorithm, marker and service names used by the SSH transport.
 //!
 //! These are byte-string constants for building and comparing name lists
 //! and `string` fields. Listing a name here is not a claim that the
 //! workspace implements it; negotiation policy lives in the transport
 //! drivers. Markers are entries of `kex_algorithms` that are never
 //! key-exchange methods; see [`crate::kexinit::classify_kex_name`].
+
+/// Hybrid key-exchange method `mlkem768x25519-sha256` (RFC 10042).
+pub const MLKEM768X25519_SHA256: &[u8] = b"mlkem768x25519-sha256";
 
 /// Key-exchange method `curve25519-sha256` (RFC 8731 §3).
 pub const CURVE25519_SHA256: &[u8] = b"curve25519-sha256";
@@ -83,6 +85,7 @@ mod tests {
     #[test]
     fn every_constant_is_a_valid_ssh_name() {
         for name in [
+            MLKEM768X25519_SHA256,
             CURVE25519_SHA256,
             SSH_ED25519,
             SSH_RSA,
@@ -118,6 +121,8 @@ mod tests {
         ] {
             assert!(classify_kex_name(marker).is_marker(), "{marker:?}");
         }
-        assert_eq!(classify_kex_name(CURVE25519_SHA256), KexName::Method);
+        for method in [MLKEM768X25519_SHA256, CURVE25519_SHA256] {
+            assert_eq!(classify_kex_name(method), KexName::Method);
+        }
     }
 }

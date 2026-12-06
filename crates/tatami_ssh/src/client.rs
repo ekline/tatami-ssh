@@ -528,6 +528,9 @@ pub mod handshake {
     //! extension_names}`, `service_accepted`, `server_disconnect`, `outcome`,
     //! `outcome_code`, `negotiation_error_code`, `user_authenticated`
     //! (always `false`), `rekey_supported` (always `false`), `elapsed_ms`.
+    //! `advertised.server.kex_algorithms` lists the peer's offers, not the
+    //! negotiated method. `selected.kex` names that method if negotiation
+    //! succeeded; it does not imply the key exchange completed.
     //! Fields that could not be observed are `null`, never guessed.
 
     use alloc::string::{String, ToString};
@@ -566,7 +569,7 @@ pub mod handshake {
         pub trust: TrustConfig,
         /// Host timing policy (connect deadline, overall deadline).
         pub io: HandshakeIo,
-        /// Portable handshake configuration (markers, limits, service).
+        /// Portable handshake configuration (KEX policy, markers, limits, service).
         pub config: HandshakeConfig,
     }
 
@@ -997,13 +1000,16 @@ pub mod handshake {
             w,
             "Algorithm negotiation (RFC 4253 §7.1; markers are never selected):"
         )?;
+        let selected_kex = sel.map(|n| n.kex.as_str());
         write_field(
             w,
             "KEX",
             &c.kex_algorithms,
             s.map(|s| &s.kex_algorithms[..]),
-            sel.map(|n| n.kex.as_str()),
-            None,
+            selected_kex,
+            (selected_kex == Some("curve25519-sha256")).then_some(
+                "classical compatibility method selected; use --require-hybrid-kex to refuse it",
+            ),
         )?;
         write_field(
             w,
@@ -1903,7 +1909,7 @@ pub mod handshake {
                     },
                     None
                 ),
-                "unexpected message number 200 while awaiting KEX_ECDH_REPLY"
+                "unexpected message number 200 while awaiting key exchange reply"
             );
         }
     }

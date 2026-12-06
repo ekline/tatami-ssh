@@ -6,7 +6,8 @@
 //! # Input layout
 //!
 //! ```text
-//! byte 0   bit 0: client is Tatami's `ClientProposal` (else fuzz lists)
+//! byte 0   bit 0: try Tatami's `ClientProposal` under all three KEX policies
+//!                 against the same server (else two fuzz lists)
 //!          bit 1: proposal advertises ext-info-c
 //!          bit 2: proposal offers strict KEX (both spellings)
 //!          bit 3: also feed the raw remainder to `KexInit::decode` as a
@@ -41,7 +42,7 @@
 //!   for the first field outside the profile).
 //! - `ClientProposal::encode` equals a hand-assembled `KEXINIT` (with the
 //!   configured host-key list as `server_host_key_algorithms`),
-//!   `kex_algorithms()` lists the method then the markers in order, decode
+//!   `kex_algorithms()` lists the policy's methods then the markers in order, decode
 //!   returns the lists, and `negotiate(ours, server)` equals the model.
 //! - Host-key algorithms: `HostKeyAlgorithms::new` refuses exactly an empty
 //!   list (`Empty`) or the first repeated scheme (`Duplicate`), else keeps
@@ -57,13 +58,13 @@
 //!   `Display` is non-empty for every error and direction.
 
 use libfuzzer_sys::fuzz_target;
-use tatami_ssh_fuzz_protocol::kex_support::lists::{Lists, gen_lists};
+use tatami_ssh_fuzz_protocol::kex_support::lists::{CLASSICAL, HYBRID, Lists, gen_lists, methods};
 use tatami_ssh_fuzz_protocol::kex_support::negotiate_ref;
 use tatami_ssh_fuzz_protocol::tcp_support::Cursor;
 use tatami_ssh_keys::algorithm::SignatureScheme;
 use tatami_ssh_tcp::negotiate::{
-    ClientProposal, Direction, HostKeyAlgorithms, HostKeyAlgorithmsError, Mac, NegotiationError,
-    StrictKex, is_aead, negotiate,
+    ClientProposal, Direction, HostKeyAlgorithms, HostKeyAlgorithmsError, KexMethod, KexPolicy,
+    Mac, NegotiationError, StrictKex, is_aead, negotiate,
 };
 use tatami_ssh_wire::kexinit::{KexInit, KexName, classify_kex_name};
 
@@ -132,6 +133,14 @@ fn check_pair(client: &Lists, server: &Lists) {
             if !server.first_kex_packet_follows {
                 assert!(!n.server_guess_wrong);
             }
+            assert_eq!(
+                n.kex_method(),
+                match n.kex.as_bytes() {
+                    HYBRID => Some(KexMethod::MlKem768X25519),
+                    CLASSICAL => Some(KexMethod::Curve25519),
+                    _ => None,
+                }
+            );
             let known = negotiate_ref::HOST_KEY_SCHEMES.contains(&n.host_key.as_str());
             assert_eq!(n.host_key_scheme().is_some(), known, "{}", n.host_key);
             if let Some(s) = n.host_key_scheme() {
@@ -227,14 +236,33 @@ fn check_proposal(
     host_keys: HostKeyAlgorithms,
     server: &Lists,
 ) {
+    assert_eq!(KexPolicy::default(), KexPolicy::PreferHybrid);
+    for policy in [
+        KexPolicy::PreferHybrid,
+        KexPolicy::RequireHybrid,
+        KexPolicy::ClassicalOnly,
+    ] {
+        check_policy(cookie, policy, ext_info, strict, host_keys, server);
+    }
+}
+
+fn check_policy(
+    cookie: [u8; 16],
+    policy: KexPolicy,
+    ext_info: bool,
+    strict: bool,
+    host_keys: HostKeyAlgorithms,
+    server: &Lists,
+) {
     let p = ClientProposal {
         cookie,
+        kex_policy: policy,
         advertise_ext_info: ext_info,
         offer_strict_kex: strict,
         host_key_algorithms: host_keys,
     };
     let names: Vec<&[u8]> = host_keys.as_slice().iter().map(|s| s.name()).collect();
-    let ours = Lists::tatami_client_with_host_keys(cookie, ext_info, strict, &names);
+    let ours = Lists::tatami_client_with_host_keys(cookie, policy, ext_info, strict, &names);
     let encoded = p.encode().expect("fixed proposal encodes");
     assert_eq!(
         encoded,
@@ -245,7 +273,7 @@ fn check_proposal(
     assert_eq!(
         p.kex_algorithms(),
         kex,
-        "kex_algorithms() order: method, ext-info-c, both strict spellings"
+        "kex_algorithms() order: policy methods, ext-info-c, both strict spellings"
     );
     let k = KexInit::decode(&encoded).expect("proposal decodes");
     assert_eq!(k.cookie, &cookie);
@@ -286,6 +314,10 @@ fn check_proposal(
         .iter()
         .copied()
         .find(|sch| server.host_key.iter().any(|h| h == sch.name()));
+    let first_method = methods(policy)
+        .iter()
+        .copied()
+        .find(|m| s.kex_algorithms.contains(m));
     match negotiate(&k, &s) {
         Ok(n) => {
             assert_eq!(
@@ -293,14 +325,19 @@ fn check_proposal(
                 Ok(()),
                 "our proposal can only select the profile"
             );
-            assert_eq!(n.kex, "curve25519-sha256");
+            assert_eq!(
+                Some(n.kex.as_bytes()),
+                first_method,
+                "first allowed method for {policy:?}"
+            );
             let want = first_shared.expect("a host key was selected");
             assert_eq!(n.host_key.as_bytes(), want.name(), "first shared scheme");
             assert_eq!(n.host_key_scheme(), Some(want));
             assert_eq!(n.ext_info, server.kex.contains(&b"ext-info-s".to_vec()));
         }
-        Err(NegotiationError::NoCommonKex) => {}
+        Err(NegotiationError::NoCommonKex) => assert!(first_method.is_none()),
         Err(e) => {
+            assert!(first_method.is_some());
             if first_shared.is_none() {
                 assert_eq!(e, NegotiationError::NoCommonHostKey);
             }
