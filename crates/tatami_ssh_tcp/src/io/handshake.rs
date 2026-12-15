@@ -48,20 +48,19 @@ use tatami_ssh_keys::trust::HostTrustPolicy;
 use super::seam::{Clock, Conn, SystemClock, remaining_until, write_all_by};
 use super::{ConnectError, IoConfig, connect, is_timeout};
 use crate::handshake::{
-    ClientHandshake, HandshakeConfig, HandshakeOutcome, HandshakeReport, Phase, ServiceTransport,
-    Step,
+    ClientHandshake, HandshakeConfig, HandshakeInitError, HandshakeOutcome, HandshakeReport, Phase,
+    ServiceTransport, Step,
 };
 
 /// Host-side timing policy for a handshake run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandshakeIo {
-    /// Deadline for the connect phase across all address attempts.
+    /// Shared budget for all address attempts, starting after name resolution.
     pub connect_timeout: Duration,
     /// Single deadline from connect success to a terminal outcome,
     /// covering every write and read.
     pub overall_timeout: Duration,
-    /// Size of each socket read (further bounded by the state machine's
-    /// remaining buffer room).
+    /// Requested read size, clamped to 1–65536 bytes and limited by handshake room.
     pub read_chunk: usize,
 }
 
@@ -76,8 +75,8 @@ impl Default for HandshakeIo {
 }
 
 impl HandshakeIo {
-    /// Resolves and connects under [`HandshakeIo::connect_timeout`] (see
-    /// [`connect`] for the address-attempt policy).
+    /// Resolves synchronously without a timeout, then connects under
+    /// [`HandshakeIo::connect_timeout`] (see [`super::connect`]).
     pub fn connect(&self, host: &str, port: u16) -> Result<TcpStream, ConnectError> {
         connect(
             host,
@@ -186,8 +185,9 @@ impl CryptoRng for OsEntropy {}
 /// down. The overall deadline starts when this function is called.
 ///
 /// Returns `Err` only for failures before any byte is exchanged: the
-/// socket's addresses could not be read, the configured software version or
-/// host-key algorithm list is invalid, or the OS entropy source failed.
+/// invalid timeout, socket address lookup, or handshake initialization.
+/// Initialization errors retain [`HandshakeInitError`] in [`io::Error::get_ref`];
+/// entropy failures use [`io::ErrorKind::Other`], not `InvalidInput`.
 pub fn run_handshake(
     mut stream: TcpStream,
     config: HandshakeConfig,
@@ -196,7 +196,7 @@ pub fn run_handshake(
     io: &HandshakeIo,
 ) -> io::Result<HandshakeRun> {
     let started = Instant::now();
-    let deadline = started + io.overall_timeout;
+    let deadline = super::checked_deadline(started, io.overall_timeout)?;
     let peer = stream.peer_addr()?;
     let local = stream.local_addr()?;
     let mut handshake = new_client(config, provider)?;
@@ -233,7 +233,15 @@ fn new_client(
         Some(p) => ClientHandshake::with_signature_provider(config, &mut OsEntropy, p),
         None => ClientHandshake::new(config, &mut OsEntropy),
     }
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+    .map_err(init_error)
+}
+
+fn init_error(error: HandshakeInitError) -> io::Error {
+    let kind = match error {
+        HandshakeInitError::Entropy(_) => io::ErrorKind::Other,
+        _ => io::ErrorKind::InvalidInput,
+    };
+    io::Error::new(kind, error)
 }
 
 /// Establishes a server-verified TCP transport without the diagnostic exit.
@@ -253,14 +261,7 @@ pub fn establish_service(
         phase: Phase::ServerIdentification,
         error,
     };
-    let deadline = Instant::now()
-        .checked_add(io.overall_timeout)
-        .ok_or_else(|| {
-            setup(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "handshake timeout too large",
-            ))
-        })?;
+    let deadline = super::checked_deadline(Instant::now(), io.overall_timeout).map_err(setup)?;
     let read_timeout = stream.read_timeout().map_err(setup)?;
     let write_timeout = stream.write_timeout().map_err(setup)?;
     let mut handshake = new_client(config, provider).map_err(setup)?;
@@ -315,7 +316,7 @@ fn drive_on<C: Conn, K: Clock>(
     chunk: usize,
     advance: fn(&mut ClientHandshake) -> Option<Step>,
 ) -> Option<HandshakeEnd> {
-    let mut buf = std::vec![0u8; chunk.min(handshake.room()).max(1)];
+    let mut buf = super::read_buffer(chunk, handshake.room());
     loop {
         let error = match advance(handshake)? {
             Step::Finished(outcome) => return Some(HandshakeEnd::Finished(*outcome)),
@@ -773,7 +774,7 @@ mod tests {
             std::vec![data(&wire), ReadEvent::Eof],
             Vec::new(),
             ms(5_000),
-            8192,
+            usize::MAX,
         );
         assert_eq!(
             out.outcome(),
@@ -936,6 +937,42 @@ mod tests {
         assert_ne!(OsEntropy.next_u64(), OsEntropy.next_u64());
         let hs = ClientHandshake::new(config(), &mut OsEntropy).unwrap();
         assert_eq!(hs.phase(), Phase::ServerIdentification);
+    }
+
+    #[test]
+    fn setup_keeps_typed_errors_and_distinguishes_entropy() {
+        let mut invalid = config();
+        invalid.software_version.clear();
+        let err = new_client(invalid, None).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(matches!(
+            err.get_ref().unwrap().downcast_ref::<HandshakeInitError>(),
+            Some(HandshakeInitError::Identification(_))
+        ));
+
+        let code = core::num::NonZeroU32::new(rand_core::Error::CUSTOM_START).unwrap();
+        let err = init_error(HandshakeInitError::Entropy(code.into()));
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(
+            matches!(err.get_ref().unwrap().downcast_ref::<HandshakeInitError>(),
+            Some(HandshakeInitError::Entropy(e)) if e.code() == Some(code))
+        );
+    }
+
+    #[test]
+    fn oversized_handshake_deadlines_fail_before_io() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = || TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let io = HandshakeIo {
+            overall_timeout: Duration::MAX,
+            ..HandshakeIo::default()
+        };
+        let err = run_handshake(stream(), config(), &pin(), None, &io).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            matches!(establish_service(stream(), config(), &pin(), None, &io),
+            Err(HandshakeEnd::Io { error, .. }) if error.kind() == io::ErrorKind::InvalidInput)
+        );
     }
 
     #[test]

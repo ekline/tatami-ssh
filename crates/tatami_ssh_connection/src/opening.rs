@@ -50,7 +50,8 @@
 //! **never reused** by this engine version. Channel close is not yet
 //! modelled, so no number is ever released; when close arrives, release
 //! must wait until the peer can no longer send a message naming the number.
-//! Exhausting the 32-bit space yields [`OpenError::NumbersExhausted`].
+//! Exhausting the 32-bit space yields [`OpenError::NumbersExhausted`] on
+//! open and [`HandleError::NumbersExhausted`] on accept.
 //!
 //! RFC 4254 has no message for withdrawing an `OPEN`. When the application
 //! cancels a pending outgoing open, the local number is moved to a bounded
@@ -416,6 +417,8 @@ pub enum HandleError {
     /// The handle does not refer to a live channel (never existed, already
     /// resolved, or its slot has since been reused).
     Stale,
+    /// Acceptance ran out of local numbers and refused the incoming open.
+    NumbersExhausted,
     /// The channel exists but is not in the phase the command requires.
     WrongPhase {
         /// The channel's actual phase.
@@ -427,6 +430,7 @@ impl fmt::Display for HandleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HandleError::Stale => f.write_str("stale channel handle"),
+            HandleError::NumbersExhausted => f.write_str("local channel numbers exhausted"),
             HandleError::WrongPhase { actual } => write!(f, "channel is {actual:?}"),
         }
     }
@@ -541,7 +545,7 @@ impl OpeningEngine {
         if self.live >= self.limits.max_channels {
             return Err(OpenError::TooManyChannels);
         }
-        let local_number = self.allocate_number()?;
+        let local_number = self.allocate_number().ok_or(OpenError::NumbersExhausted)?;
         let handle = self.insert(State::PendingOutgoing {
             channel_type: params.channel_type.clone(),
             local_number,
@@ -580,6 +584,9 @@ impl OpeningEngine {
 
     /// Accepts a pending incoming open. Queues a confirmation and
     /// establishes the channel.
+    ///
+    /// On [`HandleError::NumbersExhausted`] the handle is retired and an
+    /// `OPEN_FAILURE` with `SSH_OPEN_RESOURCE_SHORTAGE` is queued instead.
     pub fn accept(
         &mut self,
         handle: ChannelHandle,
@@ -597,21 +604,14 @@ impl OpeningEngine {
             });
         };
         let (channel_type, peer_number, peer) = (channel_type.clone(), *peer_number, *peer);
-        let local_number = self.allocate_number().map_err(|_| HandleError::WrongPhase {
-            // Number exhaustion on accept is surfaced as a refusal instead.
-            actual: Phase::PendingIncoming,
-        });
-        let local_number = match local_number {
-            Ok(n) => n,
-            Err(_) => {
-                self.refuse_with(
-                    handle,
-                    peer_number,
-                    open_failure_reason::RESOURCE_SHORTAGE,
-                    b"channel numbers exhausted".to_vec(),
-                );
-                return Err(HandleError::Stale);
-            }
+        let Some(local_number) = self.allocate_number() else {
+            self.refuse_with(
+                handle,
+                peer_number,
+                open_failure_reason::RESOURCE_SHORTAGE,
+                b"channel numbers exhausted".to_vec(),
+            );
+            return Err(HandleError::NumbersExhausted);
         };
         self.set(
             handle,
@@ -871,16 +871,16 @@ impl OpeningEngine {
         })
     }
 
-    fn allocate_number(&mut self) -> Result<LocalNumber, OpenError> {
+    fn allocate_number(&mut self) -> Option<LocalNumber> {
         if self.numbers_exhausted {
-            return Err(OpenError::NumbersExhausted);
+            return None;
         }
         let n = self.next_local;
         match n.checked_add(1) {
             Some(next) => self.next_local = next,
             None => self.numbers_exhausted = true,
         }
-        Ok(LocalNumber(n))
+        Some(LocalNumber(n))
     }
 
     fn insert(&mut self, state: State) -> ChannelHandle {
@@ -1468,6 +1468,40 @@ mod tests {
             }
         );
         assert_eq!(e.pending_incoming(), 1);
+    }
+
+    #[test]
+    fn exhausted_accept_refuses_once_then_handle_is_stale() {
+        let mut e = engine();
+        e.next_local = u32::MAX;
+        e.open(session(1)).unwrap();
+        e.next_outgoing().unwrap();
+        let Event::IncomingOpen { handle, .. } = e.handle_open(&peer_open(9, b"session")).unwrap()
+        else {
+            panic!()
+        };
+        let params = || AcceptParams {
+            local: credit(10, 20),
+            type_specific: Vec::new(),
+        };
+        assert_eq!(
+            e.accept(handle, params()),
+            Err(HandleError::NumbersExhausted)
+        );
+        assert_eq!(e.pending_incoming(), 0);
+        assert_eq!(e.live_channels(), 1);
+        assert_eq!(e.phase(handle), None);
+        assert_eq!(
+            e.next_outgoing(),
+            Some(Outgoing::OpenFailure {
+                recipient_channel: PeerNumber(9),
+                reason_code: open_failure_reason::RESOURCE_SHORTAGE,
+                description: b"channel numbers exhausted".to_vec(),
+                language_tag: Vec::new(),
+            })
+        );
+        assert_eq!(e.accept(handle, params()), Err(HandleError::Stale));
+        assert_eq!(e.next_outgoing(), None);
     }
 
     #[test]

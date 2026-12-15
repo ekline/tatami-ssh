@@ -66,13 +66,13 @@ use seam::{Clock, Conn, SystemClock, remaining_until, write_all_by};
 /// Host-side timing and connection policy for a probe run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IoConfig {
-    /// Deadline for the connect phase across all address attempts.
+    /// Shared budget for all address attempts, starting after name resolution.
     pub connect_timeout: Duration,
     /// Deadline for the read phase (identification through `KEXINIT`).
     pub read_timeout: Duration,
     /// Maximum number of resolved addresses to try.
     pub max_connect_attempts: usize,
-    /// Size of each socket read.
+    /// Requested read size, clamped to 1–65536 bytes and limited by probe room.
     pub read_chunk: usize,
 }
 
@@ -134,6 +134,8 @@ pub enum ConnectError {
     Resolve(io::Error),
     /// Every attempted address failed. Attempts are in order tried.
     AllAttemptsFailed(Vec<(SocketAddr, io::Error)>),
+    /// The requested connect timeout cannot be represented by the clock.
+    InvalidTimeout,
     /// The connect deadline passed before any attempt succeeded.
     TimedOut(Vec<(SocketAddr, io::Error)>),
 }
@@ -149,6 +151,9 @@ impl std::fmt::Display for ConnectError {
                     write!(f, "; {addr}: {e}")?;
                 }
                 Ok(())
+            }
+            ConnectError::InvalidTimeout => {
+                f.write_str("connect timeout too large for monotonic clock")
             }
             ConnectError::TimedOut(attempts) => {
                 write!(
@@ -167,9 +172,24 @@ impl std::fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
-/// Resolves `host`/`port` and connects under the connect deadline.
+fn read_buffer(chunk: usize, room: usize) -> Vec<u8> {
+    // Even protocol limits may be caller-supplied. Keep scratch space bounded
+    // independently and retain one byte for reporting a full buffer.
+    std::vec![0; chunk.min(room).clamp(1, 64 * 1024)]
+}
+
+fn checked_deadline(start: Instant, timeout: Duration) -> io::Result<Instant> {
+    start.checked_add(timeout).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "timeout too large for monotonic clock",
+        )
+    })
+}
+
+/// Resolves `host`/`port` synchronously (potentially unbounded), then starts
+/// the shared connect deadline for all address attempts.
 pub fn connect(host: &str, port: u16, io: &IoConfig) -> Result<TcpStream, ConnectError> {
-    let deadline = Instant::now() + io.connect_timeout;
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(ConnectError::Resolve)?
@@ -177,6 +197,9 @@ pub fn connect(host: &str, port: u16, io: &IoConfig) -> Result<TcpStream, Connec
     if addrs.is_empty() {
         return Err(ConnectError::NoAddresses);
     }
+    let deadline = Instant::now()
+        .checked_add(io.connect_timeout)
+        .ok_or(ConnectError::InvalidTimeout)?;
     let mut failures = Vec::new();
     for addr in addrs.into_iter().take(io.max_connect_attempts.max(1)) {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -205,7 +228,7 @@ pub fn run_probe(
     io: &IoConfig,
 ) -> io::Result<ProbeRun> {
     let started = Instant::now();
-    let deadline = started + io.read_timeout;
+    let deadline = checked_deadline(started, io.read_timeout)?;
     let peer = stream.peer_addr()?;
     let local = stream.local_addr()?;
     let mut probe = Probe::new(config)
@@ -264,7 +287,7 @@ fn drive<C: Conn, K: Clock>(
         }
     }
 
-    let mut buf = std::vec![0u8; chunk.max(1)];
+    let mut buf = read_buffer(chunk, probe.room());
     loop {
         // Drain everything the probe can say about what it already has.
         loop {
@@ -706,6 +729,26 @@ mod tests {
     }
 
     #[test]
+    fn extreme_io_limits_are_bounded() {
+        assert_eq!(read_buffer(usize::MAX, usize::MAX).len(), 65536);
+        assert_eq!(read_buffer(0, 0).len(), 1);
+        let io = IoConfig {
+            connect_timeout: Duration::MAX,
+            read_timeout: Duration::MAX,
+            ..IoConfig::default()
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(matches!(
+            connect("127.0.0.1", addr.port(), &io),
+            Err(ConnectError::InvalidTimeout)
+        ));
+        let stream = TcpStream::connect(addr).unwrap();
+        let err = run_probe(stream, ProbeConfig::default(), &io).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn reads_never_exceed_chunk_or_room() {
         // Chunk smaller than room: every read asks for exactly the chunk.
         let out = run_with(
@@ -733,7 +776,7 @@ mod tests {
             ],
             Vec::new(),
             ms(1_000),
-            4096,
+            usize::MAX,
         );
         assert!(matches!(
             out.end,

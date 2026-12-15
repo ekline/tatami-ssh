@@ -661,6 +661,9 @@ fn parse_hashed(_field: &[u8], line: usize) -> Result<Hosts, KnownHostsError> {
 fn parse_hosts(field: &[u8], line: usize, limits: &Limits) -> Result<Hosts, KnownHostsError> {
     let bad = |what| KnownHostsError::Malformed { line, what };
     if field.first() == Some(&b'|') {
+        if field.contains(&b',') {
+            return Err(bad(Malformed::HashedHost));
+        }
         return parse_hashed(field, line);
     }
     let mut patterns = Vec::new();
@@ -699,12 +702,12 @@ pub fn glob_match(pattern: &[u8], name: &[u8]) -> bool {
     let (mut p, mut n) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == name[n]) {
-            p += 1;
-            n += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
+        if p < pattern.len() && pattern[p] == b'*' {
             star = Some((p, n));
             p += 1;
+        } else if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
         } else if let Some((sp, sn)) = star {
             p = sp + 1;
             n = sn + 1;
@@ -854,6 +857,9 @@ mod tests {
     #[test]
     fn glob_is_correct_and_bounded() {
         assert!(glob_match(b"*", b""));
+        assert!(glob_match(b"*", b"*abc"));
+        assert!(glob_match(b"a*b", b"a*xyzb"));
+        assert!(!glob_match(b"a*b", b"a*xyzc"));
         assert!(glob_match(b"a*b*c", b"aXXbYYc"));
         assert!(!glob_match(b"a*b*c", b"aXXbYY"));
         assert!(glob_match(b"??", b"ab"));
@@ -880,13 +886,19 @@ mod tests {
 
     #[test]
     fn mixed_hashed_pattern_is_malformed_in_every_build() {
-        assert_eq!(
-            parse_err(&line(&format!("a,{HASHED_HOST}"), &TEST1_PUBLIC_KEY)),
-            KnownHostsError::Malformed {
-                line: 1,
-                what: Malformed::HashedHost
-            }
-        );
+        for field in [
+            format!("a,{HASHED_HOST}"),
+            format!("{HASHED_HOST},a"),
+            format!("{HASHED_HOST},{HASHED_OTHER}"),
+        ] {
+            assert_eq!(
+                parse_err(&line(&field, &TEST1_PUBLIC_KEY)),
+                KnownHostsError::Malformed {
+                    line: 1,
+                    what: Malformed::HashedHost
+                }
+            );
+        }
     }
 
     #[test]

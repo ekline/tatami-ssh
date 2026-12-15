@@ -184,6 +184,9 @@ step cargo test -p tatami_ssh --no-default-features --features std,tcp,kex,quic-
 # Each key type on its own, and the portable key crate without a provider.
 step cargo test -p tatami_ssh_keys --no-default-features --features known-hosts,openssh-key,rsa
 step cargo test -p tatami_ssh_keys --no-default-features --features known-hosts,openssh-key,ecdsa-p256
+# Optional modules must not leave broken links when their features are off.
+step env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-default-features --no-deps
+step env RUSTDOCFLAGS="-D warnings" cargo doc -p tatami_ssh_keys --no-default-features --features openssh-key --no-deps
 step env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 
 # Core/alloc-only check: catches accidental transitive std use that a host

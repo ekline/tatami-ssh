@@ -384,14 +384,10 @@ impl<'a> Writer<'a> {
             if !is_valid_name(name) {
                 return Err(EncodeError::InvalidName { index });
             }
-            if index > 0 {
-                body_len += 1;
-            }
-            body_len += name.len();
+            body_len = name_list_add(body_len, name.len())?;
         }
-        let len =
-            u32::try_from(body_len).map_err(|_| EncodeError::LengthOverflow { len: body_len })?;
-        self.reserve(4 + body_len)?;
+        let (len, total) = name_list_size(body_len)?;
+        self.reserve(total)?;
         // Infallible from here on.
         let _ = self.write_u32(len);
         for (index, name) in names.into_iter().enumerate() {
@@ -402,6 +398,21 @@ impl<'a> Writer<'a> {
         }
         Ok(())
     }
+}
+
+fn name_list_add(body_len: usize, name_len: usize) -> Result<usize, EncodeError> {
+    // Valid names are nonempty, so only the first name needs no comma.
+    body_len
+        .checked_add(usize::from(body_len != 0))
+        .and_then(|n| n.checked_add(name_len))
+        .ok_or(EncodeError::LengthOverflow { len: usize::MAX })
+}
+
+fn name_list_size(body_len: usize) -> Result<(u32, usize), EncodeError> {
+    let overflow = EncodeError::LengthOverflow { len: body_len };
+    let len = u32::try_from(body_len).map_err(|_| overflow)?;
+    let total = body_len.checked_add(4).ok_or(overflow)?;
+    Ok((len, total))
 }
 
 #[cfg(test)]
@@ -554,6 +565,47 @@ mod tests {
             })
         );
         assert_eq!(w.position(), 0);
+    }
+
+    #[test]
+    fn name_list_length_boundaries() {
+        let overflow = Err(EncodeError::LengthOverflow { len: usize::MAX });
+        assert_eq!(name_list_add(usize::MAX - 2, 1), Ok(usize::MAX));
+        assert_eq!(name_list_add(usize::MAX - 1, 1), overflow);
+        assert_eq!(name_list_add(usize::MAX, 1), overflow);
+
+        let max = u32::MAX as usize;
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(name_list_size(max), Ok((u32::MAX, max + 4)));
+            assert_eq!(
+                name_list_size(max + 1),
+                Err(EncodeError::LengthOverflow { len: max + 1 })
+            );
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(name_list_size(max - 4), Ok((u32::MAX - 4, max)));
+            assert_eq!(
+                name_list_size(max - 3),
+                Err(EncodeError::LengthOverflow { len: max - 3 })
+            );
+        }
+    }
+
+    #[test]
+    fn writer_name_list_capacity_includes_prefix_and_comma() {
+        let mut buf = [0xaa; 7];
+        let mut w = Writer::new(&mut buf);
+        assert_eq!(
+            w.write_name_list([&b"a"[..], b"bc"]),
+            Err(EncodeError::InsufficientCapacity {
+                needed: 8,
+                available: 7,
+            })
+        );
+        assert_eq!(w.position(), 0);
+        assert_eq!(buf, [0xaa; 7]);
     }
 
     #[test]

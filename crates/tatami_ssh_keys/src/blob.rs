@@ -4,7 +4,7 @@
 //! A public-key blob is `string algorithm` followed by an algorithm-specific
 //! body; a signature blob is `string algorithm, string signature`. The
 //! algorithm-specific interpretation (for `ssh-ed25519`: one 32-byte
-//! `string key`; a 64-byte signature) lives in [`crate::ed25519`].
+//! `string key`; a 64-byte signature) lives in `crate::ed25519`.
 //!
 //! The complete public-key blob bytes are what both the exchange hash (`K_S`
 //! in RFC 4253 §8 / RFC 5656 §4) and the OpenSSH `SHA256:` fingerprint cover,
@@ -39,7 +39,7 @@ pub const ED25519_SIGNATURE_BLOB_LEN: usize = 4 + 11 + 4 + ED25519_SIGNATURE_LEN
 /// Borrowed view of a public-key blob: the algorithm name and the rest.
 ///
 /// Holding one proves only that the leading `string` parsed. The body is
-/// opaque here; [`crate::ed25519::Ed25519PublicKey::from_blob`] validates it
+/// opaque here; `crate::ed25519::Ed25519PublicKey::from_blob` validates it
 /// for `ssh-ed25519`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicKeyBlob<'a> {

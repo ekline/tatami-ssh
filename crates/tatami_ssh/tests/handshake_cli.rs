@@ -11,18 +11,14 @@
 
 #![cfg(all(feature = "std", feature = "tcp", feature = "kex"))]
 
-use std::io::{BufRead, BufReader};
+#[path = "../../../tests/support/handshake.rs"]
+pub mod fixture;
+use fixture::{Sshd, assert_no_authentication_attempt, flip_pin, openssh};
+use openssh::{SSHD, sshd_config_value};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
 
 const CLIENT: &str = env!("CARGO_BIN_EXE_tatami");
-const SSHD: &str = "/usr/sbin/sshd";
-const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
 const HYBRID_KEX: &str = "mlkem768x25519-sha256";
 const CLASSICAL_KEX: &str = "curve25519-sha256";
 const VALID_PIN: &str = "SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8";
@@ -43,36 +39,8 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-fn is_executable(path: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-/// `true` when both binaries exist; otherwise prints why the test skips.
 fn openssh_available(test: &str) -> bool {
-    for bin in [SSHD, SSH_KEYGEN] {
-        if !is_executable(bin) {
-            assert!(
-                std::env::var_os("TATAMI_REQUIRE_OPENSSH").is_none(),
-                "{test}: {bin} is not executable but TATAMI_REQUIRE_OPENSSH is set"
-            );
-            eprintln!(
-                "SKIP {test}: {bin} is not executable; OpenSSH interoperability not exercised"
-            );
-            return false;
-        }
-    }
-    true
-}
-
-fn sshd_config_value<'a>(config: &'a str, directive: &str) -> Option<&'a str> {
-    config.lines().find_map(|line| {
-        let (name, value) = line.trim().split_once(char::is_whitespace)?;
-        name.eq_ignore_ascii_case(directive)
-            .then(|| value.trim_start())
-    })
+    openssh::available(test, false)
 }
 
 #[test]
@@ -87,57 +55,8 @@ fn sshd_config_ignores_directive_case_but_preserves_values() {
     }
 }
 
-/// A fresh directory under the workspace `target/` (not `/tmp`, which is
-/// wiped between commands in some environments). Distinct from the
-/// directory `scripts/openssh-fixture.sh` uses.
-fn scratch_dir() -> PathBuf {
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-                .join("target")
-        });
-    let dir = target.join("openssh-handshake-cli").join(format!(
-        "{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
-}
-
-/// A running `sshd` with its captured log.
-struct Sshd {
-    child: Child,
-    port: u16,
-    pin: String,
-    kex_algorithms: String,
-    command_line: String,
-    log: Arc<Mutex<Vec<String>>>,
-    reader: Option<JoinHandle<()>>,
-    dir: PathBuf,
-}
-
 impl Sshd {
-    /// Starts sshd, retrying on an ephemeral-port race ("Address already in
-    /// use" when another process bound the port between our probe bind and
-    /// sshd's bind). Bounded to a few attempts.
-    fn start(extra_options: &[&str]) -> Sshd {
-        let mut last = String::new();
-        for _ in 0..5 {
-            match Self::try_start(extra_options) {
-                Ok(sshd) => return sshd,
-                Err(log) if log.contains("Address already in use") => last = log,
-                Err(log) => panic!("sshd exited early:\n{log}"),
-            }
-        }
-        panic!("sshd could not bind an ephemeral port after 5 attempts:\n{last}");
-    }
-
-    fn try_start(extra_options: &[&str]) -> Result<Sshd, String> {
+    fn start(extra_options: &[&str]) -> Self {
         let version = Command::new(SSHD).arg("-V").output().expect("sshd -V");
         eprintln!(
             "--- OpenSSH: {}{}",
@@ -145,164 +64,22 @@ impl Sshd {
             String::from_utf8_lossy(&version.stderr).trim()
         );
 
-        let dir = scratch_dir();
-        let key_path = dir.join("hostkey");
-        let status = Command::new(SSH_KEYGEN)
-            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(&key_path)
-            .status()
-            .expect("run ssh-keygen");
-        assert!(status.success(), "ssh-keygen failed: {status}");
-
-        let extra_args: Vec<_> = extra_options.iter().flat_map(|&opt| ["-o", opt]).collect();
-        let config = Command::new(SSHD)
-            .args(["-T", "-f", "/dev/null", "-h"])
-            .arg(&key_path)
-            .args(&extra_args)
-            .output()
-            .expect("query sshd configuration");
-        assert!(
-            config.status.success(),
-            "sshd configuration query failed ({}):\n{}",
-            config.status,
-            String::from_utf8_lossy(&config.stderr)
-        );
-        let config = String::from_utf8_lossy(&config.stdout);
-        let supports_penalties = sshd_config_value(&config, "PerSourcePenalties").is_some();
-        let kex_algorithms = sshd_config_value(&config, "KexAlgorithms")
-            .expect("sshd -T reports its KEX methods")
-            .to_owned();
-
-        // The operator's independent fingerprint source.
-        let output = Command::new(SSH_KEYGEN)
-            .arg("-lf")
-            .arg(dir.join("hostkey.pub"))
-            .output()
-            .expect("run ssh-keygen -l");
-        assert!(output.status.success());
-        let text = String::from_utf8_lossy(&output.stdout);
-        let pin = text
-            .split_whitespace()
-            .find(|tok| tok.starts_with("SHA256:"))
-            .expect("SHA256: token in ssh-keygen -l output")
-            .to_string();
-
-        // Ephemeral port: bind, read, release. The small race with another
-        // process grabbing it is accepted.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-
-        let mut args: Vec<String> = [
-            "-D",
-            "-e",
-            "-f",
-            "/dev/null",
-            "-p",
-            &port.to_string(),
-            "-o",
-            "ListenAddress=127.0.0.1",
-            "-h",
-            key_path.to_str().unwrap(),
-            "-o",
-            "UsePAM=no",
-            "-o",
-            "PidFile=none",
-            "-o",
-            "LogLevel=VERBOSE",
-            "-o",
-            "MaxStartups=10",
-            "-o",
-            "DenyUsers=*",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        // Older OpenSSH releases do not recognize this option.
-        if supports_penalties {
-            args.extend(["-o".to_string(), "PerSourcePenalties=no".to_string()]);
-        }
-        args.extend(extra_args.into_iter().map(String::from));
-        let command_line = format!("{SSHD} {}", args.join(" "));
-        let mut child = Command::new(SSHD)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn sshd");
-
-        let stderr = child.stderr.take().unwrap();
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&log);
-        let reader = thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                sink.lock().unwrap().push(line);
-            }
-        });
-
-        let mut sshd = Sshd {
-            child,
-            port,
-            pin,
-            kex_algorithms,
-            command_line,
-            log,
-            reader: Some(reader),
-            dir,
-        };
-        sshd.wait_for_listening()?;
-        eprintln!("--- sshd command: {}", sshd.command_line);
+        let sshd = Self::start_retrying("openssh-handshake-cli", extra_options, extra_options)
+            .unwrap_or_else(|log| panic!("sshd exited early:\n{log}"));
+        eprintln!("--- sshd command: {}", sshd.daemon.command_line);
         eprintln!("--- ssh-keygen -lf pin: {}", sshd.pin);
-        Ok(sshd)
-    }
-
-    fn wait_for_listening(&mut self) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if self.log_text().contains("Server listening on") {
-                return Ok(());
-            }
-            if let Ok(Some(status)) = self.child.try_wait() {
-                if let Some(reader) = self.reader.take() {
-                    let _ = reader.join();
-                }
-                return Err(format!("({status})\n{}", self.log_text()));
-            }
-            assert!(
-                Instant::now() < deadline,
-                "sshd did not report listening:\n{}",
-                self.log_text()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn log_text(&self) -> String {
-        self.log.lock().unwrap().join("\n")
-    }
-
-    /// Waits (bounded) until the log contains `needle`; sshd-session logs
-    /// the connection close slightly after the client's socket is shut down.
-    fn wait_for_log(&self, needle: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let text = self.log_text();
-            if text.contains(needle) || Instant::now() >= deadline {
-                return text;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        sshd
     }
 
     fn port(&self) -> String {
-        self.port.to_string()
+        self.daemon.port.to_string()
     }
 
     fn offers_kex(&self, method: &str) -> bool {
-        self.kex_algorithms.split(',').any(|k| k == method)
+        sshd_config_value(&self.config, "KexAlgorithms")
+            .expect("sshd -T reports its KEX methods")
+            .split(',')
+            .any(|k| k == method)
     }
 
     /// Expected selection from sshd's configuration, independent of the client report.
@@ -335,42 +112,6 @@ impl Sshd {
         eprintln!("--- stderr:\n{}", stderr(&o));
         o
     }
-}
-
-impl Drop for Sshd {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn assert_no_authentication_attempt(log: &str) {
-    for forbidden in [
-        "Accepted ",
-        "Failed ",
-        "Invalid user",
-        "userauth_request",
-        "Postponed",
-    ] {
-        assert!(
-            !log.contains(forbidden),
-            "log shows an authentication attempt ({forbidden}):\n{log}"
-        );
-    }
-}
-
-/// Flips one character of a `SHA256:` pin so it still parses but differs.
-fn flip_pin(pin: &str) -> String {
-    let mut chars: Vec<char> = pin.chars().collect();
-    let idx = 10;
-    chars[idx] = if chars[idx] == 'A' { 'B' } else { 'A' };
-    let flipped: String = chars.into_iter().collect();
-    assert_ne!(flipped, pin);
-    flipped
 }
 
 #[test]
@@ -531,7 +272,7 @@ fn correct_pin_against_sshd_exits_0() {
     }
     let sshd = Sshd::start(&[]);
     let o = sshd.handshake(&sshd.pin, &[]);
-    let log = sshd.wait_for_log("[preauth]");
+    let log = sshd.daemon.wait_for_log("[preauth]");
     eprintln!("--- sshd log:\n{log}\n---");
 
     let out = stdout(&o);
@@ -607,7 +348,7 @@ fn wrong_pin_against_sshd_exits_1_without_newkeys() {
     let sshd = Sshd::start(&[]);
     let wrong = flip_pin(&sshd.pin);
     let o = sshd.handshake(&wrong, &[]);
-    let log = sshd.wait_for_log("Connection closed by");
+    let log = sshd.daemon.wait_for_log("Connection closed by");
     eprintln!("--- sshd log:\n{log}\n---");
 
     let out = stdout(&o);
@@ -642,7 +383,7 @@ fn json_output_against_sshd_parses() {
     }
     let sshd = Sshd::start(&[]);
     let o = sshd.handshake(&sshd.pin, &["--json"]);
-    let log = sshd.wait_for_log("[preauth]");
+    let log = sshd.daemon.wait_for_log("[preauth]");
     eprintln!("--- sshd log:\n{log}\n---");
 
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -654,7 +395,7 @@ fn json_output_against_sshd_parses() {
     assert_eq!(v["schema"], 1);
     assert_eq!(v["event"], "tcp_handshake");
     assert_eq!(v["target"]["host"], "127.0.0.1");
-    assert_eq!(v["target"]["port"], u64::from(sshd.port));
+    assert_eq!(v["target"]["port"], u64::from(sshd.daemon.port));
     assert_eq!(v["user_authenticated"], false);
     assert_eq!(v["rekey_supported"], false);
     assert_eq!(v["host_trusted"], true);
@@ -768,7 +509,7 @@ fn mismatch_profile_sshd_fails_negotiation_and_exits_1() {
     }
     let sshd = Sshd::start(&["Ciphers=aes256-ctr"]);
     let o = sshd.handshake(&sshd.pin, &[]);
-    let log = sshd.wait_for_log("no matching cipher");
+    let log = sshd.daemon.wait_for_log("no matching cipher");
     eprintln!("--- sshd log:\n{log}\n---");
 
     let out = stdout(&o);
@@ -814,7 +555,7 @@ fn matching_profile_sshd_with_markers_disabled_still_completes() {
         "Ciphers=aes128-gcm@openssh.com",
     ]);
     let o = sshd.handshake(&sshd.pin, &["--no-ext-info", "--no-strict-kex"]);
-    let log = sshd.wait_for_log("[preauth]");
+    let log = sshd.daemon.wait_for_log("[preauth]");
     eprintln!("--- sshd log:\n{log}\n---");
 
     let out = stdout(&o);

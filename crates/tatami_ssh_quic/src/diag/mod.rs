@@ -101,7 +101,7 @@ pub enum ConfigError {
     /// ALPN list is empty (RFC 9001 §8.1 makes ALPN mandatory here) or an
     /// entry is empty or longer than 255 bytes (RFC 7301 §3.1).
     Alpn(&'static str),
-    /// A duration is zero or too large for a QUIC varint of milliseconds.
+    /// A required duration is zero, or a deadline or QUIC timeout cannot be represented.
     BadDuration(&'static str),
     /// A count that must be positive is zero.
     ZeroLimit(&'static str),
@@ -123,7 +123,9 @@ impl core::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ConfigError::Alpn(why) => write!(f, "invalid ALPN list: {why}"),
-            ConfigError::BadDuration(which) => write!(f, "{which} must be > 0 and fit a varint"),
+            ConfigError::BadDuration(which) => {
+                write!(f, "invalid or unrepresentable duration: {which}")
+            }
             ConfigError::ZeroLimit(which) => write!(f, "{which} must be > 0"),
             ConfigError::Tls(e) => write!(f, "TLS configuration rejected: {e}"),
             ConfigError::Key(e) => write!(f, "private key rejected by provider: {e}"),
@@ -155,14 +157,25 @@ pub fn validate_alpn(alpn: &[Vec<u8>]) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_deadline(name: &'static str, duration: Duration) -> Result<(), ConfigError> {
+    std::time::Instant::now()
+        .checked_add(duration)
+        .map(|_| ())
+        .ok_or(ConfigError::BadDuration(name))
+}
+
+fn handshake_idle_timeout(duration: Duration) -> Result<IdleTimeout, ConfigError> {
+    if duration.is_zero() {
+        return Err(ConfigError::BadDuration("handshake_timeout"));
+    }
+    validate_deadline("handshake_timeout", duration)?;
+    IdleTimeout::try_from(duration).map_err(|_| ConfigError::BadDuration("handshake_timeout"))
+}
+
 /// Transport configuration shared by both ends: no streams, no datagrams,
 /// no MTU discovery or GSO, idle timeout equal to the handshake deadline.
 pub fn transport_config(handshake_timeout: Duration) -> Result<Arc<TransportConfig>, ConfigError> {
-    if handshake_timeout.is_zero() {
-        return Err(ConfigError::BadDuration("handshake_timeout"));
-    }
-    let idle = IdleTimeout::try_from(handshake_timeout)
-        .map_err(|_| ConfigError::BadDuration("handshake_timeout"))?;
+    let idle = handshake_idle_timeout(handshake_timeout)?;
     let mut t = TransportConfig::default();
     t.max_concurrent_bidi_streams(VarInt::from_u32(0))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
@@ -260,6 +273,7 @@ mod tests {
     #[test]
     fn transport_config_rejects_zero() {
         assert!(transport_config(Duration::ZERO).is_err());
+        assert!(transport_config(Duration::MAX).is_err());
         assert!(transport_config(Duration::from_secs(5)).is_ok());
     }
 

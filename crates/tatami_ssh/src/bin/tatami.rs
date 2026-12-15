@@ -11,6 +11,12 @@
 //! transport missing from the build is reported as a usage error so scripts
 //! can tell the two situations apart.
 
+mod common;
+
+#[cfg(feature = "quic-diag")]
+use common::parse_alpn;
+use common::{DurationPolicy, Transport, UsageError, parse_transport, select_transport};
+
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -182,66 +188,8 @@ enum Command {
     },
 }
 
-#[derive(Debug)]
-struct UsageError(String);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Transport {
-    Tcp,
-    Quic,
-}
-
-fn parse_transport(v: &str) -> Result<Transport, UsageError> {
-    match v {
-        "tcp" => Ok(Transport::Tcp),
-        "quic" => Ok(Transport::Quic),
-        _ => Err(UsageError(format!(
-            "invalid --transport {v:?}; expected tcp or quic"
-        ))),
-    }
-}
-
-/// Finds the `--transport` choice before the transport-specific parse,
-/// because each transport accepts a different option set. Repeats must
-/// agree.
-fn select_transport(args: &[String]) -> Result<Transport, UsageError> {
-    let mut selected: Option<Transport> = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        if arg == "--transport" {
-            let t = parse_transport(value(&mut it, "--transport")?)?;
-            if selected.is_some_and(|s| s != t) {
-                return Err(UsageError(String::from("conflicting --transport values")));
-            }
-            selected = Some(t);
-        }
-    }
-    Ok(selected.unwrap_or(Transport::Tcp))
-}
-
 fn parse_duration(s: &str) -> Result<Duration, UsageError> {
-    let bad = || {
-        UsageError(format!(
-            "invalid duration {s:?}; use forms like 5s, 500ms or 2m"
-        ))
-    };
-    let (num, unit) = match s.find(|c: char| !c.is_ascii_digit() && c != '.') {
-        Some(i) => s.split_at(i),
-        None => (s, "s"),
-    };
-    let value: f64 = num.parse().map_err(|_| bad())?;
-    let secs = match unit {
-        "ms" => value / 1000.0,
-        "s" => value,
-        "m" => value * 60.0,
-        _ => return Err(bad()),
-    };
-    if !secs.is_finite() || secs <= 0.0 {
-        return Err(UsageError(format!(
-            "duration {s:?} must be greater than zero"
-        )));
-    }
-    Ok(Duration::from_secs_f64(secs))
+    common::parse_duration(s, DurationPolicy::Client)
 }
 
 fn parse_port(v: &str) -> Result<u16, UsageError> {
@@ -457,17 +405,6 @@ fn parse_quic_handshake(_it: std::slice::Iter<'_, String>) -> Result<Command, Us
     Err(UsageError(String::from(
         "handshake --transport quic requires a build with --features std,tcp,quic-diag (this build lacks the quic-diag feature)",
     )))
-}
-
-#[cfg(feature = "quic-diag")]
-fn parse_alpn(s: &str) -> Result<Vec<u8>, UsageError> {
-    if s.is_empty() || s.len() > 255 {
-        return Err(UsageError(format!(
-            "--alpn value must be 1-255 bytes, got {} bytes",
-            s.len()
-        )));
-    }
-    Ok(s.as_bytes().to_vec())
 }
 
 #[cfg(feature = "quic-diag")]
@@ -726,6 +663,7 @@ mod tests {
         assert!(parse_duration("0s").is_err());
         assert!(parse_duration("-1s").is_err());
         assert!(parse_duration("5h").is_err());
+        assert!(parse_duration("31708800s").is_ok());
         assert!(parse_duration("abc").is_err());
         assert!(parse_duration("").is_err());
     }

@@ -19,12 +19,12 @@
 //! | [`initial`] | Bounded input buffer and shared pre-`KEXINIT` message handling. |
 //! | [`probe`] | Portable client-side initial-offer probe (no client `KEXINIT` sent). |
 //! | [`observer`] | Portable server-side observer (no server `KEXINIT` sent). |
-//! | [`negotiate`] (`kex`) | Client proposal and RFC 4253 §7.1 negotiation for the first profile; strict-KEX and `first_kex_packet_follows` evaluation. |
-//! | [`transcript`] (`kex`) | Hybrid ML-KEM-768/X25519 or classical X25519 agreement, exchange hash, session ID and key derivation. |
-//! | [`gcm`] (`kex`) | `aes128-gcm@openssh.com` protected packets with a never-repeating nonce counter. |
-//! | [`handshake`] (`kex`) | Portable client state machine: identification → `KEXINIT` → `KEX_ECDH_*` → host signature → trust decision → `NEWKEYS` → `SERVICE_REQUEST`/`EXT_INFO`/`SERVICE_ACCEPT` → diagnostic disconnect or live service handoff. |
-//! | [`io`] (`std`) | Blocking TCP client adapter and bounded diagnostic listener. |
-//! | [`io::handshake`] (`std` + `kex`) | Blocking driver for the handshake with one overall deadline and OS entropy. |
+//! | `negotiate` (`kex`) | Client proposal and RFC 4253 §7.1 negotiation for the first profile; strict-KEX and `first_kex_packet_follows` evaluation. |
+//! | `transcript` (`kex`) | Hybrid ML-KEM-768/X25519 or classical X25519 agreement, exchange hash, session ID and key derivation. |
+//! | `gcm` (`kex`) | `aes128-gcm@openssh.com` protected packets with a never-repeating nonce counter. |
+//! | `handshake` (`kex`) | Portable client state machine: identification → `KEXINIT` → `KEX_ECDH_*` → host signature → trust decision → `NEWKEYS` → `SERVICE_REQUEST`/`EXT_INFO`/`SERVICE_ACCEPT` → diagnostic disconnect or live service handoff. |
+//! | `io` (`std`) | Blocking TCP client adapter and bounded diagnostic listener. |
+//! | `io::handshake` (`std` + `kex`) | Blocking driver for the handshake with one overall deadline and OS entropy. |
 //!
 //! The `kex` feature prefers `mlkem768x25519-sha256` (RFC 10042) with a
 //! `curve25519-sha256` fallback unless hybrid is required. It supports Ed25519 host keys
@@ -38,7 +38,7 @@
 //!
 //! The parsers, the probe and the handshake state machine are `no_std` with
 //! `alloc`; the `kex` providers are pure Rust. The `std` feature enables
-//! [`io`], which is the only place sockets, clocks, OS entropy and OS errors
+//! `io`, which is the only place sockets, clocks, OS entropy and OS errors
 //! appear.
 
 #![no_std]

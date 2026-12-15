@@ -1,6 +1,9 @@
-//! SSH user authentication (RFC 4252) state machines.
+//! Scaffold for SSH user authentication (RFC 4252).
 //!
-//! This package owns the client and server userauth state machines,
+//! Only the key and wire re-exports are implemented. The following describes
+//! the planned API, not authentication functionality available today.
+//!
+//! This package will own the client and server userauth state machines,
 //! method-specific decoding context, signature-input construction,
 //! method/authorization callbacks, and the session security context that
 //! userauth consumes. It does not own session-identifier derivation, socket
@@ -8,7 +11,7 @@
 //!
 //! # Security facts, not shared KEX
 //!
-//! `tatami_ssh_auth` consumes a session identifier/binding plus established
+//! `tatami_ssh_auth` will consume a session identifier/binding plus established
 //! protection and identity context. The TCP binding obtains its identifier
 //! from the initial SSH key exchange; the QUIC binding derives a separate
 //! binding after its bootstrap. Those facts are normalised only at the

@@ -90,11 +90,12 @@ pub struct ListenerConfig {
     pub run_for: Option<Duration>,
     /// Observer behaviour and limits.
     pub observer: ObserverConfig,
-    /// Size of each socket read.
+    /// Requested read size, capped at 65536 bytes and limited by observer room.
     pub read_chunk: usize,
     /// Capacity of the record channel between workers and the sink.
     pub pending_records: usize,
-    /// How long to wait for active workers after a stop condition.
+    /// Grace per worker shutdown stage and a separate budget for queueing
+    /// and acknowledging the final sink event.
     pub shutdown_grace: Duration,
     /// Poll interval for the non-blocking accept loop and worker reads.
     pub poll_interval: Duration,
@@ -247,7 +248,7 @@ pub enum StopReason {
     ConnectionLimitReached,
     /// A [`StopHandle`] was triggered.
     StopRequested,
-    /// The record sink returned an error.
+    /// The sink failed or did not confirm final delivery within the grace period.
     SinkFailed,
     /// `accept` failed with a non-transient error.
     AcceptFailed,
@@ -278,7 +279,7 @@ pub struct Summary {
     pub observed: u64,
     /// Connections accepted and closed because capacity was exhausted.
     pub dropped_at_capacity: u64,
-    /// Observation records that could not be queued for the sink.
+    /// Records that could not be queued for the sink.
     pub records_dropped: u64,
     /// Workers still running when the shutdown grace period expired.
     pub workers_abandoned: usize,
@@ -379,11 +380,15 @@ impl Listener {
     }
 
     /// Runs until a stop condition, delivering events to `sink` on a
-    /// dedicated thread. Returns the same summary that was delivered as
-    /// [`ListenerEvent::Stopped`].
+    /// dedicated thread. The returned summary supersedes [`ListenerEvent::Stopped`]
+    /// if delivery fails or times out. A blocked callback cannot be cancelled
+    /// and may finish after this function returns.
     pub fn run(self, sink: Sink) -> Summary {
         let started = Instant::now();
-        let deadline = self.config.run_for.map(|d| started + d);
+        let deadline = self
+            .config
+            .run_for
+            .map(|d| started.checked_add(d).unwrap_or(started));
         let (tx, rx) = mpsc::sync_channel::<ListenerEvent>(self.config.pending_records);
         let shared = Arc::new(Shared {
             stop: self.stop.clone(),
@@ -392,32 +397,22 @@ impl Listener {
             tx,
         });
 
-        let sink_failed = Arc::new(AtomicBool::new(false));
-        let sink_done = Arc::new(AtomicBool::new(false));
-        let sink_error = Arc::new(std::sync::Mutex::new(None::<String>));
-        {
-            let failed = sink_failed.clone();
-            let done = sink_done.clone();
-            let error = sink_error.clone();
+        // Publish failure and its diagnostic together. Acknowledge Stopped
+        // directly: abandoned workers may still hold senders, and joining a
+        // thread blocked inside a callback would make shutdown unbounded.
+        let (complete, completion) = mpsc::channel();
+        thread::spawn(move || {
             let mut sink = sink;
-            // Detached: a sink blocked inside a write cannot be joined, so
-            // completion is signalled through `done` and waited for with a
-            // bound below.
-            thread::spawn(move || {
-                for event in rx {
-                    if failed.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    if let Err(e) = sink(event) {
-                        failed.store(true, Ordering::SeqCst);
-                        if let Ok(mut slot) = error.lock() {
-                            *slot = Some(e.to_string());
-                        }
-                    }
+            for event in rx {
+                let last = matches!(event, ListenerEvent::Stopped(_));
+                let result = sink(event).map_err(|e| e.to_string());
+                if last || result.is_err() {
+                    let _ = complete.send(result);
+                    break;
                 }
-                done.store(true, Ordering::SeqCst);
-            });
-        }
+            }
+        });
+        let disconnected = || String::from("sink exited without confirming delivery");
 
         let _ = shared.tx.send(ListenerEvent::Started { bound: self.bound });
 
@@ -432,8 +427,17 @@ impl Listener {
             if shared.stop.load(Ordering::SeqCst) {
                 break StopReason::StopRequested;
             }
-            if sink_failed.load(Ordering::SeqCst) {
-                break StopReason::SinkFailed;
+            match completion.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                result => {
+                    error = Some(
+                        result
+                            .ok()
+                            .and_then(Result::err)
+                            .unwrap_or_else(disconnected),
+                    );
+                    break StopReason::SinkFailed;
+                }
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 break StopReason::RunDurationElapsed;
@@ -512,14 +516,15 @@ impl Listener {
             shared.stop.store(true, Ordering::SeqCst);
         }
         let wait_step = self.config.poll_interval.min(Duration::from_millis(10));
-        let grace_end = Instant::now() + self.config.shutdown_grace;
-        while shared.active.load(Ordering::SeqCst) > 0 && Instant::now() < grace_end {
+        let grace = self.config.shutdown_grace;
+        let waiting = Instant::now();
+        while shared.active.load(Ordering::SeqCst) > 0 && waiting.elapsed() < grace {
             thread::sleep(wait_step);
         }
         if shared.active.load(Ordering::SeqCst) > 0 {
             shared.stop.store(true, Ordering::SeqCst);
-            let cancel_end = Instant::now() + self.config.shutdown_grace;
-            while shared.active.load(Ordering::SeqCst) > 0 && Instant::now() < cancel_end {
+            let cancelling = Instant::now();
+            while shared.active.load(Ordering::SeqCst) > 0 && cancelling.elapsed() < grace {
                 thread::sleep(wait_step);
             }
         }
@@ -535,11 +540,7 @@ impl Listener {
             );
         }
 
-        if reason == StopReason::SinkFailed {
-            error = sink_error.lock().ok().and_then(|e| e.clone());
-        }
-
-        let summary = Summary {
+        let mut summary = Summary {
             bound: self.bound,
             accepted,
             observed,
@@ -550,33 +551,39 @@ impl Listener {
             error,
             elapsed: started.elapsed(),
         };
-        // Bounded: never wait on a wedged sink forever. If the summary
-        // cannot be queued within the grace period it is counted as dropped
-        // in the returned value (the sink never sees it either way).
-        let mut pending = Some(ListenerEvent::Stopped(summary.clone()));
-        let give_up = Instant::now() + self.config.shutdown_grace;
-        while let Some(event) = pending.take() {
-            match shared.tx.try_send(event) {
-                Ok(()) => {}
-                Err(TrySendError::Full(event)) if Instant::now() < give_up => {
-                    pending = Some(event);
-                    thread::sleep(Duration::from_millis(5));
+        if reason == StopReason::SinkFailed {
+            return summary;
+        }
+
+        let draining = Instant::now();
+        let remaining = || grace.saturating_sub(draining.elapsed());
+        let mut pending = ListenerEvent::Stopped(summary.clone());
+        loop {
+            match shared.tx.try_send(pending) {
+                Ok(()) => break,
+                Err(TrySendError::Full(event)) if !remaining().is_zero() => {
+                    pending = event;
+                    thread::sleep(wait_step.min(remaining()));
                 }
                 Err(_) => {
                     shared.records_dropped.fetch_add(1, Ordering::SeqCst);
+                    break;
                 }
             }
         }
-        let final_dropped = shared.records_dropped.load(Ordering::SeqCst);
-        drop(shared); // closes the channel; the sink thread exits after draining
-        let wait_end = Instant::now() + self.config.shutdown_grace;
-        while !sink_done.load(Ordering::SeqCst) && Instant::now() < wait_end {
-            thread::sleep(Duration::from_millis(5));
-        }
-        Summary {
-            records_dropped: final_dropped,
-            ..summary
-        }
+        summary.records_dropped = shared.records_dropped.load(Ordering::SeqCst);
+        drop(shared);
+        let failure = match completion.recv_timeout(remaining()) {
+            Ok(Ok(())) => return summary,
+            Ok(Err(message)) => message,
+            Err(mpsc::RecvTimeoutError::Disconnected) => disconnected(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                String::from("sink delivery timed out during shutdown")
+            }
+        };
+        summary.reason = StopReason::SinkFailed;
+        summary.error = Some(failure);
+        summary
     }
 }
 
@@ -635,7 +642,9 @@ fn observe_connection(
     let accepted_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let deadline = accepted_at + config.connection_timeout;
+    let deadline = accepted_at
+        .checked_add(config.connection_timeout)
+        .unwrap_or(accepted_at);
     let mut observer = Observer::new(&config.observer).expect("validated at bind");
     let mut obs = Observation {
         id,
@@ -688,7 +697,7 @@ fn drive<C: Conn, K: Clock>(
         Err(e) => return ObservationEnd::Io(e),
     }
 
-    let mut buf = std::vec![0u8; config.read_chunk];
+    let mut buf = super::read_buffer(config.read_chunk, observer.room());
     loop {
         loop {
             match observer.step() {
@@ -738,6 +747,71 @@ fn drive<C: Conn, K: Clock>(
                 ) => {}
             Err(e) => return ObservationEnd::Io(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    fn listener(grace: Duration) -> Listener {
+        Listener::bind(ListenerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            shutdown_grace: grace,
+            max_connections: Some(1),
+            ..ListenerConfig::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn last_observation_failure_overrides_connection_limit() {
+        let listener = listener(Duration::from_secs(2));
+        drop(TcpStream::connect(listener.local_addr()).unwrap());
+        let summary = listener.run(Box::new(|event| match event {
+            ListenerEvent::Observation(_) => Err("last observation failed".into()),
+            _ => Ok(()),
+        }));
+        assert_eq!(summary.accepted, 1);
+        assert_eq!(summary.reason, StopReason::SinkFailed);
+        assert_eq!(summary.error.as_deref(), Some("last observation failed"));
+    }
+
+    #[test]
+    fn stopped_failure_overrides_stop_request() {
+        let listener = listener(Duration::from_secs(2));
+        listener.stop_handle().stop();
+        let summary = listener.run(Box::new(|event| {
+            if let ListenerEvent::Stopped(summary) = event {
+                assert_eq!(summary.reason, StopReason::StopRequested);
+                return Err("final flush failed".into());
+            }
+            Ok(())
+        }));
+        assert_eq!(summary.reason, StopReason::SinkFailed);
+        assert_eq!(summary.error.as_deref(), Some("final flush failed"));
+    }
+
+    #[test]
+    fn blocked_final_write_is_a_bounded_sink_failure() {
+        let listener = listener(Duration::from_millis(150));
+        listener.stop_handle().stop();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let summary = listener.run(Box::new(move |event| {
+                if matches!(event, ListenerEvent::Stopped(_)) {
+                    let _ = blocked.recv();
+                }
+                Ok(())
+            }));
+            let _ = done.send(summary);
+        });
+        let summary = result.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(release);
+        assert_eq!(summary.reason, StopReason::SinkFailed);
+        assert!(summary.error.unwrap().contains("timed out"));
+        assert_eq!(summary.records_dropped, 0);
     }
 }
 
@@ -1139,7 +1213,7 @@ mod tests {
         assert!(out.conn.read_requests.iter().all(|&n| n == 7));
 
         // Chunk larger than room: reads shrink as unconsumed bytes pile up.
-        let mut c = config(25, 4096);
+        let mut c = config(25, usize::MAX);
         c.observer = tiny_observer();
         let cap = c.observer.buffer_capacity();
         assert!(cap < 4096);

@@ -544,8 +544,9 @@ fn blocked_sink_drop_accounting_with_finite_run() {
     // Started blocked the sink; one record fit in the queue; the rest dropped.
     assert_eq!(summary.observed, 4);
     assert!(summary.records_dropped >= 2, "{summary:?}");
-    assert_eq!(summary.reason, StopReason::RunDurationElapsed);
     release.set();
+    assert_eq!(summary.reason, StopReason::SinkFailed);
+    assert!(summary.error.as_deref().unwrap().contains("timed out"));
     thread::sleep(Duration::from_millis(50));
     assert!(*delivered.lock().unwrap() >= 1);
 }

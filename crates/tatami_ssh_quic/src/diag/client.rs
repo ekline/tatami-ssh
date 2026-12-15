@@ -100,9 +100,8 @@ impl DiagClientConfig {
     /// Checks the configuration without touching the network.
     pub fn validate(&self) -> Result<ServerNameKind, ConfigError> {
         super::validate_alpn(&self.alpn)?;
-        if self.handshake_timeout.is_zero() {
-            return Err(ConfigError::BadDuration("handshake_timeout"));
-        }
+        super::handshake_idle_timeout(self.handshake_timeout)?;
+        super::validate_deadline("linger", self.linger)?;
         if let Some(p) = &self.exporter {
             if p.len == 0 || p.len > 255 {
                 return Err(ConfigError::Exporter("len must be 1..=255"));
@@ -231,6 +230,9 @@ impl ClientCore {
         out: &mut Vec<Datagram>,
     ) -> Result<Self, ConfigError> {
         let name_kind = config.validate()?;
+        let deadline = now
+            .checked_add(config.handshake_timeout)
+            .ok_or(ConfigError::BadDuration("handshake_timeout"))?;
         let slot = identity_slot();
         let crypto = client_crypto_recording(&config.trust, &config.alpn, slot.clone())?;
         let mut client_config = quinn_proto::ClientConfig::new(crypto);
@@ -269,7 +271,7 @@ impl ClientCore {
             conn,
             exporter: config.exporter.clone(),
             started: now,
-            deadline: now + config.handshake_timeout,
+            deadline,
             linger: config.linger,
             linger_until: None,
             outcome,
@@ -423,7 +425,7 @@ impl ClientCore {
                     if !self.decided {
                         self.outcome.handshake = HandshakeResult::Completed;
                         self.decide(now);
-                        self.linger_until = Some(now + self.linger);
+                        self.linger_until = Some(now.checked_add(self.linger).unwrap_or(now));
                     }
                 }
                 Event::ConnectionLost { reason } => {
@@ -495,6 +497,7 @@ impl std::error::Error for ClientError {}
 /// Runs one handshake over a fresh UDP socket, blocking for at most the
 /// handshake deadline plus the linger period.
 pub fn run(config: &DiagClientConfig) -> Result<ClientOutcome, ClientError> {
+    config.validate().map_err(ClientError::Config)?;
     // Loopback targets get a loopback source so `local` is meaningful;
     // anything else binds the unspecified address of the same family.
     let bind: SocketAddr = if config.remote.ip().is_loopback() {

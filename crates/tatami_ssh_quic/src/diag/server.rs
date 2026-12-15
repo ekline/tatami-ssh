@@ -29,7 +29,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::string::{String, ToString as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, TrySendError};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
@@ -89,7 +89,8 @@ pub struct DiagServerConfig {
     pub pending_records: usize,
     /// Longest blocking wait on the socket; bounds stop latency.
     pub poll_interval: Duration,
-    /// How long active handshakes may finish after a stop condition.
+    /// How long active handshakes may finish after a stop condition, and
+    /// separately how long to wait for the sink to finish through `Stopped`.
     pub shutdown_grace: Duration,
     /// Minimum spacing between overload records.
     pub overload_report_interval: Duration,
@@ -133,9 +134,7 @@ impl DiagServerConfig {
                 "an SSH host key is presented only as an RFC 7250 raw public key; no certificate is manufactured",
             ));
         }
-        if self.handshake_timeout.is_zero() {
-            return Err(ConfigError::BadDuration("handshake_timeout"));
-        }
+        super::handshake_idle_timeout(self.handshake_timeout)?;
         if self.max_concurrent == 0 {
             return Err(ConfigError::ZeroLimit("max_concurrent"));
         }
@@ -145,9 +144,14 @@ impl DiagServerConfig {
         if self.poll_interval.is_zero() {
             return Err(ConfigError::BadDuration("poll_interval"));
         }
-        if self.run_for.is_some_and(|d| d.is_zero()) {
-            return Err(ConfigError::BadDuration("run_for"));
+        super::validate_deadline("poll_interval", self.poll_interval)?;
+        if let Some(duration) = self.run_for {
+            if duration.is_zero() {
+                return Err(ConfigError::BadDuration("run_for"));
+            }
+            super::validate_deadline("run_for", duration)?;
         }
+        super::validate_deadline("shutdown_grace", self.shutdown_grace)?;
         if self.max_connections == Some(0) {
             return Err(ConfigError::ZeroLimit("max_connections"));
         }
@@ -314,7 +318,7 @@ pub enum StopReason {
     ConnectionLimitReached,
     /// A [`StopHandle`] was triggered.
     StopRequested,
-    /// The record sink returned an error.
+    /// The sink failed or did not confirm final delivery within the grace period.
     SinkFailed,
     /// The socket failed with a non-transient error.
     SocketFailed,
@@ -711,7 +715,7 @@ impl ServerCore {
         match self.endpoint.accept(incoming, now, &mut self.buf, None) {
             Ok((ch, conn)) => {
                 self.stats.observed += 1;
-                let deadline = now + self.handshake_timeout;
+                let deadline = now.checked_add(self.handshake_timeout).unwrap_or(now);
                 self.attempts.insert(
                     ch.0,
                     Attempt {
@@ -797,11 +801,17 @@ impl ServerCore {
                 }
                 Event::ConnectionLost { reason } => {
                     if !att.decided {
-                        att.obs.outcome = HandshakeOutcome::Failed {
-                            reason: connection_error_text(&reason),
+                        // QUIC's idle timer can beat the local handshake deadline.
+                        att.obs.outcome = if matches!(reason, ConnectionError::TimedOut) {
+                            self.stats.timed_out += 1;
+                            HandshakeOutcome::TimedOut
+                        } else {
+                            self.stats.failed += 1;
+                            HandshakeOutcome::Failed {
+                                reason: connection_error_text(&reason),
+                            }
                         };
                         att.obs.close = CloseReason::ConnectionLost;
-                        self.stats.failed += 1;
                         Self::decide(att, now, &mut self.pending);
                     }
                 }
@@ -944,39 +954,32 @@ impl DiagServer {
     }
 
     /// Runs until a stop condition, delivering events to `sink` on a
-    /// dedicated thread. Returns the same summary delivered as
-    /// [`ServerEvent::Stopped`].
-    pub fn run(mut self, sink: Sink) -> Summary {
+    /// dedicated thread. The returned summary is authoritative: failure to
+    /// finish writing through [`ServerEvent::Stopped`] within `shutdown_grace`
+    /// is a sink failure, even if the stop condition was otherwise normal.
+    /// A blocked callback cannot be interrupted and may outlive the run.
+    /// Socket errors during graceful drain are fatal; the final shutdown
+    /// close packets alone are best effort.
+    pub fn run(mut self, mut sink: Sink) -> Summary {
         let started = Instant::now();
-        let run_deadline = self.config.run_for.map(|d| started + d);
+        let run_deadline = self
+            .config
+            .run_for
+            .map(|d| started.checked_add(d).unwrap_or(started));
         let (tx, rx) = mpsc::sync_channel::<ServerEvent>(self.config.pending_records);
-        let sink_failed = Arc::new(AtomicBool::new(false));
-        let sink_done = Arc::new(AtomicBool::new(false));
-        let sink_error = Arc::new(std::sync::Mutex::new(None::<String>));
-        {
-            let failed = sink_failed.clone();
-            let done = sink_done.clone();
-            let error = sink_error.clone();
-            let mut sink = sink;
-            thread::spawn(move || {
-                for event in rx {
-                    if failed.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    if let Err(e) = sink(event) {
-                        failed.store(true, Ordering::SeqCst);
-                        if let Ok(mut slot) = error.lock() {
-                            *slot = Some(e.to_string());
-                        }
-                    }
-                }
-                done.store(true, Ordering::SeqCst);
-            });
-        }
+        // Reserve one terminal slot independent of record backpressure. The
+        // worker consumes it only after draining the ordinary channel.
+        let (stop_tx, stop_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let result = rx.into_iter().chain(stop_rx).try_for_each(&mut sink);
+            let _ = done_tx.send(result.map_err(|e| e.to_string()));
+        });
         let mut records_dropped: u64 = 0;
-        let emit = |event: ServerEvent, dropped: &mut u64| match tx.try_send(event) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => *dropped += 1,
+        let emit = |event: ServerEvent, dropped: &mut u64| {
+            if tx.try_send(event).is_err() {
+                *dropped += 1;
+            }
         };
         emit(
             ServerEvent::Started {
@@ -993,11 +996,11 @@ impl DiagServer {
         let mut last_overload_report: Option<Instant> = None;
         let mut error: Option<String> = None;
 
-        let reason = loop {
+        let mut reason = loop {
             if self.stop.load(Ordering::SeqCst) {
                 break StopReason::StopRequested;
             }
-            if sink_failed.load(Ordering::SeqCst) {
+            if worker.is_finished() {
                 break StopReason::SinkFailed;
             }
             let now = Instant::now();
@@ -1041,12 +1044,16 @@ impl DiagServer {
         // close whatever is left.
         self.core.stop_accepting();
         let immediate = matches!(reason, StopReason::SinkFailed | StopReason::SocketFailed);
-        let grace_end = Instant::now() + self.config.shutdown_grace;
+        let now = Instant::now();
+        let grace_end = now.checked_add(self.config.shutdown_grace).unwrap_or(now);
         while !immediate && self.core.handshaking() > 0 && Instant::now() < grace_end {
-            if self
-                .step(Instant::now(), &mut out, &mut recv_buf, Some(grace_end))
-                .is_err()
-            {
+            if worker.is_finished() {
+                reason = StopReason::SinkFailed;
+                break;
+            }
+            if let Err(e) = self.step(Instant::now(), &mut out, &mut recv_buf, Some(grace_end)) {
+                reason = StopReason::SocketFailed;
+                error = Some(e.to_string());
                 break;
             }
             for obs in self.core.drain_observations() {
@@ -1054,6 +1061,8 @@ impl DiagServer {
             }
         }
         let abandoned = self.core.shutdown(Instant::now(), &mut out);
+        // No further protocol progress is possible; a failed close must
+        // not mask the reason we stopped.
         let _ = send_all(&self.socket, &mut out);
         for obs in self.core.drain_observations() {
             emit(ServerEvent::Connection(Box::new(obs)), &mut records_dropped);
@@ -1068,10 +1077,7 @@ impl DiagServer {
                 &mut records_dropped,
             );
         }
-        if reason == StopReason::SinkFailed {
-            error = sink_error.lock().ok().and_then(|e| e.clone());
-        }
-        let summary = Summary {
+        let mut summary = Summary {
             bound: self.bound,
             identity: self.core.presented_identity(),
             stats,
@@ -1081,28 +1087,25 @@ impl DiagServer {
             error,
             elapsed: started.elapsed(),
         };
-        // Bounded: never wait on a wedged sink forever.
-        let mut pending = Some(ServerEvent::Stopped(summary.clone()));
-        let give_up = Instant::now() + self.config.shutdown_grace;
-        while let Some(event) = pending.take() {
-            match tx.try_send(event) {
-                Ok(()) => {}
-                Err(TrySendError::Full(event)) if Instant::now() < give_up => {
-                    pending = Some(event);
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => records_dropped += 1,
-            }
+        if stop_tx
+            .try_send(ServerEvent::Stopped(summary.clone()))
+            .is_err()
+        {
+            summary.records_dropped += 1;
         }
+        drop(stop_tx);
         drop(tx);
-        let wait_end = Instant::now() + self.config.shutdown_grace;
-        while !sink_done.load(Ordering::SeqCst) && Instant::now() < wait_end {
-            thread::sleep(Duration::from_millis(5));
-        }
-        Summary {
-            records_dropped,
-            ..summary
-        }
+        let failure = match done_rx.recv_timeout(self.config.shutdown_grace) {
+            Ok(Ok(())) => return summary,
+            Ok(Err(error)) => error,
+            Err(mpsc::RecvTimeoutError::Timeout) => String::from("sink completion timed out"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                String::from("sink thread exited without reporting completion")
+            }
+        };
+        summary.reason = StopReason::SinkFailed;
+        summary.error = Some(failure);
+        summary
     }
 
     /// One iteration: flush, wait for a datagram or the next timer, feed
@@ -1128,5 +1131,146 @@ impl DiagServer {
         }
         self.core.handle_timeouts(Instant::now(), out);
         send_all(&self.socket, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diag::client::{ClientCore, DiagClientConfig};
+    use crate::diag::identity::TestIdentity;
+    use crate::diag::tls::ClientTrust;
+
+    fn configs() -> (DiagServerConfig, DiagClientConfig) {
+        let id = TestIdentity::generate_ed25519(&[String::from("localhost")]).unwrap();
+        let trust = ClientTrust::PinnedCertificateSha256(id.certificate_sha256_fingerprint());
+        let mut server = DiagServerConfig::new(id, std::vec![b"tatami-diag/0".to_vec()]);
+        let client = DiagClientConfig::new(server.bind, "localhost", server.alpn.clone(), trust);
+        server.bind.set_port(0);
+        (server, client)
+    }
+
+    #[test]
+    fn rejects_unrepresentable_deadlines() {
+        let (server, mut client) = configs();
+        for name in [
+            "run_for",
+            "shutdown_grace",
+            "handshake_timeout",
+            "poll_interval",
+        ] {
+            let mut config = server.clone();
+            match name {
+                "run_for" => config.run_for = Some(Duration::MAX),
+                "shutdown_grace" => config.shutdown_grace = Duration::MAX,
+                "handshake_timeout" => config.handshake_timeout = Duration::MAX,
+                _ => config.poll_interval = Duration::MAX,
+            }
+            assert!(
+                matches!(config.validate(), Err(ConfigError::BadDuration(field)) if field == name)
+            );
+        }
+        client.linger = Duration::MAX;
+        assert!(matches!(
+            client.validate(),
+            Err(ConfigError::BadDuration("linger"))
+        ));
+        client.linger = Duration::ZERO;
+        client.handshake_timeout = Duration::MAX;
+        assert!(matches!(
+            client.validate(),
+            Err(ConfigError::BadDuration("handshake_timeout"))
+        ));
+    }
+
+    #[test]
+    fn late_sink_errors_override_normal_stop() {
+        for fail_on_stop in [false, true] {
+            let (mut config, _) = configs();
+            config.pending_records = 1;
+            let server = DiagServer::bind(config).unwrap();
+            server.stop_handle().stop();
+            let summary = server.run(Box::new(move |event| {
+                if matches!(event, ServerEvent::Stopped(_)) == fail_on_stop {
+                    return Err(io::Error::other("write failed").into());
+                }
+                Ok(())
+            }));
+            assert_eq!(summary.reason, StopReason::SinkFailed);
+            assert_eq!(summary.error.as_deref(), Some("write failed"));
+        }
+    }
+
+    #[test]
+    fn blocked_sink_has_bounded_completion() {
+        let (mut config, _) = configs();
+        config.shutdown_grace = Duration::from_millis(50);
+        let server = DiagServer::bind(config).unwrap();
+        server.stop_handle().stop();
+        let (release, wait) = mpsc::channel::<()>();
+        let start = Instant::now();
+        let summary = server.run(Box::new(move |event| {
+            if matches!(event, ServerEvent::Stopped(_)) {
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(())
+        }));
+        drop(release);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(summary.reason, StopReason::SinkFailed);
+        assert!(summary.error.unwrap().contains("timed out"));
+    }
+
+    fn start_handshake(
+        core: &mut ServerCore,
+        client: &DiagClientConfig,
+        now: Instant,
+        peer: SocketAddr,
+    ) {
+        let mut initial = Vec::new();
+        let _client = ClientCore::new(client, now, &mut initial).unwrap();
+        for packet in initial {
+            core.handle_datagram(now, peer, &packet.payload, &mut Vec::new());
+        }
+        assert_eq!(core.handshaking(), 1);
+    }
+
+    #[test]
+    fn idle_timer_counts_as_timeout_not_failure() {
+        let (config, client) = configs();
+        let mut core = ServerCore::new(&config, config.bind).unwrap();
+        let now = Instant::now();
+        start_handshake(
+            &mut core,
+            &client,
+            now,
+            SocketAddr::from(([127, 0, 0, 1], 1234)),
+        );
+        core.handle_timeouts(now + config.handshake_timeout, &mut Vec::new());
+        let observations = core.drain_observations();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].outcome, HandshakeOutcome::TimedOut);
+        assert_eq!(observations[0].close, CloseReason::ConnectionLost);
+        assert_eq!(core.stats().timed_out, 1);
+        assert_eq!(core.stats().failed, 0);
+    }
+
+    #[test]
+    fn fatal_send_during_grace_overrides_normal_stop() {
+        let (config, client) = configs();
+        let mut server = DiagServer::bind(config).unwrap();
+        // A retransmit is due immediately, to an IPv6 peer that the IPv4
+        // socket cannot address. Only the graceful drain will drive it.
+        let peer = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1234));
+        start_handshake(
+            &mut server.core,
+            &client,
+            Instant::now() - Duration::from_secs(2),
+            peer,
+        );
+        server.stop_handle().stop();
+        let summary = server.run(Box::new(|_| Ok(())));
+        assert_eq!(summary.reason, StopReason::SocketFailed);
+        assert!(summary.error.is_some());
     }
 }

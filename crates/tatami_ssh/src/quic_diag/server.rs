@@ -173,7 +173,8 @@ impl Prepared {
 
     /// Runs to completion, writing JSON Lines to `out`. Each record is
     /// written and flushed as a unit from one thread; a write error stops
-    /// the run with `StopReason::SinkFailed`.
+    /// the run with `StopReason::SinkFailed`. The returned summary is
+    /// authoritative if the final record fails to flush or delivery times out.
     pub fn run_jsonl(self, mut out: impl Write + Send + 'static) -> Summary {
         let encoder = Encoder {
             max_field_bytes: self.options.max_field_bytes,

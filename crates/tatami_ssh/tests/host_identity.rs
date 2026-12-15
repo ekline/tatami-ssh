@@ -30,55 +30,28 @@
     feature = "quic-diag"
 ))]
 
+#[path = "../../../tests/support/openssh.rs"]
+pub mod openssh;
+use openssh::{Daemon, SSH_KEYGEN};
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use base64ct::{Base64, Encoding as _};
 use serde_json::Value;
 
 const CLIENT: &str = env!("CARGO_BIN_EXE_tatami");
 const SERVER: &str = env!("CARGO_BIN_EXE_tatamid");
-const SSHD: &str = "/usr/sbin/sshd";
-const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
 const ALPN: &str = "tatami-diag/0";
 
 fn openssh_available(test: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    for bin in [SSHD, SSH_KEYGEN] {
-        let ok = std::fs::metadata(bin)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false);
-        if !ok {
-            assert!(
-                std::env::var_os("TATAMI_REQUIRE_OPENSSH").is_none(),
-                "{test}: {bin} is not executable but TATAMI_REQUIRE_OPENSSH is set"
-            );
-            eprintln!("SKIP {test}: {bin} is not executable; identity continuity not exercised");
-            return false;
-        }
-    }
-    true
+    openssh::available(test, false)
 }
 
 fn scratch() -> PathBuf {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
-    let dir = target.join("host-identity").join(format!(
-        "{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    openssh::scratch_dir("host-identity")
 }
 
 /// An ephemeral host key: private file, `.pub` line, fingerprint.
@@ -97,27 +70,10 @@ fn keygen(dir: &Path, name: &str) -> Key {
 /// `ssh-keygen -q -N '' ... type_args`, e.g. `["-t", "rsa", "-b", "3072"]`.
 fn keygen_typed(dir: &Path, name: &str, type_args: &[&str]) -> Key {
     let path = dir.join(name);
-    let st = Command::new(SSH_KEYGEN)
-        .args(["-q", "-N", "", "-C", "tatami-fixture"])
-        .args(type_args)
-        .arg("-f")
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(st.success());
+    let fingerprint = openssh::generate_key(&path, type_args);
     let pub_line = std::fs::read_to_string(path.with_extension("pub")).unwrap();
     let kind = pub_line.split_whitespace().next().unwrap().to_string();
     let pub_b64 = pub_line.split_whitespace().nth(1).unwrap().to_string();
-    let lf = Command::new(SSH_KEYGEN)
-        .arg("-lf")
-        .arg(path.with_extension("pub"))
-        .output()
-        .unwrap();
-    let fingerprint = String::from_utf8_lossy(&lf.stdout)
-        .split_whitespace()
-        .find(|t| t.starts_with("SHA256:"))
-        .unwrap()
-        .to_string();
     Key {
         path,
         kind,
@@ -147,25 +103,19 @@ fn keygen_sshfp(key: &Key) -> String {
     line.split_once("SSHFP ").unwrap().1.trim().to_string()
 }
 
-/// Captured sshd stderr lines.
-type Log = Arc<Mutex<Vec<String>>>;
-
 /// A `sshd` on TCP and a `tatamid` QUIC observer on UDP, same port,
 /// same host key.
 struct Pair {
     port: u16,
-    sshd: Child,
+    _sshd: Daemon,
     quic: Child,
     quic_started: Value,
-    _sshd_log: Log,
 }
 
 impl Drop for Pair {
     fn drop(&mut self) {
-        for c in [&mut self.sshd, &mut self.quic] {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        let _ = self.quic.kill();
+        let _ = self.quic.wait();
     }
 }
 
@@ -180,95 +130,14 @@ fn free_port_pair() -> u16 {
     panic!("no TCP/UDP port pair free on loopback");
 }
 
-fn sshd_supports_penalties(key: &Path) -> bool {
-    // Probed once per process; the answer depends only on the sshd binary.
+fn start_sshd_with(keys: &[&Path], port: u16, extra: &[&str]) -> Result<Daemon, String> {
+    // The answer depends only on the sshd binary.
     static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| sshd_supports_penalties_uncached(key))
-}
-
-fn sshd_supports_penalties_uncached(key: &Path) -> bool {
-    let o = Command::new(SSHD)
-        .args(["-T", "-f", "/dev/null", "-h"])
-        .arg(key)
-        .output()
-        .unwrap();
-    assert!(
-        o.status.success(),
-        "sshd -T failed: {}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    String::from_utf8_lossy(&o.stdout)
-        .lines()
-        .any(|l| l.split_whitespace().next() == Some("persourcepenalties"))
-}
-
-fn start_sshd(key: &Path, port: u16) -> Result<(Child, Log), String> {
-    start_sshd_with(&[key], port, &[])
-}
-
-/// `sshd` with one `-h` per key and extra `-o` style arguments.
-fn start_sshd_with(keys: &[&Path], port: u16, extra: &[&str]) -> Result<(Child, Log), String> {
-    let key = keys[0];
-    let mut args: Vec<String> = [
-        "-D",
-        "-e",
-        "-f",
-        "/dev/null",
-        "-o",
-        "ListenAddress=127.0.0.1",
-        "-o",
-        "UsePAM=no",
-        "-o",
-        "PidFile=none",
-        "-o",
-        "LogLevel=VERBOSE",
-        "-o",
-        "MaxStartups=20",
-        "-o",
-        "DenyUsers=*",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    args.extend(["-p".into(), port.to_string()]);
-    for k in keys {
-        args.push("-h".into());
-        args.push(k.display().to_string());
-    }
-    args.extend(extra.iter().map(|s| s.to_string()));
-    if sshd_supports_penalties(key) {
-        args.extend(["-o".into(), "PerSourcePenalties=no".into()]);
-    }
-    let mut child = Command::new(SSHD)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&log);
-    let stderr = child.stderr.take().unwrap();
-    thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            sink.lock().unwrap().push(line);
-        }
+    let penalties = CACHE.get_or_init(|| {
+        let config = openssh::configuration(keys[0], &[]);
+        openssh::sshd_config_value(&config, "PerSourcePenalties").is_some()
     });
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let text = log.lock().unwrap().join("\n");
-        if text.contains("Server listening on") {
-            return Ok((child, log));
-        }
-        if let Ok(Some(st)) = child.try_wait() {
-            return Err(format!("sshd exited ({st}):\n{text}"));
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            return Err(format!("sshd did not start:\n{text}"));
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    Daemon::start(keys, port, extra, 20, *penalties)
 }
 
 fn start_quic(args: &[&str], port: u16) -> Result<(Child, Value), String> {
@@ -296,7 +165,7 @@ fn start_pair(key: &Key) -> Pair {
     let mut last = String::new();
     for _ in 0..5 {
         let port = free_port_pair();
-        let (sshd, log) = match start_sshd(&key.path, port) {
+        let sshd = match start_sshd_with(&[&key.path], port, &[]) {
             Ok(s) => s,
             Err(e) if e.contains("Address already in use") => {
                 last = e;
@@ -308,16 +177,12 @@ fn start_pair(key: &Key) -> Pair {
             Ok((quic, started)) => {
                 return Pair {
                     port,
-                    sshd,
+                    _sshd: sshd,
                     quic,
                     quic_started: started,
-                    _sshd_log: log,
                 };
             }
             Err(e) => {
-                let mut sshd = sshd;
-                let _ = sshd.kill();
-                let _ = sshd.wait();
                 last = e;
             }
         }
@@ -860,32 +725,13 @@ mod host_key_types {
 
     /// An `sshd` serving all of `keys` (plus `extra` options) on a fresh
     /// TCP port.
-    struct Sshd {
-        port: u16,
-        child: Child,
-        _log: Log,
-    }
-
-    impl Drop for Sshd {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    fn sshd(keys: &[&Key], extra: &[&str]) -> Sshd {
+    fn sshd(keys: &[&Key], extra: &[&str]) -> Daemon {
         let paths: Vec<&Path> = keys.iter().map(|k| k.path.as_path()).collect();
         let mut last = String::new();
         for _ in 0..5 {
             let port = free_port_pair();
             match start_sshd_with(&paths, port, extra) {
-                Ok((child, log)) => {
-                    return Sshd {
-                        port,
-                        child,
-                        _log: log,
-                    };
-                }
+                Ok(daemon) => return daemon,
                 Err(e) if e.contains("Address already in use") => last = e,
                 Err(e) => panic!("{e}"),
             }
@@ -973,17 +819,14 @@ mod host_key_types {
 
         // Forced from the server: OpenSSH offers only rsa-sha2-256, the
         // client its default list.
-        let server = sshd(
-            &[&ed, &rsa, &p256],
-            &["-o", "HostKeyAlgorithms=rsa-sha2-256"],
-        );
+        let server = sshd(&[&ed, &rsa, &p256], &["HostKeyAlgorithms=rsa-sha2-256"]);
         let (code, v) = tcp(server.port, &["--host-key-sha256", &rsa.fingerprint]);
         assert_eq!(code, 0, "{v}");
         assert_completed(&v, "rsa-sha2-256", &rsa);
         drop(server);
 
         // A server that offers only RSA/SHA-1 has nothing in common.
-        let server = sshd(&[&rsa], &["-o", "HostKeyAlgorithms=ssh-rsa"]);
+        let server = sshd(&[&rsa], &["HostKeyAlgorithms=ssh-rsa"]);
         let (code, v) = tcp(server.port, &["--host-key-sha256", &rsa.fingerprint]);
         assert_eq!(code, 1, "{v}");
         assert_eq!(v["outcome_code"], "negotiation_failed", "{v}");
@@ -1110,7 +953,7 @@ mod host_key_types {
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(err.contains("1024 bits"), "{err}");
         assert!(o.stdout.is_empty());
-        let server = sshd(&[&small], &["-o", "HostKeyAlgorithms=rsa-sha2-512"]);
+        let server = sshd(&[&small], &["HostKeyAlgorithms=rsa-sha2-512"]);
         let (code, v) = tcp(server.port, &["--host-key-sha256", &small.fingerprint]);
         assert_eq!(code, 1, "{v}");
         assert_eq!(v["outcome_code"], "protocol_error", "{v}");

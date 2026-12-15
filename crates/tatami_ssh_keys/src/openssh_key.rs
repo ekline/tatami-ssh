@@ -22,7 +22,7 @@
 //! | Key type | Checked here | Checked when the host loads the converted key |
 //! |---|---|---|
 //! | Ed25519 | public key re-derived from the seed (`ed25519-dalek`) | — |
-//! | RSA | public key within the [`crate::rsa`] policy; `p · q = n` and `d < n` (`crypto-bigint`, constant time) | `ring` validates the PKCS#1 components (and a probe signature, in the QUIC adapter) |
+//! | RSA | public key within the `crate::rsa` policy; `p · q = n` and `d < n` (`crypto-bigint`, constant time) | `ring` validates the PKCS#1 components (and a probe signature, in the QUIC adapter) |
 //! | ECDSA P-256 | point encoding | `ring` re-derives the public point from the scalar and compares |
 //!
 //! The QUIC host adapter always loads the converted key with `ring` and
