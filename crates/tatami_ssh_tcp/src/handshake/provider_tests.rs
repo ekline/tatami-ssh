@@ -20,7 +20,7 @@ fn b64(s: &str) -> Vec<u8> {
 }
 
 /// Verification only, as a host adapter would implement it.
-struct Ring;
+pub(super) struct Ring;
 
 impl SignatureProvider for Ring {
     fn supports(&self, scheme: SignatureScheme) -> bool {
@@ -54,12 +54,11 @@ impl SignatureProvider for Ring {
     }
 }
 
-/// Server KEXINIT offering `host_keys`, otherwise the plain profile.
-fn server_kexinit(host_keys: &[u8]) -> Vec<u8> {
+pub(super) fn server_kexinit(kex: &[u8], host_keys: &[u8]) -> Vec<u8> {
     let mut out = alloc::vec![20u8];
     out.extend_from_slice(&[0x52; 16]);
     for list in [
-        &b"curve25519-sha256"[..],
+        kex,
         host_keys,
         b"aes128-gcm@openssh.com",
         b"aes128-gcm@openssh.com",
@@ -102,7 +101,15 @@ fn k_s_of(key: Key) -> Vec<u8> {
     }
 }
 
-fn mpint(m: &[u8]) -> Vec<u8> {
+pub(super) fn rsa_host_key() -> Vec<u8> {
+    k_s_of(Key::Rsa)
+}
+
+pub(super) fn rsa_signature(message: &[u8]) -> Vec<u8> {
+    sign(Key::Rsa, RsaHash::Sha512, message)
+}
+
+pub(super) fn mpint(m: &[u8]) -> Vec<u8> {
     let m = &m[m.iter().position(|&b| b != 0).unwrap_or(m.len())..];
     let mut body = Vec::new();
     if m.first().is_some_and(|b| b & 0x80 != 0) {
@@ -190,7 +197,7 @@ fn run(config: HandshakeConfig, server: Server) -> Run {
     let mut written = Vec::new();
     assert_eq!(drive(&mut hs, &mut written).ok(), Some(None));
     let i_c = first_payload(&written);
-    let i_s = server_kexinit(server.offers);
+    let i_s = server_kexinit(b"curve25519-sha256", server.offers);
     let k_s = k_s_of(server.key);
     let mut wire = V_S.to_vec();
     wire.extend_from_slice(b"\r\n");

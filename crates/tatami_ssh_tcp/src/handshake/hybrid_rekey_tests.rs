@@ -1,0 +1,221 @@
+use super::provider_tests::{Ring, mpint, rsa_host_key, rsa_signature, server_kexinit};
+use super::scripted::*;
+use super::*;
+use crate::transcript::fixtures::{V_C, V_S};
+use crate::transcript::testing::QueueRng;
+use fips203::ml_kem_768::{EK_LEN, EncapsKey, KG};
+use fips203::traits::{Encaps, KeyGen, SerDes};
+use tatami_ssh_keys::trust::TrustSource;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+const HYBRID: &[u8] = b"mlkem768x25519-sha256";
+const CLASSICAL: &[u8] = b"curve25519-sha256";
+const RSA: &[u8] = b"rsa-sha2-512";
+
+struct Peer {
+    open: Sealer,
+    seal: Sealer,
+    session: [u8; 32],
+}
+
+// Independent server agreement, transcript and RFC 4253 key derivation. Check
+// the injected entropy against both public components, not just their lengths.
+fn exchange(
+    round: u8,
+    i_c: &[u8],
+    i_s: &[u8],
+    init: &[u8],
+    session: Option<[u8; 32]>,
+) -> (Vec<u8>, Peer) {
+    assert_eq!(i_c[0], 20);
+    assert_eq!(i_c[1..17], [round; 16]);
+    let client = &init[5..];
+    assert_eq!(init[0], 30);
+    assert_eq!(init[1..], string(client));
+    let (pq, x) = client.split_at(client.len() - 32);
+    let x = PublicKey::from(<[u8; 32]>::try_from(x).unwrap());
+    assert_eq!(x, PublicKey::from(&StaticSecret::from([round + 3; 32])));
+    let secret = StaticSecret::from([round + 4; 32]);
+    let shared = secret.diffie_hellman(&x).to_bytes();
+    let mut server = Vec::new();
+    let k = if i_s == server_kexinit(CLASSICAL, RSA) {
+        assert!(pq.is_empty());
+        mpint(&shared)
+    } else {
+        let (expected, _) = KG::keygen_from_seed([round + 1; 32], [round + 2; 32]);
+        assert_eq!(pq, expected.into_bytes());
+        let ek = EncapsKey::try_from_bytes(pq.try_into().unwrap()).unwrap();
+        let (kem, ct) = ek.encaps_from_seed(&[round + 5; 32]);
+        server.extend(ct.into_bytes());
+        string(
+            &Sha256::new()
+                .chain_update(kem.into_bytes())
+                .chain_update(shared)
+                .finalize(),
+        )
+    };
+    server.extend(PublicKey::from(&secret).to_bytes());
+    let host = rsa_host_key();
+    let mut hash = Sha256::new();
+    for part in [V_C, V_S, i_c, i_s, &host, client, &server] {
+        hash.update(string(part));
+    }
+    let h: [u8; 32] = hash.chain_update(&k).finalize().into();
+    let session = session.unwrap_or(h);
+    let derive = |letter: u8| {
+        Sha256::new()
+            .chain_update(&k)
+            .chain_update(h)
+            .chain_update([letter])
+            .chain_update(session)
+            .finalize()
+    };
+    let direction = |key, iv| {
+        Sealer::new(
+            derive(key)[..16].try_into().unwrap(),
+            derive(iv)[..12].try_into().unwrap(),
+        )
+    };
+    let peer = Peer {
+        open: direction(b'C', b'A'),
+        seal: direction(b'D', b'B'),
+        session,
+    };
+    let mut sig = string(RSA);
+    sig.extend(string(&rsa_signature(&h)));
+    let mut reply = alloc::vec![31];
+    reply.extend(string(&host));
+    reply.extend(string(&server));
+    reply.extend(string(&sig));
+    (reply, peer)
+}
+
+fn initial_output(hs: &mut ClientHandshake) -> Vec<u8> {
+    assert_eq!(hs.step_until_service(), Some(Step::Send));
+    hs.take_output()
+}
+
+fn clear(packet: &[u8]) -> &[u8] {
+    &packet[5..packet.len() - packet[4] as usize]
+}
+
+fn establish(policy: KexPolicy, method: &[u8]) -> (ServiceTransport, Peer) {
+    let config = HandshakeConfig {
+        software_version: String::from("tatami_0.1.0"),
+        kex_policy: policy,
+        ..HandshakeConfig::default()
+    };
+    let mut rng = QueueRng::new(&[&[1; 16], &[2; 32], &[3; 32], &[4; 32], &PADDING_SEED]);
+    let mut hs =
+        ClientHandshake::with_signature_provider(config, &mut rng, Box::new(Ring)).unwrap();
+    let first = initial_output(&mut hs);
+    let i_c = clear(
+        first
+            .strip_prefix(V_C)
+            .unwrap()
+            .strip_prefix(b"\r\n")
+            .unwrap(),
+    );
+    let i_s = server_kexinit(method, RSA);
+    hs.feed(&[V_S, b"\r\n", &packet(&i_s)].concat());
+    let init = initial_output(&mut hs);
+    let (reply, mut peer) = exchange(1, i_c, &i_s, clear(&init), None);
+    hs.feed(&packet(&reply));
+    let Some(Step::TrustDecisionRequired(id)) = hs.step_until_service() else {
+        panic!("expected RSA trust decision")
+    };
+    assert_eq!(id.blob, rsa_host_key());
+    hs.provide_trust(TrustDecision::Trusted {
+        source: TrustSource::PinnedFingerprint,
+    });
+    assert_eq!(clear(&initial_output(&mut hs)), [21]);
+    hs.feed(&packet(&[21]));
+    assert_eq!(
+        peer.open.open(&initial_output(&mut hs)).0[0],
+        msg::SERVICE_REQUEST
+    );
+    hs.feed(&peer.seal.seal(&service_accept_payload(b"ssh-userauth")));
+    assert_eq!(hs.step_until_service(), None);
+    (hs.into_service().unwrap(), peer)
+}
+
+fn write(service: &mut ServiceTransport, rng: &mut QueueRng, peer: &mut Peer) -> Vec<u8> {
+    let ServiceStep::Write(bytes) = service.step(rng).unwrap() else {
+        panic!("expected protected output")
+    };
+    let (payload, used) = peer.open.open(&bytes);
+    assert_eq!(used, bytes.len());
+    payload
+}
+
+fn traffic(service: &mut ServiceTransport, peer: &mut Peer, round: u8) {
+    assert_eq!(service.session_id().as_bytes(), &peer.session);
+    assert_eq!(service.host_identity().blob, rsa_host_key());
+    assert_eq!(
+        peer.open.open(&service.send(&[192, round]).unwrap()).0,
+        [192, round]
+    );
+    service.feed(&peer.seal.seal(&[193, round])).unwrap();
+    assert!(
+        matches!(service.step(&mut QueueRng::new(&[])), Ok(ServiceStep::Payload(p)) if p == [193, round])
+    );
+}
+
+#[test]
+fn classical_to_hybrid_then_fresh_hybrid_with_retained_rsa_provider() {
+    let (mut service, mut peer) = establish(KexPolicy::PreferHybrid, CLASSICAL);
+    traffic(&mut service, &mut peer, 1);
+    for round in [11, 21, 31] {
+        let mut rng = QueueRng::new(&[
+            &[round; 16],
+            &[round + 1; 32],
+            &[round + 2; 32],
+            &[round + 3; 32],
+        ]);
+        service.request_rekey().unwrap();
+        let i_c = write(&mut service, &mut rng, &mut peer);
+        let i_s = server_kexinit(HYBRID, RSA);
+        service.feed(&peer.seal.seal(&i_s)).unwrap();
+        let init = write(&mut service, &mut rng, &mut peer);
+        assert_eq!(rng.remaining(), 0);
+        assert_eq!(init.len(), 5 + EK_LEN + 32);
+        let (mut reply, next) = exchange(round, &i_c, &i_s, &init, Some(peer.session));
+        if round == 31 {
+            // A retained identity is not a substitute for a fresh RSA verification.
+            *reply.last_mut().unwrap() ^= 1;
+            service.feed(&peer.seal.seal(&reply)).unwrap();
+            assert!(matches!(
+                service.step(&mut rng),
+                Err(ServiceError::Transport(HandshakeOutcome::SignatureInvalid))
+            ));
+            assert!(service.send(&[192]).is_err());
+            return;
+        }
+        service.feed(&peer.seal.seal(&reply)).unwrap();
+        assert_eq!(write(&mut service, &mut rng, &mut peer), [21]);
+        service.feed(&peer.seal.seal(&[21])).unwrap();
+        assert!(matches!(service.step(&mut rng), Ok(ServiceStep::Rekeyed)));
+        peer = next;
+        traffic(&mut service, &mut peer, round);
+    }
+}
+
+#[test]
+fn require_hybrid_refuses_classical_rekey() {
+    let (mut service, mut peer) = establish(KexPolicy::RequireHybrid, HYBRID);
+    let mut rng = QueueRng::new(&[&[9; 112]]);
+    service.request_rekey().unwrap();
+    let proposal = write(&mut service, &mut rng, &mut peer);
+    assert!(proposal[17..].starts_with(&string(HYBRID)));
+    service
+        .feed(&peer.seal.seal(&server_kexinit(CLASSICAL, RSA)))
+        .unwrap();
+    assert!(matches!(
+        service.step(&mut rng),
+        Err(ServiceError::Transport(
+            HandshakeOutcome::NegotiationFailed(NegotiationError::NoCommonKex)
+        ))
+    ));
+    assert!(service.step(&mut rng).is_err());
+    assert!(service.send(&[192]).is_err());
+}

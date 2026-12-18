@@ -256,10 +256,19 @@ fn handoff_preserves_pipelined_bytes_and_both_packet_directions() {
         assert_eq!(service.session_id().as_bytes(), &script.h);
         assert_eq!(service.host_identity().blob, k_s());
         assert_eq!(service.ext_info().received, script.ext_info);
-        assert_eq!(service.receive().unwrap().unwrap(), [192, 1]);
-        assert_eq!(service.receive().unwrap(), None);
+        assert_eq!(
+            service.step(&mut client_rng()).unwrap(),
+            ServiceStep::Payload(alloc::vec![192, 1])
+        );
+        assert_eq!(
+            service.step(&mut client_rng()).unwrap(),
+            ServiceStep::NeedInput
+        );
         service.feed(&second[3..]).unwrap();
-        assert_eq!(service.receive().unwrap().unwrap(), [192, 2]);
+        assert_eq!(
+            service.step(&mut client_rng()).unwrap(),
+            ServiceStep::Payload(alloc::vec![192, 2])
+        );
         assert_eq!(service.state.recv_seq, before.receive_sequence + 3);
 
         // The independently keyed peer opens SERVICE_REQUEST, then the
@@ -300,17 +309,22 @@ fn service_packet_errors_prevent_further_use() {
     let rekey = peer.seal(&script.i_s);
     let mut tampered = rekey.clone();
     *tampered.last_mut().unwrap() ^= 1;
-    for (wire, expected) in [
-        (rekey, HandshakeOutcome::RekeyNotSupported),
-        (tampered, HandshakeOutcome::TagMismatch),
-    ] {
-        let mut hs = handshake(config());
-        drive_to_service(&mut hs, &script, &wire);
-        let mut service = hs.into_service().unwrap();
-        assert_eq!(service.receive(), Err(expected.clone()));
-        assert_eq!(service.send(&[192]), Err(expected.clone()));
-        assert_eq!(service.feed(&[]), Err(expected));
-    }
+    let mut hs = handshake(config());
+    drive_to_service(&mut hs, &script, &rekey);
+    let mut service = hs.into_service().unwrap();
+    assert!(matches!(
+        service.step(&mut client_rng()),
+        Ok(ServiceStep::Write(_))
+    ));
+    assert!(service.is_rekeying());
+
+    let mut hs = handshake(config());
+    drive_to_service(&mut hs, &script, &tampered);
+    let mut service = hs.into_service().unwrap();
+    let expected = ServiceError::Transport(HandshakeOutcome::TagMismatch);
+    assert_eq!(service.step(&mut client_rng()), Err(expected.clone()));
+    assert_eq!(service.send(&[192]), Err(expected.clone()));
+    assert_eq!(service.feed(&[]), Err(expected));
 }
 
 #[test]
@@ -324,9 +338,9 @@ fn service_packet_budget_includes_the_initial_exchange() {
     service.send(&[192]).unwrap();
     assert_eq!(
         service.send(&[192]),
-        Err(HandshakeOutcome::Limit(LimitKind::ProtectedPackets {
-            limit: 2
-        }))
+        Err(ServiceError::Transport(HandshakeOutcome::Limit(
+            LimitKind::ProtectedPackets { limit: 2 }
+        )))
     );
 }
 

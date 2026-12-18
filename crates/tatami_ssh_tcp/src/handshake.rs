@@ -33,13 +33,14 @@
 //!    finishes [`HandshakeOutcome::Completed`].
 //!
 //! It never sends `USERAUTH_REQUEST`: `HandshakeReport::user_authenticated`
-//! is always `false`. A server `KEXINIT` after `NEWKEYS` (a re-exchange
+//! is always `false`. Before handoff a server `KEXINIT` after `NEWKEYS` (a re-exchange
 //! request) ends the run as [`HandshakeOutcome::RekeyNotSupported`] after a
 //! `DISCONNECT` is queued.
 //!
 //! Library callers can instead drive [`ClientHandshake::step_until_service`]
 //! and take the verified transport with [`ClientHandshake::into_service`].
-//! This path does not send a diagnostic `DISCONNECT` at `SERVICE_ACCEPT`.
+//! After `SERVICE_ACCEPT`, [`ServiceTransport::step`] supports repeated
+//! peer-, locally or simultaneously initiated protected key exchanges.
 //!
 //! # Strictness
 //!
@@ -170,8 +171,8 @@ pub struct HandshakeConfig {
     pub max_pre_kex_packets: usize,
     /// Maximum framed bytes accepted before the server `NEWKEYS`, inclusive.
     pub max_pre_kex_bytes: usize,
-    /// Maximum protected packets accepted after the server `NEWKEYS`. On
-    /// handoff this also caps total protected sends, including `SERVICE_REQUEST`.
+    /// Connection-wide cap per direction, including service negotiation and
+    /// every protected rekey packet. Sequence resets do not renew it.
     pub max_protected_packets: usize,
     /// Maximum `nr-extensions` accepted in `EXT_INFO`.
     pub max_ext_info_extensions: usize,
@@ -1114,7 +1115,7 @@ impl ClientHandshake {
             return None;
         }
         self.phase = Phase::Established;
-        Some(ServiceTransport { state: self })
+        Some(ServiceTransport::new(self))
     }
 
     /// A snapshot of everything observed so far.
@@ -1168,6 +1169,11 @@ impl ClientHandshake {
     }
 
     fn finish(&mut self, outcome: HandshakeOutcome) {
+        self.retire();
+        self.outcome = Some(outcome);
+    }
+
+    fn retire(&mut self) {
         self.phase = Phase::Finished;
         // Discard any earlier output. Only an explicitly queued final notice may follow.
         self.out.clear();
@@ -1176,7 +1182,6 @@ impl ClientHandshake {
         self.exchange.keys = None;
         self.send_aead = None;
         self.recv_aead = None;
-        self.outcome = Some(outcome);
     }
 
     fn fail(&mut self, outcome: HandshakeOutcome) -> Flow {
@@ -1230,6 +1235,13 @@ impl ClientHandshake {
     }
 
     fn send_protected(&mut self, payload: &[u8]) -> Result<(), HandshakeOutcome> {
+        self.check_protected_budget(self.protected_sent)?;
+        // Include internal KEX sends in the same cap, before padding or sealing.
+        let block = crate::gcm::BLOCK_SIZE;
+        let cap = self.config.packet.max_packet_length as usize / block * block;
+        if payload.len() > cap.saturating_sub(1 + crate::gcm::MIN_PADDING) {
+            return Err(ProtocolViolation::Seal(SealError::PayloadTooLarge).into());
+        }
         let aead = self
             .send_aead
             .as_mut()
@@ -1643,6 +1655,7 @@ impl ClientHandshake {
     }
 
     fn open_protected(&mut self) -> Result<Option<Vec<u8>>, HandshakeOutcome> {
+        self.check_protected_budget(self.protected_received)?;
         let aead = self
             .recv_aead
             .as_mut()
@@ -1654,7 +1667,6 @@ impl ClientHandshake {
             Err(e) => return Err(ProtocolViolation::Protected(e).into()),
         };
         self.buf.consume(total_len);
-        self.check_protected_budget(self.protected_received)?;
         self.protected_received += 1;
         self.bump_sequence(false)?;
         Ok(Some(payload))
@@ -1756,152 +1768,13 @@ impl ClientHandshake {
     }
 }
 
-/// Live, server-authenticated TCP packet state for an accepted SSH service.
-/// This is not an authenticated user session. The caller owns the byte I/O:
-/// write each returned ciphertext exactly once, in order, handling partial
-/// writes; drop both transport and stream on EOF or unrecoverable I/O error.
-/// Packet errors are terminal. The configured packet-count cap applies in
-/// each direction (including the initial service exchange); no rekey yet.
-#[derive(Debug)]
-pub struct ServiceTransport {
-    state: ClientHandshake,
-}
+mod service;
+pub use service::{ServiceError, ServiceStep, ServiceTransport};
 
-impl ServiceTransport {
-    /// Identifier from the initial key exchange, for the upper-layer protocol.
-    pub fn session_id(&self) -> &SessionId {
-        self.state
-            .session_id()
-            .expect("service follows verified KEX")
-    }
-
-    /// The host key accepted by the caller's trust policy.
-    pub fn host_identity(&self) -> HostIdentity<'_> {
-        self.state
-            .identity
-            .as_ref()
-            .expect("host verified")
-            .as_identity()
-    }
-
-    /// Initial extension information, including any `server-sig-algs` list.
-    pub fn ext_info(&self) -> &ExtInfoSummary {
-        self.state
-            .ext_info
-            .as_ref()
-            .expect("service follows NEWKEYS")
-    }
-
-    /// Exact service name accepted by the peer.
-    pub fn service(&self) -> &[u8] {
-        &self.state.config.service
-    }
-
-    /// Number of additional socket bytes that can be buffered.
-    pub fn room(&self) -> usize {
-        self.state.room()
-    }
-
-    /// Buffer socket bytes; first drain already-buffered packets with [`Self::receive`].
-    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), HandshakeOutcome> {
-        self.live(|s| s.buf.push(bytes).map_err(HandshakeOutcome::InputOverflow))
-    }
-
-    /// Open the next service payload (including its message number), or
-    /// `None` if more socket bytes are needed. Transport messages are not
-    /// service payloads: IGNORE/DEBUG are validated and skipped, and a
-    /// DISCONNECT, unsupported rekey or unexpected control message ends use.
-    pub fn receive(&mut self) -> Result<Option<Vec<u8>>, HandshakeOutcome> {
-        self.live(|s| {
-            while let Some(p) = s.open_protected()? {
-                match p.first().copied().ok_or(ProtocolViolation::EmptyPayload)? {
-                    50..=255 => return Ok(Some(p)),
-                    msg::IGNORE => {
-                        Ignore::decode(&p).map_err(|error| ProtocolViolation::Message {
-                            number: msg::IGNORE,
-                            error,
-                        })?;
-                    }
-                    msg::DEBUG => {
-                        DebugMsg::decode(&p).map_err(|error| ProtocolViolation::Message {
-                            number: msg::DEBUG,
-                            error,
-                        })?;
-                    }
-                    msg::DISCONNECT => {
-                        let d =
-                            Disconnect::decode(&p).map_err(|error| ProtocolViolation::Message {
-                                number: msg::DISCONNECT,
-                                error,
-                            })?;
-                        return Err(HandshakeOutcome::ServerDisconnected {
-                            reason_code: d.reason_code,
-                            description: d.description.to_vec(),
-                        });
-                    }
-                    msg::KEXINIT => return Err(HandshakeOutcome::RekeyNotSupported),
-                    number => {
-                        return Err(HandshakeOutcome::UnexpectedMessage {
-                            number,
-                            phase: Phase::Established,
-                        });
-                    }
-                }
-            }
-            Ok(None)
-        })
-    }
-
-    /// Seal one upper-layer payload. Transport and KEX messages cannot be
-    /// injected through this interface. The service owns its message syntax.
-    pub fn send(&mut self, payload: &[u8]) -> Result<Vec<u8>, HandshakeOutcome> {
-        self.live(|s| {
-            let number = *payload.first().ok_or(ProtocolViolation::EmptyPayload)?;
-            if number < 50 {
-                return Err(HandshakeOutcome::UnexpectedMessage {
-                    number,
-                    phase: Phase::Established,
-                });
-            }
-            s.check_protected_budget(s.protected_sent)?;
-            // Largest whole GCM block under the cap, less the padding-length
-            // byte and mandatory padding. Reject before allocating or sealing.
-            let block = crate::gcm::BLOCK_SIZE;
-            let cap = s.config.packet.max_packet_length as usize / block * block;
-            if payload.len() > cap.saturating_sub(1 + crate::gcm::MIN_PADDING) {
-                return Err(ProtocolViolation::Seal(SealError::PayloadTooLarge).into());
-            }
-            s.send_protected(payload)?;
-            Ok(s.take_output())
-        })
-    }
-
-    /// Consume the transport and return a final protected `DISCONNECT` to write.
-    pub fn disconnect(mut self) -> Result<Vec<u8>, HandshakeOutcome> {
-        self.live(|s| {
-            s.check_protected_budget(s.protected_sent)?;
-            s.send_disconnect(
-                disconnect_reason::BY_APPLICATION,
-                b"service closed by application",
-            )?;
-            Ok(s.take_output())
-        })
-    }
-
-    fn live<T>(
-        &mut self,
-        op: impl FnOnce(&mut ClientHandshake) -> Result<T, HandshakeOutcome>,
-    ) -> Result<T, HandshakeOutcome> {
-        if let Some(o) = &self.state.outcome {
-            return Err(o.clone());
-        }
-        let result = op(&mut self.state);
-        if let Err(o) = &result {
-            self.state.finish(o.clone());
-        }
-        result
-    }
-}
+#[cfg(test)]
+mod hybrid_rekey_tests;
+#[cfg(test)]
+mod rekey_tests;
 
 /// Shared scripted-server material for the state-machine and driver tests.
 ///

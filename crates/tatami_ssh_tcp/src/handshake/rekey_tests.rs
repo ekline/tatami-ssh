@@ -1,0 +1,455 @@
+use super::scripted::*;
+use super::*;
+use crate::transcript::fixtures::{V_C, V_S, k_s};
+use crate::transcript::testing::QueueRng;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use tatami_ssh_keys::trust::{HostTrustPolicy, PinnedSha256};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+// RFC 8032 TEST 1, the signer of the initial scripted exchanges.
+const HOST: [u8; 32] = [
+    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+];
+const METHOD: &[u8] = b"curve25519-sha256";
+const RETRY: &[u8] = &[192, 42];
+
+struct Keys {
+    c2s: Sealer,
+    s2c: Sealer,
+}
+
+// Server-side RFC 8731 and RFC 4253 §7.2, independent of the client schedule.
+fn reply(i_c: &[u8], i_s: &[u8], q_c: [u8; 32], sid: &[u8], seed: &[u8; 32]) -> (Vec<u8>, Keys) {
+    let signer = Ed25519KeyPair::from_seed_unchecked(seed).unwrap();
+    let mut host = string(b"ssh-ed25519");
+    host.extend(string(signer.public_key().as_ref()));
+    let secret = StaticSecret::from([i_s[1]; 32]);
+    let q_s = PublicKey::from(&secret).to_bytes();
+    let shared = secret.diffie_hellman(&PublicKey::from(q_c)).to_bytes();
+    let first = shared.iter().position(|&b| b != 0).unwrap();
+    let mut magnitude = shared[first..].to_vec();
+    if magnitude[0] >= 128 {
+        magnitude.insert(0, 0);
+    }
+    let k = string(&magnitude);
+    let mut hash = Sha256::new();
+    for field in [V_C, V_S, i_c, i_s, &host, &q_c, &q_s] {
+        hash.update(string(field));
+    }
+    let h = hash.chain_update(&k).finalize();
+    let derive = |letter: u8| {
+        Sha256::new()
+            .chain_update(&k)
+            .chain_update(h.as_slice())
+            .chain_update([letter])
+            .chain_update(sid)
+            .finalize()
+    };
+    let direction = |key, iv| {
+        Sealer::new(
+            derive(key)[..16].try_into().unwrap(),
+            derive(iv)[..12].try_into().unwrap(),
+        )
+    };
+    let mut signature = string(b"ssh-ed25519");
+    signature.extend(string(signer.sign(&h).as_ref()));
+    let mut payload = alloc::vec![31];
+    payload.extend(string(&host));
+    payload.extend(string(&q_s));
+    payload.extend(string(&signature));
+    (
+        payload,
+        Keys {
+            c2s: direction(b'C', b'A'),
+            s2c: direction(b'D', b'B'),
+        },
+    )
+}
+
+struct Live {
+    client: ServiceTransport,
+    keys: Keys,
+    rng: QueueRng,
+    sid: [u8; 32],
+}
+
+impl Live {
+    fn new(script: Script, limit: usize) -> Self {
+        let config = HandshakeConfig {
+            software_version: String::from("tatami_0.1.0"),
+            kex_policy: KexPolicy::ClassicalOnly,
+            max_protected_packets: limit,
+            ..HandshakeConfig::default()
+        };
+        let mut hs = ClientHandshake::new(config, &mut client_rng()).unwrap();
+        let mut keys = Keys {
+            c2s: Sealer::new(&script.key_c, &script.iv_a),
+            s2c: Sealer::new(&script.key_d, &script.iv_b),
+        };
+        hs.feed(V_S);
+        hs.feed(b"\r\n");
+        hs.feed(&packet(&script.i_s));
+        hs.feed(&packet(&ecdh_reply(&script.signature)));
+        hs.feed(&packet(&[21]));
+        if script.ext_info {
+            hs.feed(&keys.s2c.seal(&ext_info_payload()));
+        }
+        hs.feed(&keys.s2c.seal(&service_accept_payload(b"ssh-userauth")));
+        let pin = PinnedSha256(Sha256Fingerprint::of_blob(&k_s()));
+        let mut written = Vec::new();
+        while let Some(step) = hs.step_until_service() {
+            match step {
+                Step::Send => written.extend(hs.take_output()),
+                Step::TrustDecisionRequired(id) => hs.provide_trust(pin.decide(&id.as_identity())),
+                other => panic!("unexpected initial step: {other:?}"),
+            }
+        }
+        let mut tail = &written[written.iter().position(|&b| b == b'\n').unwrap() + 1..];
+        for _ in 0..3 {
+            let len = u32::from_be_bytes(tail[..4].try_into().unwrap()) as usize;
+            tail = &tail[4 + len..];
+        }
+        let (request, n) = keys.c2s.open(tail);
+        assert_eq!(n, tail.len());
+        assert_eq!(request[0], msg::SERVICE_REQUEST);
+        Self {
+            client: hs.into_service().unwrap(),
+            keys,
+            rng: entropy(1),
+            sid: script.h,
+        }
+    }
+
+    fn feed(&mut self, payload: &[u8]) {
+        self.client.feed(&self.keys.s2c.seal(payload)).unwrap();
+    }
+
+    fn step(&mut self) -> ServiceStep {
+        self.client.step(&mut self.rng).unwrap()
+    }
+
+    fn payload(&mut self, expected: &[u8]) {
+        assert!(matches!(self.step(), ServiceStep::Payload(p) if p == expected));
+    }
+
+    fn send(&mut self, payload: &[u8]) {
+        let wire = self.client.send(payload).unwrap();
+        assert_eq!(self.keys.c2s.open(&wire), (payload.to_vec(), wire.len()));
+    }
+
+    // A peer start may return proposal and method in one write or two, but
+    // must never ask for another read in between.
+    fn writes(&mut self, count: usize) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        while packets.len() < count {
+            let ServiceStep::Write(wire) = self.step() else {
+                panic!("expected write")
+            };
+            assert!(!wire.is_empty());
+            let mut rest = wire.as_slice();
+            while !rest.is_empty() {
+                let (p, n) = self.keys.c2s.open(rest);
+                packets.push(p);
+                rest = &rest[n..];
+            }
+        }
+        assert_eq!(packets.len(), count);
+        packets
+    }
+
+    fn busy(&mut self) {
+        assert!(self.client.is_rekeying());
+        let seq = self.client.state.send_seq;
+        assert!(matches!(self.client.send(RETRY), Err(ServiceError::Busy)));
+        assert_eq!(self.client.state.send_seq, seq);
+    }
+
+    fn start(&mut self, start: Start, i_s: &[u8], round: u8, seed: &[u8; 32]) -> (Vec<u8>, Keys) {
+        self.rng = entropy(round);
+        if !matches!(start, Start::Peer) {
+            self.client.request_rekey().unwrap();
+            self.client.request_rekey().unwrap();
+            self.busy();
+        }
+        let (i_c, init) = if matches!(start, Start::Local) {
+            let proposal = self.writes(1).remove(0);
+            assert!(matches!(self.step(), ServiceStep::NeedInput));
+            self.feed(&[192, 1]);
+            self.feed(&[192, 2]);
+            self.feed(i_s);
+            self.payload(&[192, 1]);
+            self.payload(&[192, 2]);
+            (proposal, self.writes(1).remove(0))
+        } else {
+            self.feed(i_s);
+            let mut packets = self.writes(2).into_iter();
+            (packets.next().unwrap(), packets.next().unwrap())
+        };
+        self.busy();
+        assert_eq!(i_c, kexinit(round, METHOD, false));
+        let public = PublicKey::from(&StaticSecret::from([round + 32; 32])).to_bytes();
+        assert_eq!(init[0], 30);
+        assert_eq!(init[1..], string(&public));
+        assert_eq!(self.rng.remaining(), 0);
+        reply(&i_c, i_s, public, &self.sid, seed)
+    }
+
+    fn failed(mut self) -> ServiceError {
+        let Err(error) = self.client.step(&mut self.rng) else {
+            panic!("expected terminal error")
+        };
+        assert!(self.client.step(&mut self.rng).is_err());
+        assert!(self.client.request_rekey().is_err());
+        assert!(self.client.send(RETRY).is_err());
+        assert!(self.client.feed(&[0]).is_err());
+        assert!(self.client.disconnect().is_err());
+        error
+    }
+}
+
+fn entropy(round: u8) -> QueueRng {
+    QueueRng::new(&[&[round; 16], &[round + 32; 32]])
+}
+
+#[derive(Clone, Copy)]
+enum Start {
+    Local,
+    Peer,
+    Crossed,
+}
+
+#[test]
+fn repeated_rekeys_keep_the_first_session_and_switch_each_direction_once() {
+    for strict_kex in [true, false] {
+        let mut live = Live::new(if strict_kex { strict() } else { plain() }, 64);
+        let ext = live.client.ext_info().clone();
+        live.send(&[192, 0]);
+        live.feed(&[193, 0]);
+        live.payload(&[193, 0]);
+        for (round, start) in [(1, Start::Local), (2, Start::Peer), (3, Start::Crossed)] {
+            let send = live.client.state.send_seq;
+            let recv = live.client.state.recv_seq;
+            // Later offers deliberately contradict the initial strict decision.
+            let methods: &[u8] = if strict_kex {
+                METHOD
+            } else {
+                b"curve25519-sha256,kex-strict-s-v00@openssh.com"
+            };
+            let i_s = kexinit(80 + round, methods, false);
+            let (reply, next) = live.start(start, &i_s, round, &HOST);
+            live.feed(&reply);
+            assert_eq!(live.writes(1)[0], [21]);
+            live.busy();
+            let before_newkeys = recv + if matches!(start, Start::Local) { 4 } else { 2 };
+            let after_send = if strict_kex { 0 } else { send + 3 };
+            assert_eq!(live.client.state.send_seq, after_send);
+            assert_eq!(live.client.state.recv_seq, before_newkeys);
+
+            let newkeys = live.keys.s2c.seal(&[21]);
+            let (last, prefix) = newkeys.split_last().unwrap();
+            live.client.feed(prefix).unwrap();
+            assert!(matches!(live.step(), ServiceStep::NeedInput));
+            assert_eq!(live.client.state.recv_seq, before_newkeys);
+            live.keys = next;
+            let mut tail = alloc::vec![*last];
+            tail.extend(live.keys.s2c.seal(&[193, round]));
+            live.client.feed(&tail).unwrap();
+            assert!(matches!(live.step(), ServiceStep::Rekeyed));
+            assert!(!live.client.is_rekeying());
+            let after_recv = if strict_kex { 0 } else { before_newkeys + 1 };
+            assert_eq!(live.client.state.recv_seq, after_recv);
+            assert_eq!(live.client.state.send_seq, after_send);
+            live.payload(&[193, round]);
+            live.send(RETRY);
+            assert_eq!(live.client.state.recv_seq, after_recv + 1);
+            assert_eq!(live.client.state.send_seq, after_send + 1);
+            assert!(matches!(live.step(), ServiceStep::NeedInput));
+            assert_eq!(live.client.session_id().as_bytes(), &live.sid);
+            assert_eq!(live.client.host_identity().blob, k_s());
+            assert_eq!(live.client.service(), b"ssh-userauth");
+            assert_eq!(live.client.ext_info(), &ext);
+        }
+    }
+}
+
+#[test]
+fn fresh_signature_and_original_host_required_before_newkeys() {
+    for changed in [false, true] {
+        let mut live = Live::new(strict(), 64);
+        let seed = if changed { [77; 32] } else { HOST };
+        let (mut reply, _) = live.start(Start::Peer, &plain().i_s, 1, &seed);
+        if !changed {
+            *reply.last_mut().unwrap() ^= 1;
+        }
+        live.feed(&reply);
+        live.feed(&[21]);
+        if changed {
+            assert!(matches!(live.failed(), ServiceError::HostKeyChanged));
+        } else {
+            assert!(matches!(
+                live.failed(),
+                ServiceError::Transport(HandshakeOutcome::SignatureInvalid)
+            ));
+        }
+    }
+}
+
+#[test]
+fn discard_only_one_wrong_method_guess_and_no_correct_guess() {
+    for wrong in [false, true] {
+        let mut live = Live::new(strict(), 64);
+        let i_s = if wrong {
+            guess().i_s
+        } else {
+            kexinit(50, METHOD, true)
+        };
+        let (reply, _) = live.start(Start::Peer, &i_s, 1, &HOST);
+        if wrong {
+            live.feed(&[31, 0]);
+        }
+        live.feed(&reply);
+        assert_eq!(live.writes(1)[0], [21]);
+        live.feed(&[21]);
+        assert!(matches!(live.step(), ServiceStep::Rekeyed));
+    }
+}
+
+#[test]
+fn duplicate_proposal_early_newkeys_and_service_are_not_guessed_method_packets() {
+    for proposal in [plain().i_s, guess().i_s] {
+        for invalid in [&proposal[..], &[21], &[192, 1]] {
+            let mut live = Live::new(strict(), 64);
+            live.start(Start::Peer, &proposal, 1, &HOST);
+            live.feed(invalid);
+            assert!(matches!(live.failed(), ServiceError::Transport(_)));
+        }
+    }
+}
+
+#[test]
+fn bad_newkeys_tag_and_stale_ciphertext_never_release_service_data() {
+    for corrupt in [false, true] {
+        let mut live = Live::new(strict(), 64);
+        let (reply, mut next) = live.start(Start::Peer, &plain().i_s, 1, &HOST);
+        live.feed(&reply);
+        assert_eq!(live.writes(1)[0], [21]);
+        let mut wire = live.keys.s2c.seal(&[21]);
+        if corrupt {
+            *wire.last_mut().unwrap() ^= 1;
+        }
+        wire.extend(live.keys.s2c.seal(RETRY));
+        wire.extend(next.s2c.seal(RETRY));
+        live.client.feed(&wire).unwrap();
+        if !corrupt {
+            assert!(matches!(live.step(), ServiceStep::Rekeyed));
+        }
+        assert!(matches!(
+            live.failed(),
+            ServiceError::Transport(HandshakeOutcome::TagMismatch)
+        ));
+    }
+}
+
+#[test]
+fn exhausted_entropy_is_terminal_for_either_initiator() {
+    for local in [false, true] {
+        let mut live = Live::new(plain(), 64);
+        live.rng = QueueRng::new(&[]);
+        if local {
+            live.client.request_rekey().unwrap();
+        } else {
+            live.feed(&plain().i_s);
+        }
+        assert!(matches!(live.failed(), ServiceError::Entropy));
+    }
+}
+
+#[test]
+fn public_driver_resumes_the_unsent_suffix_or_drops_both_halves() {
+    extern crate std;
+    use std::io::{self, ErrorKind, Write};
+
+    struct Socket {
+        wire: Vec<u8>,
+        interrupt: Option<ErrorKind>,
+    }
+    impl Write for Socket {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.wire.is_empty() {
+                if let Some(kind) = self.interrupt.take() {
+                    return Err(kind.into());
+                }
+            }
+            let n = buf.len().min(7);
+            self.wire.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn drive(
+        mut client: ServiceTransport,
+        mut socket: Socket,
+    ) -> io::Result<(ServiceTransport, Socket)> {
+        client.request_rekey().unwrap();
+        let mut rng = entropy(1);
+        let ServiceStep::Write(bytes) = client.step(&mut rng).unwrap() else {
+            panic!("missing proposal")
+        };
+        socket.write_all(&bytes)?;
+        assert!(matches!(client.step(&mut rng), Ok(ServiceStep::NeedInput)));
+        Ok((client, socket))
+    }
+
+    for kind in [ErrorKind::Interrupted, ErrorKind::BrokenPipe] {
+        let Live {
+            client, mut keys, ..
+        } = Live::new(plain(), 64);
+        let result = drive(
+            client,
+            Socket {
+                wire: Vec::new(),
+                interrupt: Some(kind),
+            },
+        );
+        if kind == ErrorKind::BrokenPipe {
+            assert!(matches!(result, Err(e) if e.kind() == kind));
+        } else {
+            let (_, socket) = result.unwrap();
+            assert!(socket.interrupt.is_none());
+            assert_eq!(
+                keys.c2s.open(&socket.wire),
+                (kexinit(1, METHOD, false), socket.wire.len())
+            );
+        }
+    }
+}
+
+#[test]
+fn packet_caps_cover_internal_writes_and_survive_strict_resets() {
+    for outbound in [false, true] {
+        let mut live = Live::new(strict(), 5);
+        if outbound {
+            live.send(RETRY);
+            live.send(RETRY);
+        }
+        let (reply, _) = live.start(Start::Peer, &plain().i_s, 1, &HOST);
+        live.feed(&reply);
+        if !outbound {
+            assert_eq!(live.writes(1)[0], [21]);
+            live.feed(&[21]);
+            assert!(matches!(live.step(), ServiceStep::Rekeyed));
+            // Invalid tag: the exhausted receive budget must win before AEAD.
+            live.feed(RETRY);
+        }
+        assert!(matches!(
+            live.failed(),
+            ServiceError::Transport(HandshakeOutcome::Limit(LimitKind::ProtectedPackets {
+                limit: 5
+            }))
+        ));
+    }
+}

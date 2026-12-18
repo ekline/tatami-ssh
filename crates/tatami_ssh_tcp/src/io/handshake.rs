@@ -246,10 +246,11 @@ fn init_error(error: HandshakeInitError) -> io::Error {
 
 /// Establishes a server-verified TCP transport without the diagnostic exit.
 /// Returns the original socket with its original read/write timeouts restored.
-/// Call [`ServiceTransport::receive`] **before** the next socket read: bytes
-/// after `SERVICE_ACCEPT` may already be buffered. From here the caller owns
-/// service deadlines and I/O. An error drops the socket; no partial session
-/// is returned. No user authentication or rekey is performed.
+/// Call [`ServiceTransport::step`] **before** the next socket read: bytes
+/// after `SERVICE_ACCEPT` may already be buffered and require a rekey reply.
+/// The caller supplies fresh entropy and owns deadlines and I/O after handoff.
+/// An establishment error drops the socket; no partial session is returned.
+/// This function does not authenticate a user or schedule rekeying.
 pub fn establish_service(
     mut stream: TcpStream,
     config: HandshakeConfig,
