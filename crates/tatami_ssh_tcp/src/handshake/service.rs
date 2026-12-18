@@ -160,6 +160,19 @@ impl ServiceTransport {
     /// each call; only starting a fresh exchange consumes entropy. A peer
     /// proposal can require immediate output, even without a local request.
     pub fn step(&mut self, rng: &mut dyn CryptoRngCore) -> Result<ServiceStep, ServiceError> {
+        loop {
+            if let Some(event) = self.step_one(rng)? {
+                return Ok(event);
+            }
+        }
+    }
+
+    // Yield even on generic transport traffic so the scheduler can evaluate
+    // new usage before opening another coalesced packet.
+    pub(super) fn step_one(
+        &mut self,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<Option<ServiceStep>, ServiceError> {
         self.live(|s| {
             if s.requested {
                 s.requested = false;
@@ -249,86 +262,88 @@ impl ClientHandshake {
         Ok(())
     }
 
-    fn drive_service(&mut self, rng: &mut dyn CryptoRngCore) -> Result<ServiceStep, ServiceError> {
-        loop {
-            if !self.out.is_empty() {
-                return Ok(ServiceStep::Write(self.take_output()));
+    fn drive_service(
+        &mut self,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<Option<ServiceStep>, ServiceError> {
+        if !self.out.is_empty() {
+            return Ok(Some(ServiceStep::Write(self.take_output())));
+        }
+        let Some(p) = self.open_protected()? else {
+            return Ok(Some(ServiceStep::NeedInput));
+        };
+        let number = message_number(&p)?;
+        let malformed =
+            |error| HandshakeOutcome::from(ProtocolViolation::Message { number, error });
+        // A wrong guess occupies the very next packet (RFC 4253 §7.1).
+        // Never defer the discard to a later, legitimate method reply.
+        if self.phase == Phase::EcdhReply
+            && self.exchange.wrong_guess_pending()
+            && number != msg::DISCONNECT
+        {
+            if !msg::is_kex_method_specific(number) {
+                return Err(HandshakeOutcome::UnexpectedMessage {
+                    number,
+                    phase: self.phase,
+                }
+                .into());
             }
-            let Some(p) = self.open_protected()? else {
-                return Ok(ServiceStep::NeedInput);
-            };
-            let number = message_number(&p)?;
-            let malformed =
-                |error| HandshakeOutcome::from(ProtocolViolation::Message { number, error });
-            // A wrong guess occupies the very next packet (RFC 4253 §7.1).
-            // Never defer the discard to a later, legitimate method reply.
-            if self.phase == Phase::EcdhReply
-                && self.exchange.wrong_guess_pending()
-                && number != msg::DISCONNECT
-            {
-                if !msg::is_kex_method_specific(number) {
-                    return Err(HandshakeOutcome::UnexpectedMessage {
-                        number,
-                        phase: self.phase,
-                    }
-                    .into());
-                }
-                self.exchange.guess_discarded = true;
-                continue;
+            self.exchange.guess_discarded = true;
+            return Ok(None);
+        }
+        match number {
+            // The initial strict-KEX message restrictions do not apply here.
+            msg::IGNORE => {
+                Ignore::decode(&p).map_err(malformed)?;
             }
-            match number {
-                // The initial strict-KEX message restrictions do not apply here.
-                msg::IGNORE => {
-                    Ignore::decode(&p).map_err(malformed)?;
+            msg::DEBUG => {
+                DebugMsg::decode(&p).map_err(malformed)?;
+            }
+            msg::UNIMPLEMENTED => {
+                Unimplemented::decode(&p).map_err(malformed)?;
+            }
+            msg::DISCONNECT => {
+                let d = Disconnect::decode(&p).map_err(malformed)?;
+                return Err(HandshakeOutcome::ServerDisconnected {
+                    reason_code: d.reason_code,
+                    description: d.description.to_vec(),
                 }
-                msg::DEBUG => {
-                    DebugMsg::decode(&p).map_err(malformed)?;
+                .into());
+            }
+            // Before the peer proposal, messages sent before it saw our
+            // KEXINIT may still arrive. Deliver one at a time, never queue.
+            50..=255 if matches!(self.phase, Phase::Established | Phase::ServerKexInit) => {
+                return Ok(Some(ServiceStep::Payload(p)));
+            }
+            msg::KEXINIT if matches!(self.phase, Phase::Established | Phase::ServerKexInit) => {
+                if self.phase == Phase::Established {
+                    self.start_rekey(rng)?;
                 }
-                msg::UNIMPLEMENTED => {
-                    Unimplemented::decode(&p).map_err(malformed)?;
-                }
-                msg::DISCONNECT => {
-                    let d = Disconnect::decode(&p).map_err(malformed)?;
-                    return Err(HandshakeOutcome::ServerDisconnected {
-                        reason_code: d.reason_code,
-                        description: d.description.to_vec(),
-                    }
-                    .into());
-                }
-                // Before the peer proposal, messages sent before it saw our
-                // KEXINIT may still arrive. Deliver one at a time, never queue.
-                50..=255 if matches!(self.phase, Phase::Established | Phase::ServerKexInit) => {
-                    return Ok(ServiceStep::Payload(p));
-                }
-                msg::KEXINIT if matches!(self.phase, Phase::Established | Phase::ServerKexInit) => {
-                    if self.phase == Phase::Established {
-                        self.start_rekey(rng)?;
-                    }
-                    let init = self.accept_proposal(&p)?;
-                    self.send_protected(&init)?;
-                    self.phase = Phase::EcdhReply;
-                }
+                let init = self.accept_proposal(&p)?;
+                self.send_protected(&init)?;
+                self.phase = Phase::EcdhReply;
+            }
 
-                msg::KEX_ECDH_REPLY if self.phase == Phase::EcdhReply => {
-                    let verified = self.verify_reply(&p)?;
-                    if verified.blob != self.identity.as_ref().expect("trusted at handoff").blob {
-                        return Err(ServiceError::HostKeyChanged);
-                    }
-                    self.send_newkeys()?;
+            msg::KEX_ECDH_REPLY if self.phase == Phase::EcdhReply => {
+                let verified = self.verify_reply(&p)?;
+                if verified.blob != self.identity.as_ref().expect("trusted at handoff").blob {
+                    return Err(ServiceError::HostKeyChanged);
                 }
-                msg::NEWKEYS if self.phase == Phase::ServerNewKeys => {
-                    self.receive_newkeys(&p)?;
-                    self.phase = Phase::Established;
-                    return Ok(ServiceStep::Rekeyed);
+                self.send_newkeys()?;
+            }
+            msg::NEWKEYS if self.phase == Phase::ServerNewKeys => {
+                self.receive_newkeys(&p)?;
+                self.phase = Phase::Established;
+                return Ok(Some(ServiceStep::Rekeyed));
+            }
+            _ => {
+                return Err(HandshakeOutcome::UnexpectedMessage {
+                    number,
+                    phase: self.phase,
                 }
-                _ => {
-                    return Err(HandshakeOutcome::UnexpectedMessage {
-                        number,
-                        phase: self.phase,
-                    }
-                    .into());
-                }
+                .into());
             }
         }
+        Ok(None)
     }
 }

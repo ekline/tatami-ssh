@@ -577,3 +577,418 @@ fn packet_caps_cover_internal_writes_and_survive_strict_resets() {
         ));
     }
 }
+
+mod scheduled {
+    use super::*;
+    use core::time::Duration;
+
+    const ZERO: Duration = Duration::ZERO;
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn write(client: &mut ScheduledTransport, now: Duration, rng: &mut QueueRng) -> Vec<u8> {
+        let ServiceStep::Write(wire) = client.step(now, rng).unwrap() else {
+            panic!("expected protected write")
+        };
+        wire
+    }
+
+    fn open(keys: &mut Keys, wire: &[u8]) -> Vec<u8> {
+        let (payload, used) = keys.c2s.open(wire);
+        assert_eq!(used, wire.len());
+        payload
+    }
+
+    #[test]
+    fn automatic_rekeys_preserve_order_and_retry_once() {
+        for strict_kex in [true, false] {
+            let Live {
+                client,
+                mut keys,
+                sid,
+                ..
+            } = Live::new(if strict_kex { strict() } else { plain() }, 64);
+            let ext = client.ext_info().clone();
+            let policy = RekeyPolicy {
+                max_packets: 16,
+                ..Default::default()
+            };
+            let mut c = client
+                .schedule(policy, LifetimeQuota::Unlimited, ZERO, ZERO)
+                .unwrap();
+            // SERVICE_REQUEST / ACCEPT each use two blocks; EXT_INFO uses three.
+            assert_eq!((c.sent().packets, c.sent().bytes), (1, 52));
+            assert_eq!(
+                (c.received().packets, c.received().bytes),
+                if strict_kex { (2, 120) } else { (1, 52) }
+            );
+            let (mut sent, mut received, mut rekeys) = (0, 0, 0);
+            let mut now = ZERO;
+            let mut rng = entropy(1);
+            let mut buffered = false;
+            for i in 0..128u8 {
+                let wire = c.send(now, &[192, i]).unwrap();
+                assert_eq!(open(&mut keys, &wire), [192, i]);
+                sent += 1;
+                assert_eq!(c.is_rekeying(), c.sent().packets == 16);
+                // A send trigger can race the last in-flight service message.
+                let proposal = c.is_rekeying().then(|| write(&mut c, now, &mut rng));
+                if !buffered {
+                    c.feed(now, &keys.s2c.seal(&[193, i])).unwrap();
+                }
+                assert_eq!(
+                    c.step(now, &mut rng).unwrap(),
+                    ServiceStep::Payload(alloc::vec![193, i])
+                );
+                buffered = false;
+                received += 1;
+                assert_eq!(c.is_rekeying(), c.received().packets == 16);
+                if !c.is_rekeying() {
+                    continue;
+                }
+
+                let round = rekeys + 1;
+                let before = (c.sent().packets, c.sent().bytes, c.inner.state.send_seq);
+                assert_eq!(
+                    c.send(now, &[192, i + 1]),
+                    Err(ScheduleError::Service(ServiceError::Busy))
+                );
+                assert_eq!(
+                    (c.sent().packets, c.sent().bytes, c.inner.state.send_seq),
+                    before
+                );
+                let i_s = kexinit(80 + round, METHOD, false);
+                c.feed(now, &keys.s2c.seal(&i_s)).unwrap();
+                let proposal = proposal.unwrap_or_else(|| write(&mut c, now, &mut rng));
+                let i_c = open(&mut keys, &proposal);
+                assert_eq!(i_c, kexinit(round, METHOD, false));
+                let init = open(&mut keys, &write(&mut c, now, &mut rng));
+                assert_eq!(init[0], 30);
+                let (reply, mut next) =
+                    reply(&i_c, &i_s, init[5..].try_into().unwrap(), &sid, &HOST);
+                let send = c.inner.state.send_seq;
+                let recv = c.inner.state.recv_seq;
+                let old_bytes = c.received().bytes;
+                let wire = keys.s2c.seal(&reply);
+                now += SECOND;
+                c.feed(now, &wire).unwrap();
+                assert_eq!(open(&mut keys, &write(&mut c, now, &mut rng)), [21]);
+                assert_eq!(
+                    (c.sent().packets, c.sent().bytes, c.sent().installed_at),
+                    (0, 0, now)
+                );
+                assert_eq!(
+                    c.inner.state.send_seq,
+                    if strict_kex { 0 } else { send + 1 }
+                );
+                assert_eq!(c.inner.state.recv_seq, recv + 1);
+                assert_eq!(c.received().packets, 18);
+                assert_eq!(c.received().bytes, old_bytes + wire.len() as u64);
+
+                let newkeys = keys.s2c.seal(&[21]);
+                let (last, prefix) = newkeys.split_last().unwrap();
+                c.feed(now, prefix).unwrap();
+                assert_eq!(c.step(now, &mut rng).unwrap(), ServiceStep::NeedInput);
+                assert_eq!(c.received().packets, 18);
+                assert_eq!(c.received().bytes, old_bytes + wire.len() as u64);
+                now += SECOND;
+                let mut tail = alloc::vec![*last];
+                tail.extend(next.s2c.seal(&[193, i + 1]));
+                buffered = true;
+                c.feed(now, &tail).unwrap();
+                assert_eq!(c.step(now, &mut rng).unwrap(), ServiceStep::Rekeyed);
+                rekeys += 1;
+                assert!(!c.is_rekeying());
+                assert_eq!(c.sent().installed_at, now - SECOND);
+                assert_eq!(
+                    (
+                        c.received().packets,
+                        c.received().bytes,
+                        c.received().installed_at
+                    ),
+                    (0, 0, now)
+                );
+                assert_eq!(
+                    c.inner.state.recv_seq,
+                    if strict_kex { 0 } else { recv + 2 }
+                );
+                assert_eq!(c.session_id().as_bytes(), &sid);
+                assert_eq!(c.host_identity().blob, k_s());
+                assert_eq!(c.service(), b"ssh-userauth");
+                assert_eq!(c.ext_info(), &ext);
+                keys = next;
+                rng = entropy(round + 1);
+            }
+            assert_eq!((sent, received, rekeys), (128, 128, 8));
+            assert_eq!(c.step(now, &mut rng).unwrap(), ServiceStep::NeedInput);
+        }
+    }
+
+    #[test]
+    fn either_direction_triggers_at_or_across_wire_limit() {
+        // 4-byte length + 16-byte padded body + 16-byte tag, after negotiation.
+        for max_bytes in [87, 88, 89] {
+            for outbound in [true, false] {
+                let Live {
+                    client,
+                    mut keys,
+                    mut rng,
+                    ..
+                } = Live::new(plain(), 64);
+                let policy = RekeyPolicy {
+                    max_bytes,
+                    ..Default::default()
+                };
+                let mut c = client
+                    .schedule(policy, LifetimeQuota::Keep, ZERO, ZERO)
+                    .unwrap();
+                assert!(!c.is_rekeying());
+                if outbound {
+                    let wire = c.send(ZERO, RETRY).unwrap();
+                    assert_eq!(wire.len(), 36);
+                    assert_eq!(open(&mut keys, &wire), RETRY);
+                    assert_eq!((c.sent().bytes, c.received().bytes), (88, 52));
+                } else {
+                    let wire = keys.s2c.seal(RETRY);
+                    c.feed(ZERO, &wire[..35]).unwrap();
+                    assert_eq!(c.step(ZERO, &mut rng).unwrap(), ServiceStep::NeedInput);
+                    assert_eq!(c.received().bytes, 52);
+                    assert!(!c.is_rekeying());
+                    c.feed(ZERO, &wire[35..]).unwrap();
+                    assert_eq!(
+                        c.step(ZERO, &mut rng).unwrap(),
+                        ServiceStep::Payload(RETRY.to_vec())
+                    );
+                    assert_eq!((c.sent().bytes, c.received().bytes), (52, 88));
+                }
+                assert_eq!(c.is_rekeying(), max_bytes <= 88);
+                if c.is_rekeying() {
+                    assert_eq!(
+                        open(&mut keys, &write(&mut c, ZERO, &mut rng)),
+                        kexinit(1, METHOD, false)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ignore_only_burst_stops_at_packet_threshold() {
+        let Live {
+            client,
+            mut keys,
+            mut rng,
+            ..
+        } = Live::new(plain(), 64);
+        let policy = RekeyPolicy {
+            max_packets: 4,
+            ..Default::default()
+        };
+        let mut c = client
+            .schedule(policy, LifetimeQuota::Keep, ZERO, ZERO)
+            .unwrap();
+        let mut burst = Vec::new();
+        for _ in 0..5 {
+            burst.extend(keys.s2c.seal(&[msg::IGNORE, 0, 0, 0, 0]));
+        }
+        c.feed(ZERO, &burst).unwrap();
+        assert_eq!(
+            open(&mut keys, &write(&mut c, ZERO, &mut rng)),
+            kexinit(1, METHOD, false)
+        );
+        assert_eq!((c.received().packets, c.received().bytes), (4, 52 + 3 * 36));
+        let deadline = c.next_wakeup();
+        assert_eq!(c.step(SECOND, &mut rng).unwrap(), ServiceStep::NeedInput);
+        assert_eq!(c.received().packets, 6);
+        assert_eq!(c.next_wakeup(), deadline);
+    }
+
+    #[test]
+    fn idle_age_and_crossed_requests_share_one_deadline() {
+        for due in [5, 6] {
+            let Live {
+                client,
+                mut keys,
+                mut rng,
+                ..
+            } = Live::new(plain(), 64);
+            let policy = RekeyPolicy {
+                max_age: SECOND * 5,
+                completion_timeout: SECOND * 4,
+                ..Default::default()
+            };
+            let mut c = client
+                .schedule(policy, LifetimeQuota::Keep, ZERO, SECOND)
+                .unwrap();
+            assert_eq!(c.next_wakeup(), SECOND * 5);
+            c.tick(SECOND * 5 - Duration::from_nanos(1)).unwrap();
+            assert!(!c.is_rekeying());
+            let now = SECOND * due;
+            c.tick(now).unwrap();
+            assert!(c.is_rekeying());
+            let deadline = now + SECOND * 4;
+            assert_eq!(c.next_wakeup(), deadline);
+            c.request_rekey(now + SECOND).unwrap();
+            c.feed(now + SECOND, &keys.s2c.seal(&plain().i_s)).unwrap();
+            assert_eq!(
+                open(&mut keys, &write(&mut c, now + SECOND, &mut rng)),
+                kexinit(1, METHOD, false)
+            );
+            assert_eq!(
+                open(&mut keys, &write(&mut c, now + SECOND, &mut rng))[0],
+                30
+            );
+            assert_eq!(c.next_wakeup(), deadline);
+            c.tick(deadline - Duration::from_nanos(1)).unwrap();
+            assert_eq!(c.tick(deadline), Err(ScheduleError::TimedOut));
+            assert!(c.send(deadline, RETRY).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_policy_time_and_exhaustion_fail_closed() {
+        use crate::gcm::{MAX_KEY_BYTES, MAX_KEY_PACKETS};
+        let default = RekeyPolicy::default();
+        for policy in [
+            RekeyPolicy {
+                max_age: ZERO,
+                ..default
+            },
+            RekeyPolicy {
+                completion_timeout: ZERO,
+                ..default
+            },
+            RekeyPolicy {
+                max_bytes: 0,
+                ..default
+            },
+            RekeyPolicy {
+                max_packets: 0,
+                ..default
+            },
+            RekeyPolicy {
+                max_packets: MAX_KEY_PACKETS - 4,
+                ..default
+            },
+            RekeyPolicy {
+                max_bytes: MAX_KEY_BYTES - 4 * 36,
+                ..default
+            },
+        ] {
+            assert_eq!(
+                Live::new(plain(), 64)
+                    .client
+                    .schedule(policy, LifetimeQuota::Keep, ZERO, ZERO)
+                    .unwrap_err(),
+                ScheduleError::InvalidPolicy
+            );
+        }
+        for n in [0, 1] {
+            assert_eq!(
+                Live::new(strict(), 64)
+                    .client
+                    .schedule(default, LifetimeQuota::Packets(n), ZERO, ZERO)
+                    .unwrap_err(),
+                ScheduleError::InvalidPolicy
+            );
+        }
+        let fresh = || {
+            Live::new(plain(), 64)
+                .client
+                .schedule(default, LifetimeQuota::Unlimited, ZERO, SECOND)
+                .unwrap()
+        };
+        for now in [ZERO, Duration::MAX] {
+            let mut c = fresh();
+            assert_eq!(c.tick(now), Err(ScheduleError::InvalidTime));
+            assert_eq!(c.send(SECOND, RETRY), Err(ScheduleError::InvalidTime));
+        }
+        let mut c = fresh();
+        c.inner.state.protected_sent = u64::MAX;
+        assert!(matches!(
+            c.send(SECOND, RETRY),
+            Err(ScheduleError::Service(ServiceError::Transport(
+                HandshakeOutcome::Limit(_)
+            )))
+        ));
+        assert_eq!(c.inner.state.protected_sent, u64::MAX);
+        assert!(c.tick(SECOND).is_err());
+
+        let mut c = fresh();
+        c.request_rekey(SECOND).unwrap();
+        let mut iv = [0; 12];
+        iv[4..].copy_from_slice(&(u64::MAX - 2).to_be_bytes());
+        c.inner.state.recv_aead = Some(AeadDirection::from_parts(&[0; 16], &iv));
+        assert_eq!(
+            c.step(SECOND, &mut entropy(1)),
+            Err(ScheduleError::UsageLimit)
+        );
+        assert!(c.inner.state.send_aead.is_none());
+        assert_eq!(c.feed(SECOND, &[0]), Err(ScheduleError::UsageLimit));
+    }
+
+    #[test]
+    fn expired_outbound_key_at_peer_newkeys_cannot_loop() {
+        let Live {
+            client,
+            mut keys,
+            mut rng,
+            sid,
+        } = Live::new(plain(), 64);
+        let policy = RekeyPolicy {
+            max_age: SECOND,
+            ..Default::default()
+        };
+        let mut c = client
+            .schedule(policy, LifetimeQuota::Keep, ZERO, ZERO)
+            .unwrap();
+        let i_s = plain().i_s;
+        c.feed(ZERO, &keys.s2c.seal(&i_s)).unwrap();
+        let wire = write(&mut c, ZERO, &mut rng);
+        let (i_c, used) = keys.c2s.open(&wire);
+        let init = open(&mut keys, &wire[used..]);
+        let (reply, _) = reply(&i_c, &i_s, init[5..].try_into().unwrap(), &sid, &HOST);
+        c.feed(ZERO, &keys.s2c.seal(&reply)).unwrap();
+        assert_eq!(open(&mut keys, &write(&mut c, ZERO, &mut rng)), [21]);
+        c.feed(SECOND, &keys.s2c.seal(&[21])).unwrap();
+        assert_eq!(c.step(SECOND, &mut rng), Err(ScheduleError::TimedOut));
+        assert_eq!(c.send(SECOND, RETRY), Err(ScheduleError::TimedOut));
+    }
+
+    #[test]
+    fn combined_peer_start_charges_both_packets_against_lifetime() {
+        for (limit, quota) in [(5, LifetimeQuota::Keep), (64, LifetimeQuota::Packets(5))] {
+            let Live {
+                client,
+                mut keys,
+                mut rng,
+                sid,
+            } = Live::new(plain(), limit);
+            let mut c = client
+                .schedule(RekeyPolicy::default(), quota, ZERO, ZERO)
+                .unwrap();
+            let i_s = plain().i_s;
+            c.feed(ZERO, &keys.s2c.seal(&i_s)).unwrap();
+            let wire = write(&mut c, ZERO, &mut rng);
+            let (i_c, used) = keys.c2s.open(&wire);
+            let init = open(&mut keys, &wire[used..]);
+            assert_eq!(i_c, kexinit(1, METHOD, false));
+            assert_eq!(init[0], 30);
+            assert_eq!(
+                (c.sent().packets, c.sent().bytes),
+                (3, 52 + wire.len() as u64)
+            );
+            let (reply, mut next) = reply(&i_c, &i_s, init[5..].try_into().unwrap(), &sid, &HOST);
+            c.feed(ZERO, &keys.s2c.seal(&reply)).unwrap();
+            assert_eq!(open(&mut keys, &write(&mut c, ZERO, &mut rng)), [21]);
+            c.feed(ZERO, &keys.s2c.seal(&[21])).unwrap();
+            assert_eq!(c.step(ZERO, &mut rng).unwrap(), ServiceStep::Rekeyed);
+            assert_eq!(open(&mut next, &c.send(ZERO, RETRY).unwrap()), RETRY);
+            assert!(matches!(
+                c.send(ZERO, RETRY),
+                Err(ScheduleError::Service(ServiceError::Transport(
+                    HandshakeOutcome::Limit(LimitKind::ProtectedPackets { limit: 5 })
+                )))
+            ));
+        }
+    }
+}

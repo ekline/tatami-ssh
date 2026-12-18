@@ -110,6 +110,22 @@ key changes; Tatami deliberately binds one connection to one host key.
 Even a listed rotation key requires a new connection and trust decision.
 This [live library path](tcp-rekey.md) does not change W-33's diagnostic.
 
+## W-47 — Scheduled TCP client rekey (round 7B)
+
+Make scheduling opt-in at service handoff. Preserve W-33 and existing bounded
+callers: changing keys cannot replenish an application lifetime quota.
+Long-lived callers must explicitly replace or remove it. Independently bound
+each directional key: wire bytes limit bulk traffic, packets limit tiny-message
+traffic, and age covers idle connections. These are local policy choices,
+not new wire rules or a change to W-45 or W-46.
+
+[Reserve old-key capacity](tcp-rekey.md#limits-and-evidence) for rollover,
+but check every packet against hard ceilings and the actual IV counter:
+in-flight traffic can consume any fixed reserve. Use one non-renewable
+completion deadline so a stalled peer cannot retain old keys indefinitely
+by trickling data. The application must drive timers even when idle; timeout
+retires the connection. Test blocking deadlines through W-28's private seam.
+
 ## Package naming (2026-09-27)
 
 All Cargo packages and Rust crate identifiers use the `tatami_ssh` prefix.

@@ -368,6 +368,9 @@ for name, mode in [("local", 0x20), ("peer_hybrid", 0x51), ("crossed", 0x02),
         prot=u8(2) + EXT_INFO_SIG_ALGS + SERVICE_USERAUTH, sched=b"\x01\x07\x40",
     ) + u8(mode)
 
+for name, selector in [("send_packets", 6), ("receive_bytes", 10), ("idle_age", 2)]:
+    HANDSHAKE["scheduled_" + name] = HANDSHAKE["live_local"] + u8(selector)
+
 for name, data in HANDSHAKE.items():
     write("tcp_handshake", name, data)
 

@@ -18,8 +18,11 @@
 //!   each direction independently. This module never wraps the counter: a
 //!   direction whose counter has reached its last value refuses to seal or
 //!   open ([`SealError::CounterExhausted`], [`OpenError::CounterExhausted`]).
-//!   The diagnostic sends a handful of packets; the check exists so that a
-//!   nonce can never repeat under any control flow.
+//! - Independently of nonce space and SSH sequence numbers, each directional
+//!   key is limited to 2^31 protected wire bytes (clear length, padded body
+//!   and tag) and 2^24 packets. These are local hard ceilings, not protocol
+//!   requirements or rekey triggers. A packet exceeding either ceiling is
+//!   refused before cryptographic use with the same `CounterExhausted` errors.
 //!
 //! # Receiving
 //!
@@ -70,13 +73,17 @@ pub const LENGTH_LEN: usize = 4;
 /// payload and four bytes of padding after block alignment.
 pub const MIN_PACKET_LENGTH: u32 = BLOCK_SIZE as u32;
 
+/// Inclusive local wire-byte ceiling per directional key.
+pub(crate) const MAX_KEY_BYTES: u64 = 1 << 31;
+/// Inclusive local packet ceiling per directional key.
+pub(crate) const MAX_KEY_PACKETS: u64 = 1 << 24;
+
 /// Failure of [`AeadDirection::seal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SealError {
     /// The payload cannot be framed in a `uint32` packet length.
     PayloadTooLarge,
-    /// The invocation counter has reached its last value; sealing again
-    /// would require a repeated nonce.
+    /// Insufficient nonce, packet or wire-byte capacity under this key.
     CounterExhausted,
 }
 
@@ -84,7 +91,7 @@ impl fmt::Display for SealError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SealError::PayloadTooLarge => f.write_str("payload too large to frame"),
-            SealError::CounterExhausted => f.write_str("AEAD invocation counter exhausted"),
+            SealError::CounterExhausted => f.write_str("AEAD key capacity exhausted"),
         }
     }
 }
@@ -123,7 +130,7 @@ pub enum OpenError {
     /// The authentication tag did not verify (ciphertext or the clear
     /// length was altered, or the keys/nonces disagree).
     TagMismatch,
-    /// The invocation counter has reached its last value.
+    /// Insufficient nonce, packet or wire-byte capacity under this key.
     CounterExhausted,
 }
 
@@ -152,7 +159,7 @@ impl fmt::Display for OpenError {
                 "padding_length {padding_length} invalid for packet_length {packet_length}"
             ),
             OpenError::TagMismatch => f.write_str("authentication tag mismatch"),
-            OpenError::CounterExhausted => f.write_str("AEAD invocation counter exhausted"),
+            OpenError::CounterExhausted => f.write_str("AEAD key capacity exhausted"),
         }
     }
 }
@@ -187,6 +194,7 @@ pub struct AeadDirection {
     fixed: [u8; NONCE_FIXED_LEN],
     counter: u64,
     packets: u64,
+    bytes: u64,
 }
 
 impl fmt::Debug for AeadDirection {
@@ -216,6 +224,7 @@ impl AeadDirection {
             fixed,
             counter: u64::from_be_bytes(counter),
             packets: 0,
+            bytes: 0,
         }
     }
 
@@ -234,16 +243,36 @@ impl AeadDirection {
         nonce
     }
 
-    /// The counter's last value is never used, so the increment after a
-    /// packet can never wrap.
-    const fn counter_available(&self) -> bool {
-        self.counter != u64::MAX
+    /// Full protected wire bytes sealed or authenticated under this key.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
     }
 
-    fn advance(&mut self) {
-        // Guarded by `counter_available` at every call site.
+    /// Raw nonce budget, independent of local ceilings. The last counter
+    /// value is never used, so the increment after a packet cannot wrap.
+    pub(crate) fn remaining_invocations(&self) -> u64 {
+        u64::MAX - self.counter
+    }
+
+    /// Check without charging: an incomplete packet may be examined repeatedly.
+    fn checked_usage(&self, packet_length: u32) -> Option<(usize, u64)> {
+        if self.packets >= MAX_KEY_PACKETS {
+            return None;
+        }
+        // Widen before adding framing, even on 32-bit targets.
+        let wire_len = u64::from(packet_length) + (LENGTH_LEN + TAG_LEN) as u64;
+        let bytes = self.bytes().checked_add(wire_len)?;
+        if bytes > MAX_KEY_BYTES {
+            return None;
+        }
+        Some((usize::try_from(wire_len).ok()?, bytes))
+    }
+
+    fn advance(&mut self, bytes: u64) {
+        // Both increments are bounded by checked_usage before the AEAD call.
         self.counter += 1;
         self.packets += 1;
+        self.bytes = bytes;
     }
 
     /// Appends one sealed packet carrying `payload` to `out` and returns the
@@ -254,7 +283,7 @@ impl AeadDirection {
         padding_rng: &mut dyn RngCore,
         out: &mut Vec<u8>,
     ) -> Result<usize, SealError> {
-        if !self.counter_available() {
+        if self.remaining_invocations() == 0 {
             return Err(SealError::CounterExhausted);
         }
         // packet_length = 1 + payload + padding, a multiple of 16, padding >= 4.
@@ -273,12 +302,19 @@ impl AeadDirection {
         // padding <= 19 always fits a byte; keep the check explicit.
         let padding_byte = u8::try_from(padding).map_err(|_| SealError::PayloadTooLarge)?;
 
+        let (total_len, bytes) = self
+            .checked_usage(length_field)
+            .ok_or(SealError::CounterExhausted)?;
         let start = out.len();
+        let end = start
+            .checked_add(total_len)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(SealError::PayloadTooLarge)?;
         out.extend_from_slice(&length_field.to_be_bytes());
         out.push(padding_byte);
         out.extend_from_slice(payload);
         let pad_start = out.len();
-        out.resize(pad_start + padding, 0);
+        out.resize(end - TAG_LEN, 0);
         padding_rng.fill_bytes(&mut out[pad_start..]);
 
         let nonce = GenericArray::from(self.next_nonce());
@@ -288,8 +324,8 @@ impl AeadDirection {
             .encrypt_in_place_detached(&nonce, aad, body)
             .map_err(|_| SealError::PayloadTooLarge)?;
         out.extend_from_slice(&tag);
-        self.advance();
-        Ok(out.len() - start)
+        self.advance(bytes);
+        Ok(total_len)
     }
 
     /// Examines the front of `buf` for one protected packet, decrypting in
@@ -316,19 +352,19 @@ impl AeadDirection {
         if packet_length % BLOCK_SIZE as u32 != 0 {
             return Err(OpenError::Misaligned { packet_length });
         }
-        let body_len = usize::try_from(packet_length).map_err(|_| OpenError::TooLarge {
-            packet_length,
-            limit: limits.max_packet_length,
-        })?;
-        let total_len = LENGTH_LEN + body_len + TAG_LEN;
+        let (total_len, bytes) = self
+            .checked_usage(packet_length)
+            .ok_or(OpenError::CounterExhausted)?;
         if buf.len() < total_len {
             return Ok(OpenStep::NeedMore {
                 total_len: Some(total_len),
             });
         }
-        if !self.counter_available() {
+        // Preserve the incremental framing contract even at the last nonce.
+        if self.remaining_invocations() == 0 {
             return Err(OpenError::CounterExhausted);
         }
+        let body_len = total_len - LENGTH_LEN - TAG_LEN;
 
         let nonce = GenericArray::from(self.next_nonce());
         let (aad, rest) = buf.split_at_mut(LENGTH_LEN);
@@ -338,7 +374,7 @@ impl AeadDirection {
         self.cipher
             .decrypt_in_place_detached(&nonce, aad, body, &GenericArray::from(tag))
             .map_err(|_| OpenError::TagMismatch)?;
-        self.advance();
+        self.advance(bytes);
 
         let padding_length = body[0];
         let payload_len = body_len
@@ -465,6 +501,7 @@ mod tests {
             .unwrap();
         assert_eq!(n2, SERVICE_ACCEPT_SEALED.len());
         assert_eq!(&out[n..], &SERVICE_ACCEPT_SEALED);
+        assert_eq!(dir.bytes(), 68 + 52);
         assert_eq!(dir.packets(), 2);
     }
 
@@ -481,6 +518,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        assert_eq!(dir.bytes(), 68);
         buf.drain(..68);
         match dir.open(&mut buf, &LIMITS).unwrap() {
             OpenStep::Packet(p) => {
@@ -490,6 +528,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(dir.packets(), 2);
+        assert_eq!(dir.bytes(), 68 + 52);
     }
 
     #[test]
@@ -544,6 +583,7 @@ mod tests {
             );
         }
         assert_eq!(dir.packets(), 0, "no counter movement before a full packet");
+        assert_eq!(dir.bytes(), 0);
     }
 
     #[test]
@@ -678,6 +718,71 @@ mod tests {
     }
 
     #[test]
+    fn exact_key_limits_allow_one_last_fixture_packet() {
+        for (packets, bytes) in [(MAX_KEY_PACKETS - 1, 0), (0, MAX_KEY_BYTES - 68)] {
+            let mut tx = s2c();
+            let mut rx = s2c();
+            for dir in [&mut tx, &mut rx] {
+                dir.packets = packets;
+                dir.bytes = bytes;
+            }
+            let remaining = tx.remaining_invocations();
+            let mut out = Vec::new();
+            tx.seal(&ext_info_payload(), &mut Fill(0), &mut out)
+                .unwrap();
+            assert_eq!(out, EXT_INFO_SEALED);
+            assert!(matches!(
+                rx.open(&mut out, &LIMITS).unwrap(),
+                OpenStep::Packet(_)
+            ));
+            let mut next = SERVICE_ACCEPT_SEALED.to_vec();
+            assert_eq!(
+                tx.seal(&service_accept_payload(), &mut Fill(0), &mut next),
+                Err(SealError::CounterExhausted)
+            );
+            assert_eq!(
+                rx.open(&mut next, &LIMITS),
+                Err(OpenError::CounterExhausted)
+            );
+            assert_eq!(next, SERVICE_ACCEPT_SEALED);
+            for dir in [tx, rx] {
+                assert_eq!(dir.packets(), packets + 1);
+                assert_eq!(dir.bytes(), bytes + 68);
+                assert_eq!(dir.remaining_invocations(), remaining - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn over_budget_and_overflow_refuse_before_body_or_output() {
+        for (packets, bytes) in [(0, MAX_KEY_BYTES - 67), (0, u64::MAX), (u64::MAX, 0)] {
+            let mut dir = s2c();
+            dir.packets = packets;
+            dir.bytes = bytes;
+            let nonce = dir.next_nonce();
+            let mut buf = EXT_INFO_SEALED[..LENGTH_LEN].to_vec();
+            assert_eq!(
+                dir.seal(&ext_info_payload(), &mut Fill(0), &mut buf),
+                Err(SealError::CounterExhausted)
+            );
+            assert_eq!(
+                dir.open(&mut buf, &LIMITS),
+                Err(OpenError::CounterExhausted)
+            );
+            assert_eq!(buf, EXT_INFO_SEALED[..LENGTH_LEN]);
+            assert_eq!((dir.packets(), dir.bytes()), (packets, bytes));
+            assert_eq!(dir.next_nonce(), nonce);
+        }
+        let mut limits = LIMITS;
+        limits.max_packet_length = u32::MAX;
+        let mut header = (u32::MAX - 15).to_be_bytes();
+        assert_eq!(
+            s2c().open(&mut header, &limits),
+            Err(OpenError::CounterExhausted)
+        );
+    }
+
+    #[test]
     fn counter_never_wraps() {
         let mut iv = iv12(&KEY_A);
         iv[4..].copy_from_slice(&u64::MAX.to_be_bytes());
@@ -690,6 +795,12 @@ mod tests {
         assert!(out.is_empty(), "nothing written on refusal");
         let mut buf = EXT_INFO_SEALED.to_vec();
         assert_eq!(
+            dir.open(&mut buf[..7], &LIMITS),
+            Ok(OpenStep::NeedMore {
+                total_len: Some(EXT_INFO_SEALED.len())
+            })
+        );
+        assert_eq!(
             dir.open(&mut buf, &LIMITS),
             Err(OpenError::CounterExhausted)
         );
@@ -701,6 +812,8 @@ mod tests {
         let mut out = Vec::new();
         tx.seal(&[1], &mut Fill(0), &mut out).unwrap();
         assert_eq!(tx.next_nonce()[4..], u64::MAX.to_be_bytes());
+        assert_eq!(tx.remaining_invocations(), 0);
+        assert_eq!(rx.remaining_invocations(), 1);
         assert_eq!(
             tx.seal(&[1], &mut Fill(0), &mut Vec::new()),
             Err(SealError::CounterExhausted)
@@ -711,6 +824,10 @@ mod tests {
             OpenStep::Packet(_)
         ));
         assert_eq!(rx.open(&mut buf, &LIMITS), Err(OpenError::CounterExhausted));
+        for dir in [tx, rx] {
+            assert_eq!(dir.remaining_invocations(), 0);
+            assert_eq!((dir.packets(), dir.bytes()), (1, 36));
+        }
     }
 
     #[test]

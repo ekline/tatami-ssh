@@ -29,6 +29,8 @@
 //! One further byte adds a live replay on modelled acceptance: low two bits
 //! local/peer/crossed/local, bits 2-3 success/bad signature/bad NEWKEYS tag/
 //! bad service tag, bits 4-5 schedule/byte/all/schedule, bit 6 prefer hybrid.
+//! An optional suffix byte selects a scheduled replay instead: mod 3 chooses
+//! sent packets, received bytes or idle age; the quotient bounds the threshold.
 //! Interleaved messages include malformed bodies (exact
 //! `MessageError` modelled), empty payloads and an unframeable length;
 //! protected ones also a misaligned clear length.
@@ -76,6 +78,8 @@
 //!   repeats it; `OwnedExtInfo` round-trips the generated `EXT_INFO`.
 //! - An entropy source that fails is `HandshakeInitError::Entropy`.
 
+use std::time::Duration;
+
 use ed25519_dalek::{Signer, SigningKey};
 use fips203::ml_kem_768::EncapsKey;
 use fips203::traits::{Encaps, SerDes};
@@ -96,8 +100,8 @@ use tatami_ssh_keys::trust::{
 use tatami_ssh_tcp::gcm::OpenError;
 use tatami_ssh_tcp::handshake::{
     ClientHandshake, HandshakeConfig, HandshakeInitError, HandshakeOutcome, HandshakeReport,
-    LimitKind, Phase, ProtocolViolation, ServiceError, ServiceStep, ServiceTransport,
-    SkippedMessage, Step,
+    LifetimeQuota, LimitKind, Phase, ProtocolViolation, RekeyPolicy, ScheduleError, ServiceError,
+    ServiceStep, ServiceTransport, SkippedMessage, Step,
 };
 use tatami_ssh_tcp::ident::IdentError;
 use tatami_ssh_tcp::negotiate::{KexPolicy, Negotiated, StrictKex};
@@ -336,6 +340,7 @@ struct Scenario {
     trust: TrustDecision,
     chunk: ChunkMode,
     live: Option<u8>,
+    schedule: Option<u8>,
 }
 
 impl Scenario {
@@ -597,6 +602,7 @@ fn gen_scenario(data: &[u8]) -> Scenario {
         trust,
         chunk,
         live: cur.take(1).first().copied(),
+        schedule: cur.take(1).first().copied(),
     }
 }
 
@@ -1805,7 +1811,16 @@ fn drive(sc: &Scenario, hybrid: bool, live: Option<u8>) -> Option<Run> {
                             _ => sc.chunk.clone(),
                         },
                     };
-                    peer.exchange(sc, mode, h);
+                    if let Some(selector) = sc.schedule {
+                        peer.scheduled(
+                            selector,
+                            idx + 1,
+                            wire.len(),
+                            d.output.len() - line_end - used,
+                        );
+                    } else {
+                        peer.exchange(sc, mode, h);
+                    }
                     return None;
                 }
             }
@@ -1886,6 +1901,95 @@ struct LivePeer {
 }
 
 impl LivePeer {
+    fn scheduled(mut self, selector: u8, received: usize, rx_bytes: usize, tx_bytes: usize) {
+        let extra = u64::from(selector / 3 % 4);
+        let trigger = selector % 3;
+        let payload = vec![61; 2 + extra as usize * 16];
+        let inbound = self.sealer.seal(&payload);
+        // Both directions share the policy. Start above *both* handoff totals.
+        let packets = received as u64 + 1 + extra;
+        let bytes = (rx_bytes + inbound.len()) as u64;
+        let age = Duration::from_secs(5 + extra);
+        let timeout = Duration::from_secs(2);
+        let mut policy = RekeyPolicy {
+            max_age: age,
+            completion_timeout: timeout,
+            ..Default::default()
+        };
+        match trigger {
+            0 => policy.max_packets = packets,
+            1 => policy.max_bytes = bytes,
+            _ => {}
+        }
+        let mut now = Duration::from_secs(1);
+        let mut t = self
+            .transport
+            .schedule(policy, LifetimeQuota::Unlimited, Duration::ZERO, now)
+            .unwrap();
+        assert_eq!((t.sent().packets, t.sent().bytes), (1, tx_bytes as u64));
+        assert_eq!(
+            (t.received().packets, t.received().bytes),
+            (received as u64, rx_bytes as u64)
+        );
+        assert_eq!(t.next_wakeup(), age);
+        assert!(!t.is_rekeying());
+        match trigger {
+            0 => {
+                let mut total = tx_bytes;
+                for n in 2..=packets {
+                    let payload = [60, n as u8];
+                    let wire = t.send(now, &payload).unwrap();
+                    assert_eq!(open_one(&mut self.opener, &wire), payload);
+                    total += wire.len();
+                    assert_eq!((t.sent().packets, t.sent().bytes), (n, total as u64));
+                    assert_eq!(t.is_rekeying(), n == packets);
+                }
+            }
+            1 => {
+                let split = inbound.len() - 1;
+                t.feed(now, &inbound[..split]).unwrap();
+                assert_eq!(t.step(now, &mut self.rng), Ok(ServiceStep::NeedInput));
+                assert_eq!(t.received().bytes, rx_bytes as u64);
+                assert!(!t.is_rekeying());
+                t.feed(now, &inbound[split..]).unwrap();
+                assert_eq!(
+                    t.step(now, &mut self.rng),
+                    Ok(ServiceStep::Payload(payload))
+                );
+                assert_eq!(
+                    (t.received().packets, t.received().bytes),
+                    (received as u64 + 1, bytes)
+                );
+            }
+            _ => {
+                t.tick(age - Duration::from_millis(1)).unwrap();
+                assert!(!t.is_rekeying());
+                now = age;
+                t.tick(now).unwrap();
+            }
+        }
+        assert!(t.is_rekeying());
+        let deadline = now + timeout;
+        assert_eq!(t.next_wakeup(), deadline);
+        let sent = t.sent().packets;
+        assert_eq!(
+            t.send(now, &[60]),
+            Err(ScheduleError::Service(ServiceError::Busy))
+        );
+        assert_eq!(t.sent().packets, sent);
+        let ServiceStep::Write(proposal) = t.step(now, &mut self.rng).unwrap() else {
+            panic!("automatic rekey did not send KEXINIT");
+        };
+        assert_eq!(open_one(&mut self.opener, &proposal)[0], 20);
+        assert_eq!(t.sent().packets, sent + 1);
+        now += Duration::from_secs(1);
+        t.request_rekey(now).unwrap();
+        assert_eq!(t.step(now, &mut self.rng), Ok(ServiceStep::NeedInput));
+        assert_eq!(t.next_wakeup(), deadline);
+        assert!(matches!(t.tick(deadline), Err(ScheduleError::TimedOut)));
+        assert_eq!(t.send(deadline, &[60]), Err(ScheduleError::TimedOut));
+    }
+
     // Drain before each read. One step per input byte plus bounded output slack.
     fn flight(&mut self, mut wire: &[u8]) -> Vec<Event> {
         let mut events = Vec::new();

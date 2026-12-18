@@ -1,6 +1,6 @@
 # Workspace architecture
 
-Status: round 7A (live TCP client rekey). Open
+Status: round 7B (scheduled TCP client rekey). Open
 protocol choices are tracked in `tatami-ssh-design-state-checkpoint.md`.
 
 All eight workspace libraries declare `no_std`; host adapters opt into `std`.
@@ -310,7 +310,7 @@ drives it over a blocking socket with connect and overall deadlines and OS
 entropy. See the [OpenSSH fixture](../README.md#running-the-tcp-handshake)
 for interop.
 
-**Live TCP client (`kex`, 7A).** Unlike `run_handshake`, `establish_service`
+**Live TCP client (`kex`, 7A–7B).** Unlike `run_handshake`, `establish_service`
 returns the stream and `handshake::ServiceTransport` at service acceptance.
 Its [sans-I/O loop](tcp-rekey.md#driving-the-handed-off-service) handles local,
 peer and crossed proposals without repeating identification or service setup.
@@ -318,7 +318,21 @@ Each exchange uses fresh entropy and the retained signature provider. Local
 policy requires the original trusted host-key blob and a new valid signature.
 The first session ID and strictness persist; each direction switches keys at
 its own protected `NEWKEYS`. The default 64-packet budget per direction spans
-all keys, including rekey traffic.
+all keys, including rekey traffic. Scheduled handoff explicitly keeps,
+replaces or removes this lifetime quota, never the GCM safety limits.
+
+`handshake::ScheduledTransport` wraps the same state machine. Portable
+`kex` owns policy, directional wire-byte and packet usage, and deadlines on
+a caller-supplied monotonic timeline. GCM checks each seal/open, not each
+I/O call. Soft thresholds, manual requests and peer starts coalesce. The
+older key controls the age wake-up; a pending exchange replaces it with a
+fixed completion deadline through both key changes (W-47).
+
+With `std,kex`, `io::handshake::ServiceConnection` owns the blocking socket,
+clock and entropy adapter. Its `drive` loop processes buffered input and
+rekey writes, bounding I/O by the earlier of the caller deadline and the
+transport wake-up. Applications must drive even when idle; `send` never
+reads. Only `Busy` permits retry. See the [driver contract](tcp-rekey.md#blocking-driver).
 
 **Keys (round 4).** `tatami_ssh_keys` owns the algorithm-agnostic public-key
 and signature blob codecs (key-format name and signature-algorithm name are
@@ -396,8 +410,8 @@ for key-size/import limits and the [verified gates](../README.md#checks).
 All slices retain W-44: no SSH transport compression, including at rekey,
 after user authentication, or in the proposed QUIC record layer.
 
-1. **[TCP rekey scheduling](tcp-rekey.md) (7B):** add per-key accounting,
-   automatic byte, packet and time triggers, and driver deadlines.
+1. **[TCP rekey scheduling](tcp-rekey.md) (7B, implemented):** portable
+   scheduling and a blocking driver after client service acceptance.
    The `EXT_INFO`-before-`USERAUTH_SUCCESS` opportunity still needs userauth.
 2. **QUIC mapping proposal and implementation:** identification placement,
    control-stream bootstrap, bounded record framing, exporter binding and

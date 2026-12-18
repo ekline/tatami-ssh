@@ -6,7 +6,7 @@ This is the current design and implementation handoff. The historical checkpoint
 
 **Inputs:** the complete `tatami-ssh-design-state-checkpoint.md` through its 2026-09-13 channel-framing update, and the user's newer `Pasted markdown(1).md` handoff. The handoff controls current intent. Protocol claims below were checked against primary RFC text; recommendations are our analysis, not requirements imposed by those RFCs.
 
-## 0. Implementation status — through round 7A
+## 0. Implementation status — through round 7B
 
 The workspace has the original seven packages plus `tatami_ssh_openssh_compat`.
 At `d7bb394`, workspace CI (stable and 1.85.0, required OpenSSH and bare-metal
@@ -14,8 +14,16 @@ builds) and fuzz CI (ASan, all 21 targets) passed. [Validation evidence](../READ
 Round 7A adds [live TCP client rekey](tcp-rekey.md) after `SERVICE_ACCEPT`.
 Local, peer and crossed starts preserve the first session ID, accepted service
 and original trusted host-key blob (W-46). The default cap of 64 protected
-packets per direction includes rekey traffic across all keys. The caller owns
-I/O and deadlines. The diagnostic still closes; no login or SSH-over-QUIC service.
+packets per direction includes rekey traffic across all keys.
+
+Round 7B adds opt-in `ScheduledTransport` and blocking `ServiceConnection`
+(W-47). Explicitly keep, replace or remove the lifetime cap at handoff.
+Directional protected bytes, packets and key age trigger the same exchange;
+keep driving while idle. Completion has a fixed 30 s default deadline.
+The scripted long-service test asserts 128 payloads each way and eight
+rekeys per strict/non-strict run. Virtual-clock tests cover idle starts and
+stalled I/O. OpenSSH evidence covers initial setup, not automatic rekey;
+force that after login and `exec`. The diagnostic still closes; no login or SSH-over-QUIC service.
 
 The round summaries retain the executable names used at the time. For current
 `tatami` (client) and `tatamid` (server) commands, see the [README](../README.md).
@@ -42,7 +50,7 @@ The round summaries retain the executable names used at the time. For current
 | **TLS exporter (round 4)** | Availability shown: `export_keying_material` fails before completion, agrees at both ends, differs by label/context/length/connection; experimental label, output discarded. **Binding construction not defined (P-04, AQ-003).** | evidence `tatami_ssh_quic/tests/exporter.rs` |
 | SFTP / file transfer | Direction recorded (W-25); nothing implemented | — |
 | Git server and SSHFS interoperability | Planned: Git clone, fetch and push with restricted accounts after `exec`; SSHFS mounts and filesystem operations with SFTP v3. Verify both OpenSSH roles over TCP, then Tatami over TCP and QUIC. | [Acceptance tests](architecture.md#git-server-and-sshfs-interoperability) |
-| Userauth, channels/data/window/EOF/close, PTY/exec/forwarding | Not started. Queued milestones: (1) automated TCP rekey scheduling (7B: per-key accounting, byte/packet/time triggers and driver deadlines); (2) QUIC mapping proposal then implementation (below); (3) hostname resolution review (explicit shared resolver interface, DNSSEC/SSHFP policy explicit, logical trust name kept separate); (4) first authenticated command (`publickey`, channel data/windows, stdout/stderr, EOF/CLOSE, exit status against OpenSSH, then QUIC; process boundaries specified first); (5) Git server and SSHFS interoperability (above). PTY/shell and forwarding/SOCKS remain separate milestones. | — |
+| Userauth, channels/data/window/EOF/close, PTY/exec/forwarding | Not started. Milestones: (1) automated TCP rekey scheduling (7B, implemented); (2) QUIC mapping proposal then implementation (below); (3) hostname resolution review (explicit shared resolver interface, DNSSEC/SSHFP policy explicit, logical trust name kept separate); (4) first authenticated command (`publickey`, channel data/windows, stdout/stderr, EOF/CLOSE, exit status against OpenSSH, then QUIC; process boundaries specified first); (5) Git server and SSHFS interoperability (above). PTY/shell and forwarding/SOCKS remain separate milestones. | — |
 | Deferred host-identity work | Encrypted host keys, signing agent/HSM, `@cert-authority`/host certificates, implicit `~/.ssh` files and enrollment, SSHFP/DNSSEC verification | — |
 | QUIC record framing, control stream/bootstrap, identification placement, association, session binding (AQ-015, AQ-018, AQ-020–AQ-023, AQ-026, P-04) | Not started; no wire choice made; observer (b) blocked on these | — |
 

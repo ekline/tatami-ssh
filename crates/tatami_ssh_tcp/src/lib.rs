@@ -32,7 +32,9 @@
 //! compression, strict KEX and `EXT_INFO` receive. Library callers may keep
 //! the protected connection after `SERVICE_ACCEPT` for `ssh-userauth` and
 //! drive local or peer-initiated rekey via `handshake::ServiceTransport`.
-//! Automatic rekey triggers, user authentication and channel data are not implemented.
+//! `handshake::ScheduledTransport` adds opt-in time and usage triggers;
+//! `io::handshake::ServiceConnection` drives them on a blocking socket.
+//! User authentication and channel data are not implemented.
 //!
 //! # Portability
 //!

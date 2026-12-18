@@ -173,6 +173,8 @@ pub struct HandshakeConfig {
     pub max_pre_kex_bytes: usize,
     /// Connection-wide cap per direction, including service negotiation and
     /// every protected rekey packet. Sequence resets do not renew it.
+    /// Only an explicit [`LifetimeQuota`] choice at [`ServiceTransport::schedule`]
+    /// can replace this cap after service acceptance.
     pub max_protected_packets: usize,
     /// Maximum `nr-extensions` accepted in `EXT_INFO`.
     pub max_ext_info_extensions: usize,
@@ -808,8 +810,11 @@ pub struct ClientHandshake {
     newkeys_received: bool,
     send_seq: u32,
     recv_seq: u32,
-    protected_sent: u32,
-    protected_received: u32,
+    protected_sent: u64,
+    protected_received: u64,
+    // The bounded path preserves the historical u32 report and cap. Only
+    // explicit scheduling can replace the quota after service acceptance.
+    packet_quota: Option<u64>,
     ext_info: Option<ExtInfoSummary>,
     service_accepted: Option<String>,
     server_disconnect: Option<ServerDisconnect>,
@@ -898,6 +903,7 @@ impl ClientHandshake {
         let mut hs = ClientHandshake {
             ident_reader: IdentificationReader::new(config.ident),
             buf: InputBuffer::new(config.buffer_capacity()),
+            packet_quota: Some(config.max_protected_packets.min(u32::MAX as usize) as u64),
             config,
             phase: Phase::ServerIdentification,
             client_line,
@@ -1139,8 +1145,11 @@ impl ClientHandshake {
             trust: self.trust,
             newkeys_sent: self.newkeys_sent,
             newkeys_received: self.newkeys_received,
-            protected_packets_sent: self.protected_sent,
-            protected_packets_received: self.protected_received,
+            protected_packets_sent: self.protected_sent.try_into().expect("bounded handshake"),
+            protected_packets_received: self
+                .protected_received
+                .try_into()
+                .expect("bounded handshake"),
             send_sequence: self.send_seq,
             receive_sequence: self.recv_seq,
             ext_info: self.ext_info.clone(),
@@ -1672,11 +1681,12 @@ impl ClientHandshake {
         Ok(Some(payload))
     }
 
-    fn check_protected_budget(&self, used: u32) -> Result<(), HandshakeOutcome> {
-        let limit = u32::try_from(self.config.max_protected_packets).unwrap_or(u32::MAX);
+    fn check_protected_budget(&self, used: u64) -> Result<(), HandshakeOutcome> {
+        // Even without a policy quota, never wrap a connection total.
+        let limit = self.packet_quota.unwrap_or(u64::MAX);
         if used >= limit {
             return Err(HandshakeOutcome::Limit(LimitKind::ProtectedPackets {
-                limit: limit as usize,
+                limit: usize::try_from(limit).unwrap_or(usize::MAX),
             }));
         }
         Ok(())
@@ -1768,7 +1778,9 @@ impl ClientHandshake {
     }
 }
 
+mod schedule;
 mod service;
+pub use schedule::{KeyUsage, LifetimeQuota, RekeyPolicy, ScheduleError, ScheduledTransport};
 pub use service::{ServiceError, ServiceStep, ServiceTransport};
 
 #[cfg(test)]

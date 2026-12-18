@@ -12,6 +12,8 @@
 //!
 //! [`establish_service`] drives the same verified handshake but returns
 //! the connected socket and live packet state instead of disconnecting.
+//! For automatic rekeying, capture an `Instant` before establishment and
+//! pass it and the returned pair to [`ServiceConnection::new`].
 //!
 //! # Deadline
 //!
@@ -41,15 +43,16 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::string::{String, ToString};
 use std::time::{Duration, Instant};
 
-use rand_core::{CryptoRng, RngCore};
+use rand_core::{CryptoRng, CryptoRngCore, RngCore};
 use tatami_ssh_keys::provider::SignatureProvider;
 use tatami_ssh_keys::trust::HostTrustPolicy;
 
 use super::seam::{Clock, Conn, SystemClock, remaining_until, write_all_by};
 use super::{ConnectError, IoConfig, connect, is_timeout};
 use crate::handshake::{
-    ClientHandshake, HandshakeConfig, HandshakeInitError, HandshakeOutcome, HandshakeReport, Phase,
-    ServiceTransport, Step,
+    ClientHandshake, HandshakeConfig, HandshakeInitError, HandshakeOutcome, HandshakeReport,
+    LifetimeQuota, Phase, RekeyPolicy, ScheduleError, ScheduledTransport, ServiceError,
+    ServiceStep, ServiceTransport, Step,
 };
 
 /// Host-side timing policy for a handshake run.
@@ -292,6 +295,286 @@ pub fn establish_service(
     ))
 }
 
+/// A delivered service message or the completion of one key exchange.
+#[derive(PartialEq, Eq)]
+pub enum ServiceEvent {
+    /// Upper-layer bytes, including the message number. Deliver once, in order.
+    Payload(std::vec::Vec<u8>),
+    /// Both directions switched keys. A pending send can be retried.
+    Rekeyed,
+}
+
+impl std::fmt::Debug for ServiceEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Payload(bytes) => write!(f, "Payload({} bytes)", bytes.len()),
+            Self::Rekeyed => f.write_str("Rekeyed"),
+        }
+    }
+}
+
+/// Blocking service driver failures. Only [`Self::Busy`] is recoverable.
+#[derive(Debug)]
+pub enum ServiceIoError {
+    /// Send not accepted. Drive through `Rekeyed`, then retry unchanged.
+    Busy,
+    /// The caller's absolute deadline elapsed.
+    TimedOut,
+    /// Portable transport failure, including rekey completion timeout.
+    Schedule(ScheduleError),
+    /// Socket failure, including EOF or a zero-length write.
+    Io(io::Error),
+    /// A previous terminal error already discarded the connection.
+    Closed,
+}
+
+impl std::fmt::Display for ServiceIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("key exchange in progress"),
+            Self::TimedOut => f.write_str("service operation deadline elapsed"),
+            Self::Schedule(error) => write!(f, "service transport: {error}"),
+            Self::Io(error) => error.fmt(f),
+            Self::Closed => f.write_str("service connection closed"),
+        }
+    }
+}
+
+impl std::error::Error for ServiceIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Schedule(e) => Some(e),
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for ServiceIoError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<ScheduleError> for ServiceIoError {
+    fn from(error: ScheduleError) -> Self {
+        match error {
+            ScheduleError::Service(ServiceError::Busy) => Self::Busy,
+            other => Self::Schedule(other),
+        }
+    }
+}
+
+/// A blocking, automatically rekeyed TCP service. This does not log in a user.
+///
+/// There is no background worker. Call [`Self::drive`] even while idle, and
+/// again after handling each event: more input may already be buffered. In
+/// particular, drive promptly after a request, a busy send or a successful
+/// send that starts a rekey. Do not leave the connection unattended past its
+/// next wake-up. Caller deadlines are absolute and terminal, not poll timers.
+/// Except for [`ServiceIoError::Busy`], errors discard both socket and keys.
+pub struct ServiceConnection {
+    live: Option<Live<TcpStream, SystemClock>>,
+}
+
+impl ServiceConnection {
+    /// Adopt the untouched pair from [`establish_service`]. Capture `started`
+    /// with `Instant::now()` **before** calling it: establishment time counts
+    /// conservatively towards the age of both initial keys. Use a blocking
+    /// socket without other readers or writers. The driver sets its timeouts.
+    /// Choose [`LifetimeQuota::Keep`] to retain the original packet budget;
+    /// [`LifetimeQuota::Unlimited`] explicitly opts out of that lifetime cap.
+    pub fn new(
+        established: (TcpStream, ServiceTransport),
+        started: Instant,
+        policy: RekeyPolicy,
+        quota: LifetimeQuota,
+    ) -> Result<Self, ServiceIoError> {
+        Ok(Self {
+            live: Some(Live::new(established, SystemClock, started, policy, quota)?),
+        })
+    }
+
+    /// Read-only transport metadata (session ID, host, service and extensions),
+    /// or `None` after a terminal error.
+    pub fn transport(&self) -> Option<&ScheduledTransport> {
+        self.live.as_ref().map(|live| &live.transport)
+    }
+
+    /// Whether a pending or active exchange currently pauses new sends.
+    /// Does not advance timers; returns false for a closed connection.
+    pub fn is_rekeying(&self) -> bool {
+        self.transport()
+            .is_some_and(ScheduledTransport::is_rekeying)
+    }
+
+    /// Absolute age or completion wake-up, or `None` if closed or beyond the
+    /// platform's `Instant` range. `drive` handles these timers internally.
+    pub fn next_wakeup(&self) -> Option<Instant> {
+        let live = self.live.as_ref()?;
+        live.started.checked_add(live.transport.next_wakeup())
+    }
+
+    /// Request a rekey without socket I/O. Duplicate requests coalesce.
+    /// Call [`Self::drive`] immediately to progress the exchange.
+    pub fn request_rekey(&mut self) -> Result<(), ServiceIoError> {
+        operate(&mut self.live, Live::request_rekey)
+    }
+
+    /// Seal and fully write one service payload (including message number)
+    /// by `deadline`. Never reads. On [`ServiceIoError::Busy`] retain the
+    /// unchanged payload and handle all events through [`ServiceEvent::Rekeyed`]
+    /// before retrying. On success never resend, even if a timer fired mid-write.
+    pub fn send(&mut self, payload: &[u8], deadline: Instant) -> Result<(), ServiceIoError> {
+        operate(&mut self.live, |live| live.send(payload, deadline))
+    }
+
+    /// Process buffered input, rekey writes and idle timers until the next
+    /// payload or `Rekeyed`. Keep the same `deadline` across calls to bound
+    /// a whole operation, including delivery of in-flight messages.
+    pub fn drive(&mut self, deadline: Instant) -> Result<ServiceEvent, ServiceIoError> {
+        operate(&mut self.live, |live| live.drive(deadline, &mut OsEntropy))
+    }
+}
+
+struct Live<C, K> {
+    conn: C,
+    clock: K,
+    started: Instant,
+    transport: ScheduledTransport,
+}
+
+fn operate<C, K, T>(
+    live: &mut Option<Live<C, K>>,
+    op: impl FnOnce(&mut Live<C, K>) -> Result<T, ServiceIoError>,
+) -> Result<T, ServiceIoError> {
+    let result = op(live.as_mut().ok_or(ServiceIoError::Closed)?);
+    if !matches!(result, Ok(_) | Err(ServiceIoError::Busy)) {
+        *live = None;
+    }
+    result
+}
+
+fn elapsed(started: Instant, now: Instant) -> Result<Duration, ScheduleError> {
+    now.checked_duration_since(started)
+        .ok_or(ScheduleError::InvalidTime)
+}
+
+impl<C: Conn, K: Clock> Live<C, K> {
+    fn new(
+        (conn, service): (C, ServiceTransport),
+        clock: K,
+        started: Instant,
+        policy: RekeyPolicy,
+        quota: LifetimeQuota,
+    ) -> Result<Self, ServiceIoError> {
+        let now = elapsed(started, clock.now())?;
+        let transport = service.schedule(policy, quota, Duration::ZERO, now)?;
+        Ok(Self {
+            conn,
+            clock,
+            started,
+            transport,
+        })
+    }
+
+    fn request_rekey(&mut self) -> Result<(), ServiceIoError> {
+        self.transport
+            .request_rekey(elapsed(self.started, self.clock.now())?)?;
+        Ok(())
+    }
+
+    fn now(&self, deadline: Instant) -> Result<Duration, ServiceIoError> {
+        let now = self.clock.now();
+        if now >= deadline {
+            return Err(ServiceIoError::TimedOut);
+        }
+        Ok(elapsed(self.started, now)?)
+    }
+
+    // Compare in elapsed time so even a very distant age limit need not fit
+    // in an Instant. None means tick before trying another socket operation.
+    fn timeout(&self, deadline: Instant) -> Result<Option<Duration>, ServiceIoError> {
+        let now = self.now(deadline)?;
+        let until = elapsed(self.started, deadline)?.min(self.transport.next_wakeup());
+        Ok(until.checked_sub(now).filter(|d| !d.is_zero()))
+    }
+
+    fn send(&mut self, payload: &[u8], deadline: Instant) -> Result<(), ServiceIoError> {
+        let bytes = self.transport.send(self.now(deadline)?, payload)?;
+        self.write(&bytes, deadline)
+    }
+
+    fn write(&mut self, mut bytes: &[u8], deadline: Instant) -> Result<(), ServiceIoError> {
+        loop {
+            // A timer can arm a request here, but stepping before the sealed
+            // suffix is drained would put KEXINIT inside a service packet.
+            self.transport.tick(self.now(deadline)?)?;
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let Some(timeout) = self.timeout(deadline)? else {
+                continue;
+            };
+            self.conn.set_write_timeout(Some(timeout))?;
+            match self.conn.write(bytes) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted || is_timeout(&e) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn drive(
+        &mut self,
+        deadline: Instant,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<ServiceEvent, ServiceIoError> {
+        let mut buf = [0; 8192];
+        loop {
+            let now = self.now(deadline)?;
+            let completion = self
+                .transport
+                .is_rekeying()
+                .then(|| self.transport.next_wakeup());
+            let action = self.transport.step_one(now, rng)?;
+            // Even buffered input can take time to authenticate. Check the
+            // previous deadline before reporting completion or delivering data.
+            let after = self.now(deadline)?;
+            if completion.is_some_and(|end| after >= end) {
+                return Err(ScheduleError::TimedOut.into());
+            }
+            self.transport.tick(after)?;
+            let Some(action) = action else { continue };
+            match action {
+                ServiceStep::Write(bytes) => self.write(&bytes, deadline)?,
+                ServiceStep::Payload(bytes) => return Ok(ServiceEvent::Payload(bytes)),
+                ServiceStep::Rekeyed => return Ok(ServiceEvent::Rekeyed),
+                // The post-step tick may have just queued a local proposal.
+                ServiceStep::NeedInput if completion.is_none() && self.transport.is_rekeying() => {
+                    continue;
+                }
+                ServiceStep::NeedInput => {
+                    let Some(timeout) = self.timeout(deadline)? else {
+                        continue;
+                    };
+                    self.conn.set_read_timeout(Some(timeout))?;
+                    let want = self.transport.room().min(buf.len());
+                    match self.conn.read(&mut buf[..want]) {
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                        Ok(n) => self.transport.feed(self.now(deadline)?, &buf[..n])?,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted || is_timeout(&e) => {
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The diagnostic driver body over the testing seam.
 pub(crate) fn run_handshake_on<C: Conn, K: Clock>(
     conn: &mut C,
@@ -516,6 +799,267 @@ mod tests {
             rest = &rest[4 + len..];
         }
         (payloads, rest)
+    }
+
+    type ScriptedService = Live<ScriptedConn, VirtualClock>;
+
+    // Spend 2 ms of the initial 10 ms age budget in establishment. Keep
+    // separate I/O logs for the service, but preserve buffered handoff bytes.
+    fn scheduled(
+        buffered: &[u8],
+        reads: Vec<ReadEvent>,
+        writes: Vec<WriteEvent>,
+    ) -> (ScriptedService, Sealer) {
+        let clock = VirtualClock::new();
+        let started = clock.now();
+        let script = strict();
+        let mut wire = full_transcript(&script);
+        wire.extend_from_slice(buffered);
+        let mut conn = ScriptedConn::new(
+            &clock,
+            std::vec![ReadEvent::Elapse(ms(2)), data(&wire)],
+            Vec::new(),
+        );
+        let mut hs = ClientHandshake::new(config(), &mut client_rng()).unwrap();
+        assert!(
+            drive_on(
+                &mut conn,
+                &clock,
+                &mut hs,
+                &pin(),
+                started + ms(100),
+                4096,
+                ClientHandshake::step_until_service,
+            )
+            .is_none()
+        );
+        let mut opener = Sealer::new(&script.key_c, &script.iv_a);
+        let (_, protected) = split_client_output(&conn.written, 3);
+        let (request, n) = opener.open(protected);
+        assert_eq!(request[0], 5);
+        assert_eq!(n, protected.len());
+        let conn = ScriptedConn::new(&clock, reads, writes);
+        let policy = RekeyPolicy {
+            max_age: ms(10),
+            completion_timeout: ms(6),
+            ..RekeyPolicy::default()
+        };
+        let live = Live::new(
+            (conn, hs.into_service().unwrap()),
+            clock,
+            started,
+            policy,
+            LifetimeQuota::Keep,
+        )
+        .unwrap();
+        (live, opener)
+    }
+
+    fn expect_expiry(live: &mut ScriptedService, at: Duration) {
+        let result = live.drive(live.started + ms(100), &mut client_rng());
+        assert!(
+            matches!(
+                result,
+                Err(ServiceIoError::Schedule(ScheduleError::TimedOut))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(live.clock.elapsed(), at);
+    }
+
+    #[test]
+    fn age_crossed_while_checking_input_writes_before_reading() {
+        struct Jump(VirtualClock);
+        impl Clock for Jump {
+            fn now(&self) -> Instant {
+                let sample = self.0.now();
+                if self.0.elapsed() == ms(2) {
+                    self.0.advance(ms(8));
+                }
+                sample
+            }
+        }
+        let Live {
+            conn,
+            clock,
+            started,
+            transport,
+        } = scheduled(&[], std::vec![ReadEvent::Eof], std::vec![]).0;
+        let mut live = Live {
+            conn,
+            clock: Jump(clock),
+            started,
+            transport,
+        };
+        assert!(
+            matches!(live.drive(started + ms(100), &mut client_rng()), Err(ServiceIoError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        assert_eq!(live.conn.write_timeouts, [(ms(10), ms(6))]);
+        assert_eq!(live.conn.read_timeouts, [(ms(10), ms(6))]);
+    }
+
+    #[test]
+    fn idle_age_wakes_once_then_silence_expires() {
+        let (mut live, mut opener) = scheduled(&[], std::vec![], std::vec![]);
+        expect_expiry(&mut live, ms(16));
+        assert_eq!(live.conn.read_timeouts, [(ms(2), ms(8)), (ms(10), ms(6))]);
+        assert_eq!(live.conn.write_timeouts, [(ms(10), ms(6))]);
+        let (proposal, n) = opener.open(&live.conn.written);
+        assert_eq!(proposal[0], 20);
+        assert_eq!(n, live.conn.written.len());
+    }
+
+    #[test]
+    fn age_during_partial_send_resumes_only_the_sealed_suffix() {
+        let (mut live, mut opener) = scheduled(
+            &[],
+            std::vec![],
+            std::vec![
+                WriteEvent::Accept(7),
+                WriteEvent::Elapse(ms(9)),
+                WriteEvent::Err(io::ErrorKind::Interrupted),
+                WriteEvent::Accept(1),
+            ],
+        );
+        let deadline = live.started + ms(100);
+        live.send(&[50, 42], deadline).unwrap();
+        assert_eq!(live.clock.elapsed(), ms(11));
+        assert!(live.transport.is_rekeying());
+        assert_eq!(
+            live.conn.write_timeouts,
+            [
+                (ms(2), ms(8)),
+                (ms(2), ms(8)),
+                (ms(10), ms(6)),
+                (ms(11), ms(5)),
+                (ms(11), ms(5)),
+            ]
+        );
+        let (payload, n) = opener.open(&live.conn.written);
+        assert_eq!(payload, [50, 42]);
+        assert_eq!(n, live.conn.written.len());
+        assert!(matches!(
+            live.send(&[51], deadline),
+            Err(ServiceIoError::Busy)
+        ));
+        assert!(live.conn.read_requests.is_empty());
+        expect_expiry(&mut live, ms(16));
+        let (proposal, m) = opener.open(&live.conn.written[n..]);
+        assert_eq!(proposal[0], 20);
+        assert_eq!(n + m, live.conn.written.len());
+        assert_eq!(live.conn.read_timeouts, [(ms(11), ms(5))]);
+    }
+
+    #[test]
+    fn stalled_first_rekey_write_has_a_fixed_completion_deadline() {
+        let (mut live, _) = scheduled(
+            &[],
+            std::vec![],
+            std::vec![
+                WriteEvent::Elapse(ms(1)),
+                WriteEvent::Err(io::ErrorKind::Interrupted),
+                WriteEvent::Elapse(ms(1)),
+                WriteEvent::Accept(2),
+                WriteEvent::Elapse(ms(1)),
+                WriteEvent::Err(io::ErrorKind::Interrupted),
+                WriteEvent::Elapse(ms(50)),
+            ],
+        );
+        live.request_rekey().unwrap();
+        live.clock.advance(ms(1));
+        live.request_rekey().unwrap();
+        expect_expiry(&mut live, ms(8));
+        assert_eq!(live.conn.written.len(), 2);
+        assert_eq!(
+            live.conn.write_timeouts,
+            [
+                (ms(3), ms(5)),
+                (ms(4), ms(4)),
+                (ms(5), ms(3)),
+                (ms(6), ms(2)),
+            ]
+        );
+        assert!(live.conn.read_requests.is_empty());
+    }
+
+    #[test]
+    fn trickle_and_interrupted_reads_do_not_extend_rekey() {
+        let mut reads = Vec::new();
+        for _ in 0..3 {
+            reads.push(ReadEvent::Elapse(ms(1)));
+            reads.push(ReadEvent::Err(io::ErrorKind::Interrupted));
+            reads.push(ReadEvent::Elapse(ms(1)));
+            reads.push(data(&[0]));
+        }
+        let (mut live, _) = scheduled(&[], reads, std::vec![]);
+        live.request_rekey().unwrap();
+        expect_expiry(&mut live, ms(8));
+        assert_eq!(
+            live.conn.read_timeouts,
+            (2..8).map(|i| (ms(i), ms(8 - i))).collect::<Vec<_>>()
+        );
+        assert_eq!(live.conn.unread_events(), 1);
+        assert_eq!(live.conn.write_calls, 1);
+    }
+
+    #[test]
+    fn caller_deadline_wins_on_idle_read_and_stalled_write() {
+        let (mut live, _) = scheduled(&[], std::vec![], std::vec![]);
+        let deadline = live.started + ms(5);
+        assert!(matches!(
+            live.drive(deadline, &mut client_rng()),
+            Err(ServiceIoError::TimedOut)
+        ));
+        assert_eq!(live.conn.read_timeouts, [(ms(2), ms(3))]);
+        assert_eq!(live.conn.write_calls, 0);
+        assert_eq!(live.clock.elapsed(), ms(5));
+
+        let (mut live, _) = scheduled(
+            &[],
+            std::vec![],
+            std::vec![WriteEvent::Accept(1), WriteEvent::Elapse(ms(50)),],
+        );
+        live.request_rekey().unwrap();
+        let deadline = live.started + ms(5);
+        assert!(matches!(
+            live.drive(deadline, &mut client_rng()),
+            Err(ServiceIoError::TimedOut)
+        ));
+        assert_eq!(live.conn.write_timeouts, [(ms(2), ms(3)), (ms(2), ms(3))]);
+        assert_eq!(live.clock.elapsed(), ms(5));
+    }
+
+    #[test]
+    fn busy_preserves_in_flight_payloads_but_eof_discards_the_pair() {
+        let script = strict();
+        let mut peer = Sealer::new(&script.key_d, &script.iv_b);
+        let _ = peer.seal(&ext_info_payload());
+        let _ = peer.seal(&service_accept_payload(b"ssh-userauth"));
+        let mut buffered = peer.seal(&[51, 1]);
+        buffered.extend(peer.seal(&[51, 2]));
+        let (live, _) = scheduled(&buffered, std::vec![ReadEvent::Eof], std::vec![]);
+        let deadline = live.started + ms(100);
+        let mut slot = Some(live);
+        operate(&mut slot, Live::request_rekey).unwrap();
+        for i in 1..=2 {
+            assert!(matches!(
+                operate(&mut slot, |s| s.send(&[50], deadline)),
+                Err(ServiceIoError::Busy)
+            ));
+            let event = operate(&mut slot, |s| s.drive(deadline, &mut client_rng())).unwrap();
+            assert_eq!(event, ServiceEvent::Payload(std::vec![51, i]));
+        }
+        assert!(slot.as_ref().unwrap().conn.read_requests.is_empty());
+        assert_eq!(slot.as_ref().unwrap().conn.write_calls, 1);
+        assert!(
+            matches!(operate(&mut slot, |s| s.drive(deadline, &mut client_rng())),
+            Err(ServiceIoError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        assert!(slot.is_none());
+        assert!(matches!(
+            operate(&mut slot, Live::request_rekey),
+            Err(ServiceIoError::Closed)
+        ));
     }
 
     fn expected_disconnect(description: &[u8]) -> Vec<u8> {

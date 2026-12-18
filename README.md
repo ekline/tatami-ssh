@@ -25,7 +25,12 @@ Round 6 established shared server identity over SSH/TCP and QUIC/TLS. The
 TCP client library now supports [live rekey after `SERVICE_ACCEPT`](docs/tcp-rekey.md#driving-the-handed-off-service)
 with classical or hybrid KEX. Either peer can initiate; crossed requests start
 one exchange. The first session ID, trusted host key and service stay fixed.
-The default cap remains 64 protected packets per direction across all exchanges.
+Round 7B adds opt-in scheduling via portable `ServiceTransport::schedule` or
+blocking `ServiceConnection::new`. Either direction triggers at 1 GB of
+protected traffic, 2^23 packets or one hour by default. Keep driving even
+when idle; there is no background worker. The default lifetime cap of 64
+protected packets per direction spans exchanges. Choose `LifetimeQuota::Packets(n)`
+or `Unlimited` explicitly for longer sessions.
 
 - **`tatami probe`** — connects to an SSH server, sends a client
   identification, and reports the server's identification and its initial
@@ -64,7 +69,7 @@ show a peer advertising `zlib`; reporting is not negotiation
 The [architecture guide](docs/architecture.md) describes the portable wire
 codecs, key and trust policies, channel-opening engine, and host adapters.
 
-Not implemented: user authentication, automatic rekey triggers, a TCP SSH server handshake,
+Not implemented: user authentication, a TCP SSH server handshake,
 writing or enrolling `known_hosts` (or reading `~/.ssh` implicitly),
 `@cert-authority` and host certificates, encrypted host keys, any SSH cipher
 other than `aes128-gcm@openssh.com`, live channels and data flow (only the
@@ -455,9 +460,9 @@ Ordinary `cargo test` never depends on nightly, cargo-fuzz or the corpora.
 
 ## Next milestones
 
-1. **[TCP rekey scheduling](docs/tcp-rekey.md) (7B):** add per-key accounting,
-   automatic byte, packet and time triggers, and driver deadlines. In 7A the
-   caller owns I/O and deadlines; the CLI still disconnects.
+1. **[TCP rekey scheduling](docs/tcp-rekey.md) (7B, implemented):**
+   scripted peers cover automatic rekey. Real OpenSSH rekey testing awaits
+   login and `exec` in milestone 4. The CLI still disconnects at acceptance.
 2. **QUIC mapping proposal, then implementation:** identification placement,
    control-stream bootstrap, bounded record framing, exporter binding and
    userauth inputs, channel/stream association (one channel per

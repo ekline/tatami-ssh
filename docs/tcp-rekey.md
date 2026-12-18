@@ -1,35 +1,75 @@
 # TCP rekey: scope and acceptance criteria
 
-**Round 7A:** the TCP client library supports repeated key exchange on the same protected stream after `ssh-userauth` acceptance. Either endpoint can initiate; crossed proposals complete one exchange. `tatami handshake` and `run_handshake` remain short diagnostics: they disconnect at acceptance and report `RekeyNotSupported` for a pre-handoff rekey request. Service acceptance is not login.
+**Rounds 7A–7B:** the TCP client library supports repeated key exchange on the same protected stream after `ssh-userauth` acceptance. Scheduling is opt-in at handoff. Either endpoint can initiate; crossed proposals complete one exchange. `tatami handshake` and `run_handshake` remain short diagnostics: they disconnect at acceptance and report `RekeyNotSupported` for a pre-handoff rekey request. Service acceptance is not login.
 
 ## Driving the handed-off service
 
-1. **Service handoff.** `tatami_ssh_tcp::io::handshake::establish_service` (`std,kex`) returns the connected `TcpStream` with its original timeouts and a non-cloneable `ServiceTransport`. With portable `kex`, drive `ClientHandshake::step_until_service` until `None`, then call `into_service`. Both paths retain unread input.
-2. **Live rekey.** Call `request_rekey()` for a local start; duplicate requests coalesce. For peer initiation just keep stepping. `step(&mut dyn CryptoRngCore)` draws fresh entropy only when an exchange starts. It replaces `receive()` because peer `KEXINIT` can require a write **before another read**.
+With portable `kex`, drive `ClientHandshake::step_until_service` until `None`, then call `into_service`. With `std,kex`, `establish_service` returns the blocking `TcpStream` with its original timeouts and a `ServiceTransport`. Both preserve unread input. Choose scheduling at acceptance, before starting any rekey.
 
-Rust example with caller-supplied I/O helpers. The driver owns both stream and transport. `read_nonempty_until` reads at most the given count and errors on EOF; `write_all_until` advances through the unsent suffix on short writes. Both enforce the same absolute deadline on every I/O attempt. Propagating an error drops both objects.
+**Migrating from 7A.** Doing nothing keeps the bounded API: `request_rekey()`, `step(rng)`, `feed(bytes)` and `send(payload)` with caller-owned I/O and deadlines, manual or peer initiation only. `HandshakeConfig::max_protected_packets` defaults to **64 per direction over the connection**, not per key. This also bounds initial negotiation, before scheduling is available. At scheduled handoff choose explicitly:
+
+- `LifetimeQuota::Keep` retains that limit, including any caller-supplied cap.
+- `LifetimeQuota::Packets(n)` replaces it with a positive per-direction total, not an additional allowance. Neither existing total may exceed `n`.
+- `LifetimeQuota::Unlimited` removes only the lifetime quota. Use this for a long-lived connection without an application packet cap; hard key limits still apply.
+
+Totals include protected negotiation, control and rekey packets. Neither rekey nor strict sequence resets replenish them. Even a scheduled exchange can fail if the quota runs out mid-exchange.
+
+### Blocking driver
+
+This `std,kex` example takes a connected socket, configured trust policy and an absolute application deadline for the live phase. Establishment has its own `HandshakeIo` timeout. Capture `started` **before** establishment so both initial keys age conservatively. Give the driver exclusive use of the untouched pair; it sets socket timeouts.
 
 ```rust
-use tatami_ssh_tcp::handshake::ServiceStep;
+use std::{net::TcpStream, time::Instant};
+use tatami_ssh_keys::trust::HostTrustPolicy;
+use tatami_ssh_tcp::{
+    handshake::{HandshakeConfig, LifetimeQuota, RekeyPolicy},
+    io::handshake::{establish_service, HandshakeIo, ServiceConnection, ServiceEvent},
+};
 
-transport.request_rekey()?; // omit for a peer-initiated exchange
-loop {
-    check_deadline(deadline)?;
-    match transport.step(rng)? {
-        ServiceStep::Write(bytes) => write_all_until(&mut stream, &bytes, deadline)?,
-        ServiceStep::NeedInput => {
-            let bytes = read_nonempty_until(&mut stream, transport.room(), deadline)?;
-            transport.feed(&bytes)?;
+fn receive_until(stream: TcpStream, trust: &dyn HostTrustPolicy,
+                 deadline: Instant, mut deliver: impl FnMut(Vec<u8>))
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    let started = Instant::now();
+    let pair = establish_service(stream, HandshakeConfig::default(), trust,
+                                 None, &HandshakeIo::default())
+        .map_err(|end| end.label())?;
+    let mut live = ServiceConnection::new(pair, started, RekeyPolicy::default(),
+                                          LifetimeQuota::Unlimited)?;
+    loop {
+        match live.drive(deadline)? {
+            ServiceEvent::Payload(bytes) => deliver(bytes),
+            ServiceEvent::Rekeyed => continue,
         }
-        ServiceStep::Payload(bytes) => deliver(bytes)?,
-        ServiceStep::Rekeyed => notify_rekeyed(),
     }
 }
 ```
 
-Step again after every event, including `Rekeyed`: the next packet may already be buffered. `send(&[u8])` takes a service payload including its message number, never KEX packets. Write the returned `Vec<u8>` in order, exactly once; never reseal. While `is_rekeying()` is true, keep new sends pending. `ServiceError::Busy` consumes neither payload nor packet budget; retry after `Rekeyed`. `disconnect()` consumes the transport and returns the final packet to write.
+**No background worker.** Call `drive` even when idle or send-only, and again after handling each event: more input may be buffered. `drive` blocks until a payload, completed rekey or error. `request_rekey()` only arms a request; drive immediately. `send(payload, deadline)` writes a whole service message (including its message number), never reads. On success never resend, even if the packet crossed a threshold; drive promptly if `is_rekeying()`. Only `ServiceIoError::Busy` leaves a send unaccepted: retain it unchanged, deliver in-flight payloads in order through `Rekeyed`, then retry.
 
-`step`, `request_rekey`, `send`, `feed` and `disconnect` use `ServiceError`. Only `Busy` is recoverable. On `Entropy`, `HostKeyChanged`, `Transport(HandshakeOutcome)`, EOF, timeout or unrecoverable I/O error, discard transport and stream together. Never retry with stale keys.
+Keep the same absolute `Instant` across calls for one operation. Each blocking attempt uses the earlier of that deadline and the transport wake-up, rechecking after interruptions and short I/O. An age wake-up starts work, **not** a fatal read timeout. Do not use `next_wakeup()` as a polling deadline: caller expiry (`ServiceIoError::TimedOut`) and exchange expiry (`ServiceIoError::Schedule(ScheduleError::TimedOut)`) both discard socket and keys. Subsequent operations return `Closed`.
+
+### Portable driver
+
+With `kex` (`no_std + alloc`), supply nondecreasing `Duration` offsets from one monotonic origin. Sample `initial_at` before the handshake and `now` at handoff. Scheduling evaluates existing usage and age immediately.
+
+```rust
+use core::time::Duration;
+use tatami_ssh_tcp::handshake::{
+    LifetimeQuota, RekeyPolicy, ScheduleError, ScheduledTransport, ServiceTransport,
+};
+
+fn schedule(service: ServiceTransport, initial_at: Duration, now: Duration)
+    -> Result<ScheduledTransport, ScheduleError>
+{
+    service.schedule(RekeyPolicy::default(), LifetimeQuota::Packets(1_000_000),
+                     initial_at, now)
+}
+```
+
+- Drive `step(now, rng)` with fresh time and a cryptographic RNG until `ServiceStep::NeedInput`. Deliver `Payload` once; step again after it and `Rekeyed`. Read at most `room()` and call `feed(now, bytes)` only for received bytes.
+- Write every `Write(bytes)` and successful `send(now, payload)` exactly once in order. One peer start can produce two packets in one write. Finish the sealed suffix before stepping, even if a timer fires mid-write. Drive promptly after `request_rekey(now)` or a send that arms rekey. Only `ScheduleError::Service(ServiceError::Busy)` permits retry after `Rekeyed`.
+- Bound waits by the earlier of your operation deadline and `next_wakeup()` (an **absolute offset**). Even without socket activity, call `tick(now)` at wake-up, including during partial writes. It checks deadlines and arms requests without I/O; resume stepping as soon as writes drain. Backwards time or deadline overflow gives `InvalidTime`. On EOF, timeout or any terminal failure discard stream and transport together. `disconnect(now)` consumes the transport and returns the final packet to write.
 
 ## Keep the connection, replace the traffic keys
 
@@ -41,11 +81,19 @@ Step again after every event, including `Rekeyed`: the next packet may already b
 
 ## Limits and evidence
 
-`max_protected_packets` remains **connection-wide, default 64 per direction**, including service negotiation and rekey packets. Neither key changes nor sequence resets replenish it. Exhaustion, bad tags, invalid signatures and phase errors are terminal.
+**Soft policy (W-47).** `RekeyPolicy::default()` triggers when either key reaches `max_bytes = 1_000_000_000`, `max_packets = 2^23` or `max_age = 3600 s`, whichever comes first. The byte and age choices follow [RFC 4253 §9](https://www.rfc-editor.org/rfc/rfc4253.html#section-9). The packet trigger limits small-message workloads to half the local hard packet budget before scheduling. These are local choices, not limits mandated by [RFC 4344 §3](https://www.rfc-editor.org/rfc/rfc4344.html#section-3) or [RFC 5647](https://www.rfc-editor.org/rfc/rfc5647.html); the wire profile remains `aes128-gcm@openssh.com`.
 
-**Step 3 (7B):** add per-key directional byte and packet accounting, monotonic time triggers and driver scheduling with completion deadlines. Use injectable thresholds (RFC 4253 §9 recommends 1 GB or 1 hour) and reserve enough old-key capacity to finish KEX safely.
+**Completion.** Automatic, manual and peer starts coalesce. One `completion_timeout` (default **30 s**) starts when a local request becomes pending or peer initiation is processed, before the first blocking rekey write. It replaces the age wake-up until both directions finish. Duplicate triggers, partial progress, `IGNORE` and one-sided rollover never extend it. If the new outbound key has already aged out at peer rollover, fail rather than indefinitely delaying a pending send.
 
-**Scripted peer criteria:** independently derive keys and check ciphertext both ways before and after local, peer, crossed and repeated exchanges. Split old-key `NEWKEYS` and coalesce its tail with new-key data. Check strict/non-strict sequence state explicitly, stale-key rejection, method changes, trust failures and backpressure.
+**Accounting.** `sent()` and `received()` expose `KeyUsage` from initial installation, including `EXT_INFO` and service negotiation. Count each sealed or authenticated packet once, including internally consumed `IGNORE`/`DEBUG` and KEX. Charge the full protected wire size (4-byte length + padded body + 16-byte tag), not payload length or I/O calls. Partial reads, short writes and backpressure do not add charges. Each `NEWKEYS` belongs to the old key; reset only that direction's usage and installation time at its switch, not both at `Rekeyed`.
+
+**Hard bounds.** Per directional key, allow at most **2^31 protected wire bytes** and **2^24 packets**. These local ceilings bound bulk data and invocation count separately, well below SSH sequence wrap for one key. Actual GCM capacity may be smaller: `u64::MAX - current_counter` invocations remain because the last value is never used. SSH sequence numbers are not nonce budgets. Validate framing and check capacity before cryptographic use, including internal writes and inbound KEX. Never resume on an exhausted key.
+
+**Reserve.** All four policy fields must be positive. For `W = max_packet_length + 4 + 16`, require `max_bytes + 5 × W ≤ 2^31` and `max_packets + 5 ≤ 2^24`. Budget one maximum threshold-crossing packet plus `KEXINIT`, a possible wrong guess, a method packet (including hybrid) and `NEWKEYS`. This is headroom, not a guarantee: the peer may have unbounded in-flight traffic. Fewer than five remaining invocations can force early rekey; insufficient capacity for mandatory traffic or a fresh unused key below reserve fails closed. Per-packet checks remain authoritative throughout.
+
+**Scripted evidence (test assertions).** `handshake/rekey_tests.rs` sets a 16-packet trigger and checks **128 ordered service payloads each way and eight automatic rekeys** on one connection in each strict and non-strict run. The independent peer checks ciphertext across changes; tests check the original session ID, host blob, extensions and uninterrupted service, split old-key `NEWKEYS` followed by buffered new-key data, sequence state and busy/retry. Separate cases cover one-way thresholds, control-only bursts, quotas, exhaustion and hybrid rollover (`hybrid_rekey_tests.rs`).
+
+In `io/handshake.rs` the virtual clock starts live I/O at 2 ms: idle age produces one `KEXINIT` at 10 ms and silence expires at 16 ms. A request at 2 ms expires at 8 ms despite a stalled first write, interruptions or trickled reads. An earlier caller deadline wins. These are synthetic timelines, not wall-clock measurements.
 
 **OpenSSH:** initial handshake and handoff interoperability do not prove rekey. OpenSSH 10.2p1's [`ssh_packet_need_rekeying`](https://github.com/openssh/openssh-portable/blob/V_10_2_P1/packet.c) skips automatic rekey before authentication, even with a small `RekeyLimit`. After public-key login and `exec` exist, force each initiator separately and check server logs, command bytes and exit status across the change.
 

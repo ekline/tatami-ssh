@@ -204,6 +204,63 @@ fn classical_to_hybrid_then_fresh_hybrid_with_retained_rsa_provider() {
 }
 
 #[test]
+fn automatic_hybrid_rekey_counts_large_method_packets() {
+    use core::time::Duration;
+    let now = Duration::ZERO;
+    let (service, mut peer) = establish(KexPolicy::RequireHybrid, HYBRID);
+    let policy = RekeyPolicy {
+        max_packets: 2,
+        ..Default::default()
+    };
+    let mut c = service
+        .schedule(policy, LifetimeQuota::Unlimited, now, now)
+        .unwrap();
+    let wire = c.send(now, &[192, 1]).unwrap();
+    assert_eq!(peer.open.open(&wire), (alloc::vec![192, 1], wire.len()));
+    assert!(c.is_rekeying());
+    let mut rng = QueueRng::new(&[&[11; 16], &[12; 32], &[13; 32], &[14; 32]]);
+    let mut write = |c: &mut ScheduledTransport| {
+        let ServiceStep::Write(wire) = c.step(now, &mut rng).unwrap() else {
+            panic!("expected hybrid output")
+        };
+        let (payload, used) = peer.open.open(&wire);
+        assert_eq!(used, wire.len());
+        (payload, used as u64)
+    };
+    let (i_c, proposal_bytes) = write(&mut c);
+    let i_s = server_kexinit(HYBRID, RSA);
+    let proposal = peer.seal.seal(&i_s);
+    c.feed(now, &proposal).unwrap();
+    let (init, method_bytes) = write(&mut c);
+    assert_eq!(init.len(), 5 + EK_LEN + 32);
+    assert_eq!(
+        (c.sent().packets, c.sent().bytes),
+        (4, 52 + 36 + proposal_bytes + method_bytes)
+    );
+    let (reply, mut next) = exchange(11, &i_c, &i_s, &init, Some(peer.session));
+    let reply = peer.seal.seal(&reply);
+    c.feed(now, &reply).unwrap();
+    assert_eq!(write(&mut c).0, [21]);
+    assert_eq!((c.sent().packets, c.sent().bytes), (0, 0));
+    assert_eq!(
+        (c.received().packets, c.received().bytes),
+        (3, 52 + (proposal.len() + reply.len()) as u64)
+    );
+    c.feed(now, &peer.seal.seal(&[21])).unwrap();
+    assert_eq!(c.step(now, &mut rng).unwrap(), ServiceStep::Rekeyed);
+    assert_eq!(c.session_id().as_bytes(), &next.session);
+    assert_eq!(c.host_identity().blob, rsa_host_key());
+    let wire = c.send(now, &[192, 2]).unwrap();
+    assert_eq!(next.open.open(&wire), (alloc::vec![192, 2], wire.len()));
+    c.feed(now, &next.seal.seal(&[193, 2])).unwrap();
+    assert_eq!(
+        c.step(now, &mut rng).unwrap(),
+        ServiceStep::Payload(alloc::vec![193, 2])
+    );
+    assert!(!c.is_rekeying());
+}
+
+#[test]
 fn hybrid_rekey_fails_closed_on_partial_entropy() {
     let (mut service, _) = establish(KexPolicy::RequireHybrid, HYBRID);
     service.request_rekey().unwrap();
