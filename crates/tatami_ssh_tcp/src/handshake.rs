@@ -736,6 +736,45 @@ enum ExchangeState {
     AwaitingReply(ClientEphemeral),
 }
 
+/// Replaced as a unit for each exchange. Neither active packet direction nor
+/// the first session identifier belongs to this temporary transcript.
+struct Exchange {
+    i_c: Vec<u8>,
+    i_s: Option<Vec<u8>>,
+    ephemeral: Option<ExchangeState>,
+    negotiated: Option<Negotiated>,
+    guess_discarded: bool,
+    keys: Option<KeySet>,
+}
+
+impl Exchange {
+    fn new(i_c: Vec<u8>, pending: PendingEphemeral) -> Self {
+        Self {
+            i_c,
+            i_s: None,
+            ephemeral: Some(ExchangeState::Proposed(pending)),
+            negotiated: None,
+            guess_discarded: false,
+            keys: None,
+        }
+    }
+
+    fn discard_guess(&mut self, number: u8) -> bool {
+        if !self.guess_discarded
+            && msg::is_kex_method_specific(number)
+            && self
+                .negotiated
+                .as_ref()
+                .is_some_and(|n| n.server_guess_wrong)
+        {
+            self.guess_discarded = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// The portable client handshake state machine.
 pub struct ClientHandshake {
     config: HandshakeConfig,
@@ -749,21 +788,18 @@ pub struct ClientHandshake {
     outcome: Option<HandshakeOutcome>,
     padding: PaddingSource,
 
-    i_c: Vec<u8>,
+    exchange: Exchange,
+    host_key_algorithms: HostKeyAlgorithms,
     client_kexinit: OwnedKexInit,
-    ephemeral: Option<ExchangeState>,
 
     prelude: Vec<Vec<u8>>,
     server_ident: Option<OwnedIdentification>,
     server_kexinit: Option<OwnedKexInit>,
-    i_s: Option<Vec<u8>>,
-    negotiated: Option<Negotiated>,
     strict: StrictKex,
     kexinit_was_first: Option<bool>,
     pre_kex_packets: usize,
     pre_kex_bytes: usize,
     skipped: Vec<SkippedMessage>,
-    guess_discarded: bool,
 
     host_key: Option<HostKeySummary>,
     identity: Option<HostIdentityOwned>,
@@ -772,7 +808,6 @@ pub struct ClientHandshake {
     provider: Option<Box<dyn SignatureProvider + Send>>,
     trust: Option<TrustDecision>,
     key_schedule: KeySchedule,
-    keys: Option<KeySet>,
     send_aead: Option<AeadDirection>,
     recv_aead: Option<AeadDirection>,
     newkeys_sent: bool,
@@ -876,20 +911,17 @@ impl ClientHandshake {
             pending_outcome: None,
             outcome: None,
             padding,
-            i_c,
+            exchange: Exchange::new(i_c, ephemeral),
+            host_key_algorithms,
             client_kexinit,
-            ephemeral: Some(ExchangeState::Proposed(ephemeral)),
             prelude: Vec::new(),
             server_ident: None,
             server_kexinit: None,
-            i_s: None,
-            negotiated: None,
             strict,
             kexinit_was_first: None,
             pre_kex_packets: 0,
             pre_kex_bytes: 0,
             skipped: Vec::new(),
-            guess_discarded: false,
             host_key: None,
             identity: None,
             signature_valid: None,
@@ -897,7 +929,6 @@ impl ClientHandshake {
             provider,
             trust: None,
             key_schedule: KeySchedule::default(),
-            keys: None,
             send_aead: None,
             recv_aead: None,
             newkeys_sent: false,
@@ -912,7 +943,7 @@ impl ClientHandshake {
         };
         // Identification first, then KEXINIT, in one output set.
         hs.out.extend_from_slice(&hs.client_line);
-        let i_c = hs.i_c.clone();
+        let i_c = hs.exchange.i_c.clone();
         if let Err(outcome) = hs.send_unprotected(&i_c) {
             hs.finish(outcome);
         }
@@ -983,30 +1014,38 @@ impl ClientHandshake {
         self.trust = Some(decision);
         match decision {
             TrustDecision::Untrusted { reason } => {
-                self.keys = None;
+                self.exchange.keys = None;
                 self.finish(HandshakeOutcome::HostNotTrusted { reason });
             }
             TrustDecision::Trusted { .. } => {
-                let mut payload = [0u8; NewKeys::LEN];
-                let n = NewKeys.encode(&mut payload).expect("one byte fits");
-                if let Err(outcome) = self.send_unprotected(&payload[..n]) {
+                if let Err(outcome) = self.send_newkeys() {
                     self.finish(outcome);
-                    return;
                 }
-                self.newkeys_sent = true;
-                // Our sending direction is protected from now on; the
-                // receiving direction switches only on the server NEWKEYS.
-                let keys = self
-                    .keys
-                    .as_ref()
-                    .expect("keys derived before trust decision");
-                self.send_aead = Some(AeadDirection::new(&keys.client_to_server));
-                if self.strict_active() {
-                    self.send_seq = 0;
-                }
-                self.phase = Phase::ServerNewKeys;
             }
         }
+    }
+
+    fn send_newkeys(&mut self) -> Result<(), HandshakeOutcome> {
+        let payload = [msg::NEWKEYS];
+        if self.initial_kex_done() {
+            self.send_protected(&payload)?;
+        } else {
+            self.send_unprotected(&payload)?;
+        }
+        self.newkeys_sent = true;
+        // Our sending direction is protected from now on; the
+        // receiving direction switches only on the server NEWKEYS.
+        let keys = self
+            .exchange
+            .keys
+            .as_ref()
+            .expect("keys derived before trust decision");
+        self.send_aead = Some(AeadDirection::new(&keys.client_to_server));
+        if self.strict_active() {
+            self.send_seq = 0;
+        }
+        self.phase = Phase::ServerNewKeys;
+        Ok(())
     }
 
     /// Advances the diagnostic, sending a protected `DISCONNECT` on success.
@@ -1095,11 +1134,11 @@ impl ClientHandshake {
                 client: self.client_kexinit.clone(),
                 server: self.server_kexinit.clone(),
             },
-            selected: self.negotiated.clone(),
+            selected: self.exchange.negotiated.clone(),
             strict_kex: self.strict,
             kexinit_was_first_packet: self.kexinit_was_first,
             skipped_messages: self.skipped.clone(),
-            server_guess_discarded: self.guess_discarded,
+            server_guess_discarded: self.exchange.guess_discarded,
             host_key: self.host_key.clone(),
             signature_valid: self.signature_valid,
             signature_error: self.signature_error.clone(),
@@ -1133,8 +1172,8 @@ impl ClientHandshake {
         // Discard any earlier output. Only an explicitly queued final notice may follow.
         self.out.clear();
         self.pending_outcome = None;
-        self.ephemeral = None;
-        self.keys = None;
+        self.exchange.ephemeral = None;
+        self.exchange.keys = None;
         self.send_aead = None;
         self.recv_aead = None;
         self.outcome = Some(outcome);
@@ -1287,20 +1326,8 @@ impl ClientHandshake {
     fn handle_kex_message(&mut self, number: u8, payload: &[u8]) -> Flow {
         let strict = self.strict_active();
         let awaiting_reply = self.phase == Phase::EcdhReply;
-        let guess_wrong = self
-            .negotiated
-            .as_ref()
-            .is_some_and(|n| n.server_guess_wrong);
         match number {
-            n if msg::is_kex_method_specific(n)
-                && awaiting_reply
-                && guess_wrong
-                && !self.guess_discarded =>
-            {
-                // RFC 4253 §7.1: the server's wrongly guessed first packet.
-                self.guess_discarded = true;
-                Flow::Continue
-            }
+            n if awaiting_reply && self.exchange.discard_guess(n) => Flow::Continue,
             msg::KEX_ECDH_REPLY if awaiting_reply => self.on_ecdh_reply(payload),
             msg::NEWKEYS if !awaiting_reply => self.on_server_newkeys(payload),
             msg::KEXINIT if strict => self.strict_violation(String::from(
@@ -1386,45 +1413,52 @@ impl ClientHandshake {
     }
 
     fn on_server_kexinit(&mut self, payload: &[u8]) -> Flow {
-        let was_first = self.pre_kex_packets == 1;
-        self.kexinit_was_first = Some(was_first);
-        let server = match KexInit::decode(payload) {
-            Ok(k) => k,
-            Err(error) => {
-                return self.fail(
-                    ProtocolViolation::Message {
-                        number: msg::KEXINIT,
-                        error,
-                    }
-                    .into(),
-                );
-            }
+        self.kexinit_was_first = Some(self.pre_kex_packets == 1);
+        let init = match self.accept_proposal(payload) {
+            Ok(init) => init,
+            Err(o) => return self.fail(o),
         };
-        self.server_kexinit = Some(server.to_owned());
-        self.i_s = Some(payload.to_vec());
-        let client = KexInit::decode(&self.i_c).expect("our own KEXINIT decodes");
-        let negotiated = match negotiate(&client, &server).and_then(|n| {
-            n.check_profile()?;
-            Ok(n)
-        }) {
-            Ok(n) => n,
-            Err(e) => {
-                // Record the markers even when negotiation fails.
-                self.strict = StrictKex::evaluate(&client, &server);
-                return self.fail(HandshakeOutcome::NegotiationFailed(e));
-            }
-        };
+        if let Err(o) = self.send_unprotected(&init) {
+            return self.fail(o);
+        }
+        self.phase = Phase::EcdhReply;
+        Flow::Continue
+    }
+
+    fn accept_proposal(&mut self, payload: &[u8]) -> Result<Vec<u8>, HandshakeOutcome> {
+        let server = KexInit::decode(payload).map_err(|error| ProtocolViolation::Message {
+            number: msg::KEXINIT,
+            error,
+        })?;
+        let client = KexInit::decode(&self.exchange.i_c).expect("our own KEXINIT decodes");
+        let initial = !self.initial_kex_done();
+        if initial {
+            self.server_kexinit = Some(server.to_owned());
+            // Record the markers even when initial negotiation fails. Later
+            // proposals cannot renegotiate strictness (even if marked).
+            self.strict = StrictKex::evaluate(&client, &server);
+        }
+        self.exchange.i_s = Some(payload.to_vec());
+        let negotiated = negotiate(&client, &server)
+            .and_then(|n| {
+                n.check_profile()?;
+                Ok(n)
+            })
+            .map_err(HandshakeOutcome::NegotiationFailed)?;
         let method = negotiated
             .kex_method()
             .expect("check_profile validated KEX");
-        self.strict = negotiated.strict_kex;
-        self.negotiated = Some(negotiated);
-        if self.strict_active() && !was_first {
-            return self
-                .strict_violation(String::from("KEXINIT was not the first packet received"));
+        self.exchange.negotiated = Some(negotiated);
+        if initial && self.strict_active() && self.kexinit_was_first != Some(true) {
+            return Err(HandshakeOutcome::StrictKexViolation {
+                detail: String::from("KEXINIT was not the first packet received"),
+            });
         }
-        let Some(ExchangeState::Proposed(pending)) = self.ephemeral.take() else {
-            return self.unexpected(msg::KEXINIT);
+        let Some(ExchangeState::Proposed(pending)) = self.exchange.ephemeral.take() else {
+            return Err(HandshakeOutcome::UnexpectedMessage {
+                number: msg::KEXINIT,
+                phase: self.phase,
+            });
         };
         // The negotiated method came from our own offer, never from a peer-chosen length.
         let ephemeral = pending.select(method).expect("seeded every advertised KEX");
@@ -1434,12 +1468,9 @@ impl ClientHandshake {
         }
         .encode(&mut buf)
         .expect("buffer sized for the local public share");
-        self.ephemeral = Some(ExchangeState::AwaitingReply(ephemeral));
-        if let Err(o) = self.send_unprotected(&buf[..n]) {
-            return self.fail(o);
-        }
-        self.phase = Phase::EcdhReply;
-        Flow::Continue
+        self.exchange.ephemeral = Some(ExchangeState::AwaitingReply(ephemeral));
+        buf.truncate(n);
+        Ok(buf)
     }
 
     fn fail_kex_reply(&mut self, outcome: HandshakeOutcome) -> Flow {
@@ -1459,28 +1490,26 @@ impl ClientHandshake {
     }
 
     fn on_ecdh_reply(&mut self, payload: &[u8]) -> Flow {
-        let reply = match KexEcdhReply::decode(payload) {
-            Ok(r) => r,
-            Err(error) => {
-                return self.fail_kex_reply(
-                    ProtocolViolation::Message {
-                        number: msg::KEX_ECDH_REPLY,
-                        error,
-                    }
-                    .into(),
-                );
+        match self.verify_reply(payload) {
+            Ok(identity) => {
+                self.identity = Some(identity);
+                self.phase = Phase::TrustDecision;
+                Flow::Continue
             }
-        };
-        let blob = match PublicKeyBlob::decode(reply.host_key_blob) {
-            Ok(b) => b,
-            Err(e) => {
-                return self.fail_kex_reply(ProtocolViolation::HostKey(KeyError::Blob(e)).into());
-            }
-        };
-        let host_key = match HostKey::from_blob(&blob) {
-            Ok(k) => k,
-            Err(e) => return self.fail_kex_reply(ProtocolViolation::HostKey(e).into()),
-        };
+            Err(o) => self.fail_kex_reply(o),
+        }
+    }
+
+    // The initial caller consults trust policy; the live caller instead
+    // compares this freshly verified blob to the original trusted identity.
+    fn verify_reply(&mut self, payload: &[u8]) -> Result<HostIdentityOwned, HandshakeOutcome> {
+        let reply = KexEcdhReply::decode(payload).map_err(|error| ProtocolViolation::Message {
+            number: msg::KEX_ECDH_REPLY,
+            error,
+        })?;
+        let blob = PublicKeyBlob::decode(reply.host_key_blob)
+            .map_err(|e| ProtocolViolation::HostKey(KeyError::Blob(e)))?;
+        let host_key = HostKey::from_blob(&blob).map_err(ProtocolViolation::HostKey)?;
         let identity = HostIdentity::from_blob(&blob);
         self.host_key = Some(HostKeySummary {
             algorithm: String::from_utf8_lossy(identity.algorithm).into_owned(),
@@ -1494,35 +1523,41 @@ impl ClientHandshake {
         };
         // `check_profile` accepted the selection, so it names a scheme.
         let Some(scheme) = self
+            .exchange
             .negotiated
             .as_ref()
             .and_then(Negotiated::host_key_scheme)
         else {
-            return self.unexpected(msg::KEX_ECDH_REPLY);
+            return Err(HandshakeOutcome::UnexpectedMessage {
+                number: msg::KEX_ECDH_REPLY,
+                phase: self.phase,
+            });
         };
         if host_key.key_type() != scheme.key_type() {
-            return self.fail_kex_reply(
-                ProtocolViolation::HostKey(KeyError::UnexpectedKeyType {
-                    expected: scheme.key_type().name(),
-                    found: blob.algorithm.to_vec(),
-                })
-                .into(),
-            );
+            return Err(ProtocolViolation::HostKey(KeyError::UnexpectedKeyType {
+                expected: scheme.key_type().name(),
+                found: blob.algorithm.to_vec(),
+            })
+            .into());
         }
 
-        let Some(ExchangeState::AwaitingReply(ephemeral)) = self.ephemeral.take() else {
-            return self.unexpected(msg::KEX_ECDH_REPLY);
+        let Some(ExchangeState::AwaitingReply(ephemeral)) = self.exchange.ephemeral.take() else {
+            return Err(HandshakeOutcome::UnexpectedMessage {
+                number: msg::KEX_ECDH_REPLY,
+                phase: self.phase,
+            });
         };
         let q_c = ephemeral.public().to_vec();
         let k = match ephemeral.agree(reply.server_ephemeral) {
             Ok(k) => k,
-            Err(e) => return self.fail_kex_reply(ProtocolViolation::Kex(e).into()),
+            Err(e) => return Err(ProtocolViolation::Kex(e).into()),
         };
         let v_s = self
             .server_ident
             .as_ref()
             .expect("identification precedes KEX");
         let i_s = self
+            .exchange
             .i_s
             .as_ref()
             .expect("server KEXINIT precedes the reply");
@@ -1530,7 +1565,7 @@ impl ClientHandshake {
             &ExchangeHashInputs {
                 v_c: self.client_identification_line(),
                 v_s: &v_s.line,
-                i_c: &self.i_c,
+                i_c: &self.exchange.i_c,
                 i_s,
                 k_s: reply.host_key_blob,
                 q_c: &q_c,
@@ -1553,34 +1588,19 @@ impl ClientHandshake {
         if let Err(detail) = verified {
             self.signature_valid = Some(false);
             self.signature_error = Some(detail);
-            return self.fail_kex_reply(HandshakeOutcome::SignatureInvalid);
+            return Err(HandshakeOutcome::SignatureInvalid);
         }
         self.signature_valid = Some(true);
 
         // Derive now so `K` can be dropped (zeroized) immediately.
-        self.keys = Some(self.key_schedule.derive(&k, &h));
+        self.exchange.keys = Some(self.key_schedule.derive(&k, &h));
         drop(k);
-        self.identity = Some(identity);
-        self.phase = Phase::TrustDecision;
-        Flow::Continue
+        Ok(identity)
     }
 
     fn on_server_newkeys(&mut self, payload: &[u8]) -> Flow {
-        if let Err(error) = NewKeys::decode(payload) {
-            return self.fail(
-                ProtocolViolation::Message {
-                    number: msg::NEWKEYS,
-                    error,
-                }
-                .into(),
-            );
-        }
-        self.newkeys_received = true;
-        let keys = self.keys.take().expect("keys derived before NEWKEYS");
-        self.recv_aead = Some(AeadDirection::new(&keys.server_to_client));
-        drop(keys);
-        if self.strict_active() {
-            self.recv_seq = 0;
+        if let Err(o) = self.receive_newkeys(payload) {
+            return self.fail(o);
         }
         self.phase = Phase::Service;
         self.ext_info = Some(ExtInfoSummary::default());
@@ -1594,6 +1614,24 @@ impl ClientHandshake {
             return self.fail(o);
         }
         Flow::Continue
+    }
+
+    fn receive_newkeys(&mut self, payload: &[u8]) -> Result<(), HandshakeOutcome> {
+        NewKeys::decode(payload).map_err(|error| ProtocolViolation::Message {
+            number: msg::NEWKEYS,
+            error,
+        })?;
+        self.newkeys_received = true;
+        let keys = self
+            .exchange
+            .keys
+            .take()
+            .expect("keys derived before NEWKEYS");
+        self.recv_aead = Some(AeadDirection::new(&keys.server_to_client));
+        if self.strict_active() {
+            self.recv_seq = 0;
+        }
+        Ok(())
     }
 
     fn step_protected(&mut self) -> Flow {
