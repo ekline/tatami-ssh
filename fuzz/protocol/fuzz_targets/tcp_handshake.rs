@@ -26,6 +26,9 @@
 //! `NEWKEYS`, protected messages, tamper location, trust decision, chunk
 //! schedule, then an optional policy byte (mod 3: 0/absent `ClassicalOnly`,
 //! 1 `PreferHybrid`, 2 `RequireHybrid`) and 32 ML-KEM encapsulation coins.
+//! One further byte adds a live replay on modelled acceptance: low two bits
+//! local/peer/crossed/local, bits 2-3 success/bad signature/bad NEWKEYS tag/
+//! bad service tag, bits 4-5 schedule/byte/all/schedule, bit 6 prefer hybrid.
 //! Interleaved messages include malformed bodies (exact
 //! `MessageError` modelled), empty payloads and an unframeable length;
 //! protected ones also a misaligned clear length.
@@ -93,7 +96,8 @@ use tatami_ssh_keys::trust::{
 use tatami_ssh_tcp::gcm::OpenError;
 use tatami_ssh_tcp::handshake::{
     ClientHandshake, HandshakeConfig, HandshakeInitError, HandshakeOutcome, HandshakeReport,
-    LimitKind, Phase, ProtocolViolation, SkippedMessage, Step,
+    LimitKind, Phase, ProtocolViolation, ServiceError, ServiceStep, ServiceTransport,
+    SkippedMessage, Step,
 };
 use tatami_ssh_tcp::ident::IdentError;
 use tatami_ssh_tcp::negotiate::{KexPolicy, Negotiated, StrictKex};
@@ -331,6 +335,7 @@ struct Scenario {
     tamper: Option<(usize, usize, u8)>,
     trust: TrustDecision,
     chunk: ChunkMode,
+    live: Option<u8>,
 }
 
 impl Scenario {
@@ -591,6 +596,7 @@ fn gen_scenario(data: &[u8]) -> Scenario {
         tamper,
         trust,
         chunk,
+        live: cur.take(1).first().copied(),
     }
 }
 
@@ -1555,6 +1561,10 @@ fn server_agreement(sc: &Scenario, share: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn run(sc: &Scenario, hybrid: bool) -> Run {
+    drive(sc, hybrid, None).expect("diagnostic run")
+}
+
+fn drive(sc: &Scenario, hybrid: bool, live: Option<u8>) -> Option<Run> {
     let config = HandshakeConfig {
         software_version: String::from(SOFTWARE),
         kex_policy: sc.kex_policy,
@@ -1773,6 +1783,31 @@ fn run(sc: &Scenario, hybrid: bool) -> Run {
                     packet[i] ^= xor;
                 }
                 wire.extend(packet);
+                if let Some(mode) = live
+                    && matches!(p, Prot::ServiceAccept(_))
+                {
+                    assert!(wire.len() <= d.hs.room());
+                    d.hs.feed(&wire);
+                    assert!(d.hs.step_until_service().is_none());
+                    let (_, used) = parse_unprotected(&d.output[line_end..]);
+                    let mut opener = Gcm::new(&c2s.key, &c2s.iv);
+                    let request = open_one(&mut opener, &d.output[line_end + used..]);
+                    assert_eq!(request, b"\x05\0\0\0\x0cssh-userauth");
+                    let transport = d.hs.into_service().expect("model predicted acceptance");
+                    let peer = LivePeer {
+                        transport,
+                        rng,
+                        opener,
+                        sealer,
+                        chunk: match (mode >> 4) & 3 {
+                            1 => ChunkMode::ByteAtATime,
+                            2 => ChunkMode::All,
+                            _ => sc.chunk.clone(),
+                        },
+                    };
+                    peer.exchange(sc, mode, h);
+                    return None;
+                }
             }
             d.feed(&wire);
         }
@@ -1813,7 +1848,7 @@ fn run(sc: &Scenario, hybrid: bool) -> Run {
     };
     d.output.extend(d.hs.take_output());
     let report = d.hs.report();
-    Run {
+    Some(Run {
         outcome,
         session_id: d.hs.session_id().map(|s| *s.as_bytes()),
         report,
@@ -1821,6 +1856,188 @@ fn run(sc: &Scenario, hybrid: bool) -> Run {
         h: h_out,
         k_s,
         c2s: c2s_keys,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// One additional protected exchange, only after modelled service acceptance.
+// ---------------------------------------------------------------------------
+
+fn open_one(opener: &mut Gcm, wire: &[u8]) -> Vec<u8> {
+    let (payload, used) = opener.open(wire).expect("authenticated client packet");
+    assert_eq!(used, wire.len());
+    payload
+}
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Sent(Vec<u8>),
+    Delivered(Vec<u8>),
+    Rekeyed,
+    Failed(HandshakeOutcome),
+}
+
+struct LivePeer {
+    transport: ServiceTransport,
+    rng: HarnessRng,
+    opener: Gcm,
+    sealer: Gcm,
+    chunk: ChunkMode,
+}
+
+impl LivePeer {
+    // Drain before each read. One step per input byte plus bounded output slack.
+    fn flight(&mut self, mut wire: &[u8]) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut sizes = self.chunk.desired();
+        for _ in 0..wire.len() + 16 {
+            match self.transport.step(&mut self.rng) {
+                Ok(ServiceStep::NeedInput) if wire.is_empty() => return events,
+                Ok(ServiceStep::NeedInput) => {
+                    let n = sizes
+                        .next()
+                        .unwrap()
+                        .min(self.transport.room())
+                        .min(wire.len());
+                    assert!(n > 0);
+                    self.transport.feed(&wire[..n]).unwrap();
+                    wire = &wire[n..];
+                }
+                Ok(ServiceStep::Write(bytes)) => {
+                    assert!(!bytes.is_empty());
+                    let mut rest = bytes.as_slice();
+                    while !rest.is_empty() {
+                        let (p, used) = self.opener.open(rest).expect("old-key client KEX packet");
+                        events.push(Event::Sent(p));
+                        rest = &rest[used..];
+                    }
+                }
+                Ok(ServiceStep::Payload(p)) => events.push(Event::Delivered(p)),
+                Ok(ServiceStep::Rekeyed) => events.push(Event::Rekeyed),
+                Err(ServiceError::Transport(outcome)) => {
+                    assert!(wire.is_empty(), "failed before complete corrupt packet");
+                    assert!(self.transport.step(&mut self.rng).is_err());
+                    assert!(self.transport.send(&[60]).is_err());
+                    assert!(self.transport.request_rekey().is_err());
+                    events.push(Event::Failed(outcome));
+                    return events;
+                }
+                Err(e) => panic!("unexpected service error: {e:?}"),
+            }
+        }
+        panic!("live transport failed to block");
+    }
+
+    fn exchange(mut self, sc: &Scenario, mode: u8, first: [u8; 32]) {
+        use Event::{Delivered, Failed, Rekeyed, Sent};
+        let start = mode & 3;
+        let fault = (mode >> 2) & 3;
+        let mut next = sc.clone();
+        next.server_secret[1] ^= 1;
+        next.encaps_seed[0] ^= 1;
+        next.server.cookie[0] ^= 1;
+        next.server.first_kex_packet_follows = false;
+        let hybrid = match sc.kex_policy {
+            KexPolicy::ClassicalOnly => false,
+            KexPolicy::RequireHybrid => true,
+            KexPolicy::PreferHybrid => mode & 64 != 0,
+        };
+        next.server.kex = vec![if hybrid { HYBRID } else { CLASSICAL }.to_vec()];
+        let i_s = next.server.payload();
+        assert_eq!(self.transport.session_id().as_bytes(), &first);
+        let before = self.transport.send(&[60, 1]).unwrap();
+        assert_eq!(open_one(&mut self.opener, &before), [60, 1]);
+        let inbound = self.sealer.seal(&[61, 1]);
+        assert_eq!(self.flight(&inbound), [Delivered(vec![61, 1])]);
+
+        let mut sent = Vec::new();
+        if start != 1 {
+            self.transport.request_rekey().unwrap();
+            self.transport.request_rekey().unwrap();
+            if start != 2 {
+                sent = self.flight(&[]);
+                assert_eq!(sent.len(), 1);
+                let in_flight = self.sealer.seal(&[61, 2]);
+                assert_eq!(self.flight(&in_flight), [Delivered(vec![61, 2])]);
+            }
+        }
+        // Seal in wire order: any in-flight payload consumes the earlier nonce.
+        let proposal = self.sealer.seal(&i_s);
+        if start == 2 {
+            // Cross proposals before polling the local request.
+            self.transport.feed(&proposal).unwrap();
+        }
+        sent.extend(self.flight(if start == 2 { &[] } else { &proposal }));
+        let [Sent(i_c), Sent(init)] = sent.as_slice() else {
+            panic!("expected proposal and method init: {sent:?}")
+        };
+        assert!(self.transport.is_rekeying());
+        let retry = [60, 3];
+        assert!(matches!(
+            self.transport.send(&retry),
+            Err(ServiceError::Busy)
+        ));
+        let cookie = i_c[1..17].try_into().unwrap();
+        assert_eq!(
+            *i_c,
+            Lists::tatami_client(cookie, sc.kex_policy, false, false).payload()
+        );
+        let q_c = client_share(init, hybrid);
+        let (q_s, encoded_k) = server_agreement(&next, q_c);
+        let host = SigningKey::from_bytes(&sc.host_seed);
+        let k_s = ed25519_key_blob(&host.verifying_key().to_bytes());
+        let h = crypto::exchange_hash(&HashInputs {
+            v_c: format!("SSH-2.0-{SOFTWARE}").as_bytes(),
+            v_s: &ident_line(sc).0,
+            i_c,
+            i_s: &i_s,
+            k_s: &k_s,
+            q_c,
+            q_s: &q_s,
+            encoded_k: &encoded_k,
+        });
+        assert_ne!(h, first);
+        let mut sig = host.sign(&h).to_bytes();
+        if fault == 1 {
+            sig[0] ^= 1;
+        }
+        let mut reply = vec![31];
+        reply.extend(string(&k_s));
+        reply.extend(string(&q_s));
+        reply.extend(string(&ed25519_sig_blob(&sig)));
+        let wire = self.sealer.seal(&reply);
+        if fault == 1 {
+            assert_eq!(
+                self.flight(&wire),
+                [Failed(HandshakeOutcome::SignatureInvalid)]
+            );
+            return;
+        }
+        assert_eq!(self.flight(&wire), [Sent(vec![21])]);
+        let (c2s, s2c) = crypto::derive_gcm(&encoded_k, &h, &first);
+        let mut cutover = self.sealer.seal(&[21]);
+        let split = 1 + usize::from(mode) % (cutover.len() - 1);
+        assert!(self.flight(&cutover[..split]).is_empty());
+        if fault != 2 {
+            cutover.extend(Gcm::new(&s2c.key, &s2c.iv).seal(&[61, 3]));
+        }
+        if fault >= 2 {
+            *cutover.last_mut().unwrap() ^= 1;
+        }
+        let events = self.flight(&cutover[split..]);
+        let bad_tag = Failed(HandshakeOutcome::TagMismatch);
+        match fault {
+            2 => assert_eq!(events, [bad_tag]),
+            3 => assert_eq!(events, [Rekeyed, bad_tag]),
+            _ => {
+                assert_eq!(events, [Rekeyed, Delivered(vec![61, 3])]);
+                assert!(!self.transport.is_rekeying());
+                assert_eq!(self.transport.session_id().as_bytes(), &first);
+                assert_eq!(self.transport.service(), b"ssh-userauth");
+                let wire = self.transport.send(&retry).unwrap();
+                assert_eq!(open_one(&mut Gcm::new(&c2s.key, &c2s.iv), &wire), retry);
+            }
+        }
     }
 }
 
@@ -2132,4 +2349,13 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(b.report, a.report, "chunking changed the report");
     assert_eq!(b.output, a.output, "chunking changed the client bytes");
     assert_eq!(b.session_id, a.session_id);
+
+    if let Some(mode) = sc.live
+        && m.service_accepted.is_some()
+    {
+        assert!(
+            drive(&sc, m.hybrid(), Some(mode)).is_none(),
+            "missed handoff"
+        );
+    }
 });

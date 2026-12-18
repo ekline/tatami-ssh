@@ -360,6 +360,14 @@ HANDSHAKE = {
     "protected_malformed_service_accept": hs_seed(0x01, server=STRICT_SERVER, prot=u8(1) + PROT_MAL_SERVICE_ACCEPT, seed=43),
     "protected_misaligned_length": hs_seed(0x01, server=STRICT_SERVER, prot=u8(2) + EXT_INFO_SIG_ALGS + PROT_BAD_LENGTH, seed=44),
 }
+# Optional live replay byte after the policy and encapsulation coins.
+for name, mode in [("local", 0x20), ("peer_hybrid", 0x51), ("crossed", 0x02),
+                   ("signature", 0x04), ("newkeys_tag", 0x29), ("service_tag", 0x6e)]:
+    HANDSHAKE["live_" + name] = hs_seed(
+        0x03 if name == "crossed" else 0x01, server=STRICT_SERVER, policy=1,
+        prot=u8(2) + EXT_INFO_SIG_ALGS + SERVICE_USERAUTH, sched=b"\x01\x07\x40",
+    ) + u8(mode)
+
 for name, data in HANDSHAKE.items():
     write("tcp_handshake", name, data)
 
