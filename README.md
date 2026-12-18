@@ -469,8 +469,12 @@ Ordinary `cargo test` never depends on nightly, cargo-fuzz or the corpora.
    SSHFP policy. The logical trust name stays separate (W-38).
 4. **First authenticated command:** `publickey` userauth, channel data and
    windows, stdout/stderr, `EOF`/`CLOSE` and exit status against OpenSSH,
-   then over QUIC; server privilege/process boundaries specified first. Git,
-   PTY, forwarding/SOCKS and SFTP v3 (W-25) follow.
+   then over QUIC; server privilege/process boundaries specified first.
+5. **[Git server and SSHFS interoperability](docs/architecture.md#git-server-and-sshfs-interoperability):**
+   test clone, fetch and push via non-PTY `exec`, and real SSHFS mounts via
+   SFTP v3 (W-25). Test OpenSSH as both client and server over TCP, and
+   Tatami peers over TCP and QUIC. PTY/shell and forwarding/SOCKS remain
+   separate milestones.
 
 Also deferred: encrypted host keys, signing agents/HSMs, `@cert-authority`
 and host certificates, implicit `~/.ssh` files and enrollment, and SSHFP/DNSSEC

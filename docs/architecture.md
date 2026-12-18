@@ -407,9 +407,13 @@ after user authentication, or in the proposed QUIC record layer.
    `exec`, data, window accounting (EID 3878), stdout/stderr, `EOF`/`CLOSE`
    and exit status against OpenSSH, then over QUIC, with server
    privilege/environment/process boundaries specified before Tatami starts
-   children. Git, PTY/`shell`, forwarding/SOCKS and SFTP v3 (W-25) follow.
-   Second cipher and `hmac-sha2-256` only with a specified negotiation path
-   (W-30 gap).
+   children.
+5. **[Git server and SSHFS interoperability](#git-server-and-sshfs-interoperability):**
+   Git hosting via authenticated non-PTY `exec` and SSHFS mounts via the
+   SFTP v3 subsystem (W-25).
+
+PTY/`shell` and forwarding/SOCKS remain separate milestones. A second cipher
+and `hmac-sha2-256` require a specified negotiation path (W-30 gap).
 
 Deferred host-identity work: encrypted host keys, signing agents/HSMs,
 `@cert-authority` and host certificates, implicit `~/.ssh` files and
@@ -421,6 +425,64 @@ abstraction. Interoperability evidence is the OpenSSH tests above (one
 implementation, client role only); the loopback fixtures in
 `tatami_ssh_tcp/tests`, `tatami_ssh_quic/tests` and `tatami_ssh/tests` are not SSH
 servers.
+
+### Git server and SSHFS interoperability
+
+These are planned acceptance tests, not current capabilities. Use unmodified
+Git and SSHFS with disposable repositories and directories. Run each workload
+in these configurations as the corresponding services become available:
+
+| SSH client | SSH server | What this proves |
+|---|---|---|
+| OpenSSH `ssh` | `tatamid` over TCP | Clients need no local Tatami installation. |
+| `tatami` | OpenSSH `sshd` over TCP | Tatami can act as the SSH command for existing tools and servers. |
+| `tatami` | `tatamid` over TCP, then QUIC | Compare application results with the same host identity, user and access policy. |
+
+Select `tatami` with Git's `GIT_SSH_COMMAND` and SSHFS's `-o ssh_command=…`.
+Test Git's automatic SSH variant detection (the `-G` probe) separately from
+`GIT_SSH_VARIANT=ssh`. Exercise the arguments each tool passes, including
+`-p` for non-default ports, Git's `-o SendEnv=GIT_PROTOCOL` and SSHFS's `-s`
+subsystem request. Keep diagnostics off the SSH client's stdout: Git and
+SFTP use it for protocol data. For QUIC runs, verify the transport actually
+used and fail on fallback to TCP.
+
+**Git hosting — after authenticated non-PTY `exec`.** Run the installed
+[Git server programs](https://git-scm.com/docs/gitprotocol-pack) against a
+bare repository. Clone and fetch via `git-upload-pack`, push via
+`git-receive-pack`, then verify the new ref and binary content in a fresh
+clone. Verify [protocol v2](https://git-scm.com/docs/gitprotocol-v2) for fetch
+when policy permits `GIT_PROTOCOL=version=2`, and successful fallback when
+omitted. Check stderr, EOF and nonzero exit status on failure.
+
+Transfer enough data to require repeated flow-control updates. Over TCP,
+verify SSH channel window adjustments and force a rekey mid-transfer. Over
+QUIC, exercise both stream and connection flow control.
+
+For restricted Git accounts, authorize the operation and repository before
+launching a server program. Test quoted paths containing spaces and reject
+malformed commands and paths outside the authorized set. Verify a read-only
+key can fetch but cannot push, access an unauthorized repository or start a
+shell. A push denied by SSH policy must leave all refs unchanged.
+
+**SSHFS — with the SFTP v3 subsystem (W-25).** On a FUSE-capable runner,
+mount a remote directory with [SSHFS](https://github.com/libfuse/sshfs).
+List and stat entries, create directories, read and write binary data at
+nonzero offsets, truncate, follow symlinks and remove entries. Check concurrent
+requests, permission errors and a read-only server policy. Unmount, verify
+contents on the server and remount to exclude cache-only success. Report
+missing FUSE access as a skip, never a mount pass.
+
+Test rename to a new name separately from replacement of an existing file.
+Record whether replacement uses `posix-rename@openssh.com` or a workaround;
+remove-then-rename is not atomic. For `fsync`, check whether SSHFS sends
+`fsync@openssh.com` rather than inferring remote synchronization from a
+successful local call.
+
+Keep a mount active across TCP rekey and, once supported, QUIC path
+migration. Verify an open file remains usable on the same session without
+automatic reconnect. Test actual connection loss separately, including
+bounded failure and cleanup. A normal SSHFS mount exercises an SFTP session;
+it does not validate the separate stream-per-file experiment.
 
 ## Toolchain and publishing
 
