@@ -2,7 +2,7 @@ use super::*;
 
 /// One action for the owner of an established service. After handling any
 /// action, step again before reading the socket.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum ServiceStep {
     /// More bytes are needed; read at most [`ServiceTransport::room`].
     NeedInput,
@@ -12,6 +12,18 @@ pub enum ServiceStep {
     Payload(Vec<u8>),
     /// Both directions now use fresh keys. Pending service sends may resume.
     Rekeyed,
+}
+
+// Upper-layer data can include user credentials. Never log packet contents.
+impl fmt::Debug for ServiceStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NeedInput => f.write_str("NeedInput"),
+            Self::Write(bytes) => write!(f, "Write({} bytes)", bytes.len()),
+            Self::Payload(bytes) => write!(f, "Payload({} bytes)", bytes.len()),
+            Self::Rekeyed => f.write_str("Rekeyed"),
+        }
+    }
 }
 
 /// Errors after handoff. Only [`Self::Busy`] is recoverable.
@@ -248,6 +260,22 @@ impl ClientHandshake {
             let number = message_number(&p)?;
             let malformed =
                 |error| HandshakeOutcome::from(ProtocolViolation::Message { number, error });
+            // A wrong guess occupies the very next packet (RFC 4253 §7.1).
+            // Never defer the discard to a later, legitimate method reply.
+            if self.phase == Phase::EcdhReply
+                && self.exchange.wrong_guess_pending()
+                && number != msg::DISCONNECT
+            {
+                if !msg::is_kex_method_specific(number) {
+                    return Err(HandshakeOutcome::UnexpectedMessage {
+                        number,
+                        phase: self.phase,
+                    }
+                    .into());
+                }
+                self.exchange.guess_discarded = true;
+                continue;
+            }
             match number {
                 // The initial strict-KEX message restrictions do not apply here.
                 msg::IGNORE => {
@@ -280,7 +308,7 @@ impl ClientHandshake {
                     self.send_protected(&init)?;
                     self.phase = Phase::EcdhReply;
                 }
-                n if self.phase == Phase::EcdhReply && self.exchange.discard_guess(n) => {}
+
                 msg::KEX_ECDH_REPLY if self.phase == Phase::EcdhReply => {
                     let verified = self.verify_reply(&p)?;
                     if verified.blob != self.identity.as_ref().expect("trusted at handoff").blob {

@@ -760,19 +760,12 @@ impl Exchange {
         }
     }
 
-    fn discard_guess(&mut self, number: u8) -> bool {
-        if !self.guess_discarded
-            && msg::is_kex_method_specific(number)
+    fn wrong_guess_pending(&self) -> bool {
+        !self.guess_discarded
             && self
                 .negotiated
                 .as_ref()
                 .is_some_and(|n| n.server_guess_wrong)
-        {
-            self.guess_discarded = true;
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -1339,7 +1332,13 @@ impl ClientHandshake {
         let strict = self.strict_active();
         let awaiting_reply = self.phase == Phase::EcdhReply;
         match number {
-            n if awaiting_reply && self.exchange.discard_guess(n) => Flow::Continue,
+            n if awaiting_reply
+                && msg::is_kex_method_specific(n)
+                && self.exchange.wrong_guess_pending() =>
+            {
+                self.exchange.guess_discarded = true;
+                Flow::Continue
+            }
             msg::KEX_ECDH_REPLY if awaiting_reply => self.on_ecdh_reply(payload),
             msg::NEWKEYS if !awaiting_reply => self.on_server_newkeys(payload),
             msg::KEXINIT if strict => self.strict_violation(String::from(
@@ -1523,11 +1522,13 @@ impl ClientHandshake {
             .map_err(|e| ProtocolViolation::HostKey(KeyError::Blob(e)))?;
         let host_key = HostKey::from_blob(&blob).map_err(ProtocolViolation::HostKey)?;
         let identity = HostIdentity::from_blob(&blob);
-        self.host_key = Some(HostKeySummary {
-            algorithm: String::from_utf8_lossy(identity.algorithm).into_owned(),
-            fingerprint: identity.sha256,
-            blob_len: identity.blob.len(),
-        });
+        if !self.initial_kex_done() {
+            self.host_key = Some(HostKeySummary {
+                algorithm: String::from_utf8_lossy(identity.algorithm).into_owned(),
+                fingerprint: identity.sha256,
+                blob_len: identity.blob.len(),
+            });
+        }
         let identity = HostIdentityOwned {
             algorithm: String::from_utf8_lossy(identity.algorithm).into_owned(),
             blob: identity.blob.to_vec(),
@@ -1560,10 +1561,9 @@ impl ClientHandshake {
             });
         };
         let q_c = ephemeral.public().to_vec();
-        let k = match ephemeral.agree(reply.server_ephemeral) {
-            Ok(k) => k,
-            Err(e) => return Err(ProtocolViolation::Kex(e).into()),
-        };
+        let k = ephemeral
+            .agree(reply.server_ephemeral)
+            .map_err(ProtocolViolation::Kex)?;
         let v_s = self
             .server_ident
             .as_ref()

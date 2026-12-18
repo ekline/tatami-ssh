@@ -161,8 +161,10 @@ impl Live {
     fn busy(&mut self) {
         assert!(self.client.is_rekeying());
         let seq = self.client.state.send_seq;
-        assert!(matches!(self.client.send(RETRY), Err(ServiceError::Busy)));
+        let sent = self.client.state.protected_sent;
+        assert_eq!(self.client.send(RETRY), Err(ServiceError::Busy));
         assert_eq!(self.client.state.send_seq, seq);
+        assert_eq!(self.client.state.protected_sent, sent);
     }
 
     fn start(&mut self, start: Start, i_s: &[u8], round: u8, seed: &[u8; 32]) -> (Vec<u8>, Keys) {
@@ -241,6 +243,7 @@ fn repeated_rekeys_keep_the_first_session_and_switch_each_direction_once() {
             live.feed(&reply);
             assert_eq!(live.writes(1)[0], [21]);
             live.busy();
+            live.client.request_rekey().unwrap(); // coalesce even after local NEWKEYS
             let before_newkeys = recv + if matches!(start, Start::Local) { 4 } else { 2 };
             let after_send = if strict_kex { 0 } else { send + 3 };
             assert_eq!(live.client.state.send_seq, after_send);
@@ -322,9 +325,46 @@ fn duplicate_proposal_early_newkeys_and_service_are_not_guessed_method_packets()
             let mut live = Live::new(strict(), 64);
             live.start(Start::Peer, &proposal, 1, &HOST);
             live.feed(invalid);
-            assert!(matches!(live.failed(), ServiceError::Transport(_)));
+            assert_eq!(
+                live.failed(),
+                ServiceError::Transport(HandshakeOutcome::UnexpectedMessage {
+                    number: invalid[0],
+                    phase: Phase::EcdhReply,
+                })
+            );
         }
     }
+}
+
+#[test]
+fn wrong_guess_cannot_be_deferred_past_an_ignore() {
+    let mut live = Live::new(strict(), 64);
+    live.start(Start::Peer, &guess().i_s, 1, &HOST);
+    live.feed(&[msg::IGNORE, 0, 0, 0, 0]);
+    assert_eq!(
+        live.failed(),
+        ServiceError::Transport(HandshakeOutcome::UnexpectedMessage {
+            number: msg::IGNORE,
+            phase: Phase::EcdhReply,
+        })
+    );
+}
+
+#[test]
+fn service_sends_cannot_inject_transport_messages() {
+    for number in [msg::KEXINIT, msg::NEWKEYS, msg::KEX_ECDH_INIT] {
+        let mut live = Live::new(plain(), 64);
+        let error = ServiceError::Transport(HandshakeOutcome::UnexpectedMessage {
+            number,
+            phase: Phase::Established,
+        });
+        assert_eq!(live.client.send(&[number]), Err(error.clone()));
+        assert_eq!(live.failed(), error);
+    }
+    assert_eq!(
+        alloc::format!("{:?}", ServiceStep::Payload(RETRY.to_vec())),
+        "Payload(2 bytes)"
+    );
 }
 
 #[test]
@@ -355,7 +395,12 @@ fn bad_newkeys_tag_and_stale_ciphertext_never_release_service_data() {
 fn exhausted_entropy_is_terminal_for_either_initiator() {
     for local in [false, true] {
         let mut live = Live::new(plain(), 64);
-        live.rng = QueueRng::new(&[]);
+        // Local request runs out after the cookie, peer request before it.
+        live.rng = if local {
+            QueueRng::new(&[&[1; 16]])
+        } else {
+            QueueRng::new(&[])
+        };
         if local {
             live.client.request_rekey().unwrap();
         } else {
@@ -429,6 +474,79 @@ fn public_driver_resumes_the_unsent_suffix_or_drops_both_halves() {
 }
 
 #[test]
+fn interrupted_read_then_eof_or_timeout_drops_the_partial_exchange() {
+    extern crate std;
+    use std::io::{self, ErrorKind, Read};
+
+    struct Reader(Option<ErrorKind>, usize);
+    impl Read for Reader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.1 += 1;
+            match self.1 {
+                1 => Err(ErrorKind::Interrupted.into()),
+                2 => {
+                    buf[0] = 0;
+                    Ok(1)
+                }
+                3 => self.0.map_or(Ok(0), |kind| Err(kind.into())),
+                _ => panic!("read after terminal I/O"),
+            }
+        }
+    }
+    fn drive(mut live: Live, mut stream: Reader) -> io::Result<()> {
+        live.client.request_rekey().unwrap();
+        live.writes(1);
+        let mut buf = [0; 16];
+        loop {
+            assert_eq!(live.step(), ServiceStep::NeedInput);
+            let room = live.client.room().min(buf.len());
+            match stream.read(&mut buf[..room]) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => live.client.feed(&buf[..n]).unwrap(),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    for failure in [None, Some(ErrorKind::TimedOut)] {
+        let err = drive(Live::new(plain(), 64), Reader(failure, 0)).unwrap_err();
+        assert_eq!(err.kind(), failure.unwrap_or(ErrorKind::UnexpectedEof));
+    }
+}
+
+#[test]
+fn strict_reset_does_not_replenish_the_send_budget_or_reopen_extensions() {
+    for outbound in [true, false] {
+        let mut live = Live::new(strict(), 6);
+        let (reply, next) = live.start(Start::Peer, &plain().i_s, 1, &HOST);
+        live.feed(&reply);
+        live.writes(1);
+        live.feed(&[21]);
+        assert_eq!(live.step(), ServiceStep::Rekeyed);
+        live.keys = next;
+        if outbound {
+            live.send(RETRY);
+            live.send(RETRY);
+            assert_eq!(
+                live.client.send(RETRY),
+                Err(ServiceError::Transport(HandshakeOutcome::Limit(
+                    LimitKind::ProtectedPackets { limit: 6 }
+                )))
+            );
+        } else {
+            live.feed(&ext_info_payload());
+            assert_eq!(
+                live.failed(),
+                ServiceError::Transport(HandshakeOutcome::UnexpectedMessage {
+                    number: msg::EXT_INFO,
+                    phase: Phase::Established,
+                })
+            );
+        }
+    }
+}
+
+#[test]
 fn packet_caps_cover_internal_writes_and_survive_strict_resets() {
     for outbound in [false, true] {
         let mut live = Live::new(strict(), 5);
@@ -436,14 +554,20 @@ fn packet_caps_cover_internal_writes_and_survive_strict_resets() {
             live.send(RETRY);
             live.send(RETRY);
         }
-        let (reply, _) = live.start(Start::Peer, &plain().i_s, 1, &HOST);
+        let (reply, next) = live.start(Start::Peer, &plain().i_s, 1, &HOST);
         live.feed(&reply);
         if !outbound {
             assert_eq!(live.writes(1)[0], [21]);
             live.feed(&[21]);
             assert!(matches!(live.step(), ServiceStep::Rekeyed));
+            live.keys = next;
+            // SERVICE_REQUEST plus three KEX packets leave one outbound slot.
+            live.send(RETRY);
+            assert_eq!(live.client.state.send_seq, 1);
             // Invalid tag: the exhausted receive budget must win before AEAD.
-            live.feed(RETRY);
+            let mut bad = live.keys.s2c.seal(RETRY);
+            *bad.last_mut().unwrap() ^= 1;
+            live.client.feed(&bad).unwrap();
         }
         assert!(matches!(
             live.failed(),

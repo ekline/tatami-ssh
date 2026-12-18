@@ -1,9 +1,8 @@
 //! Conventional SSH transport binding over TCP.
 //!
 //! This package owns ordinary SSH transport behaviour: identification string
-//! exchange, binary packet framing and (eventually) protection, key
-//! exchange, service negotiation and rekeying, plus the TCP runtime driver
-//! that composes the shared auth and connection engines. TCP mode is genuine
+//! exchange, binary packet framing and protection, key exchange, service
+//! negotiation, rekeying and TCP runtime adapters. TCP mode is genuine
 //! SSH and targets interoperability with unmodified clients and servers.
 //!
 //! It does not own QUIC bootstrap, TLS exporters, stream mapping or any
@@ -31,8 +30,9 @@
 //! (also RSA/SHA-2 and ECDSA P-256 with the corresponding key features and
 //! provider), `aes128-gcm@openssh.com` in both directions, `none`
 //! compression, strict KEX and `EXT_INFO` receive. Library callers may keep
-//! the protected connection after `SERVICE_ACCEPT` for `ssh-userauth`;
-//! user authentication, re-exchange and channel data are **not** implemented.
+//! the protected connection after `SERVICE_ACCEPT` for `ssh-userauth` and
+//! drive local or peer-initiated rekey via `handshake::ServiceTransport`.
+//! Automatic rekey triggers, user authentication and channel data are not implemented.
 //!
 //! # Portability
 //!

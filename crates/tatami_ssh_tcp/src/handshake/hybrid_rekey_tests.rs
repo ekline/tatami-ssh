@@ -151,10 +151,8 @@ fn write(service: &mut ServiceTransport, rng: &mut QueueRng, peer: &mut Peer) ->
 fn traffic(service: &mut ServiceTransport, peer: &mut Peer, round: u8) {
     assert_eq!(service.session_id().as_bytes(), &peer.session);
     assert_eq!(service.host_identity().blob, rsa_host_key());
-    assert_eq!(
-        peer.open.open(&service.send(&[192, round]).unwrap()).0,
-        [192, round]
-    );
+    let wire = service.send(&[192, round]).unwrap();
+    assert_eq!(peer.open.open(&wire), (alloc::vec![192, round], wire.len()));
     service.feed(&peer.seal.seal(&[193, round])).unwrap();
     assert!(
         matches!(service.step(&mut QueueRng::new(&[])), Ok(ServiceStep::Payload(p)) if p == [193, round])
@@ -165,7 +163,7 @@ fn traffic(service: &mut ServiceTransport, peer: &mut Peer, round: u8) {
 fn classical_to_hybrid_then_fresh_hybrid_with_retained_rsa_provider() {
     let (mut service, mut peer) = establish(KexPolicy::PreferHybrid, CLASSICAL);
     traffic(&mut service, &mut peer, 1);
-    for round in [11, 21, 31] {
+    for round in [11, 21, 31, 41] {
         let mut rng = QueueRng::new(&[
             &[round; 16],
             &[round + 1; 32],
@@ -174,13 +172,18 @@ fn classical_to_hybrid_then_fresh_hybrid_with_retained_rsa_provider() {
         ]);
         service.request_rekey().unwrap();
         let i_c = write(&mut service, &mut rng, &mut peer);
-        let i_s = server_kexinit(HYBRID, RSA);
+        assert!(i_c[17..].starts_with(&string(b"mlkem768x25519-sha256,curve25519-sha256")));
+        let method = if round == 31 { CLASSICAL } else { HYBRID };
+        let i_s = server_kexinit(method, RSA);
         service.feed(&peer.seal.seal(&i_s)).unwrap();
         let init = write(&mut service, &mut rng, &mut peer);
         assert_eq!(rng.remaining(), 0);
-        assert_eq!(init.len(), 5 + EK_LEN + 32);
+        assert_eq!(
+            init.len(),
+            5 + 32 + if method == HYBRID { EK_LEN } else { 0 }
+        );
         let (mut reply, next) = exchange(round, &i_c, &i_s, &init, Some(peer.session));
-        if round == 31 {
+        if round == 41 {
             // A retained identity is not a substitute for a fresh RSA verification.
             *reply.last_mut().unwrap() ^= 1;
             service.feed(&peer.seal.seal(&reply)).unwrap();
@@ -198,6 +201,16 @@ fn classical_to_hybrid_then_fresh_hybrid_with_retained_rsa_provider() {
         peer = next;
         traffic(&mut service, &mut peer, round);
     }
+}
+
+#[test]
+fn hybrid_rekey_fails_closed_on_partial_entropy() {
+    let (mut service, _) = establish(KexPolicy::RequireHybrid, HYBRID);
+    service.request_rekey().unwrap();
+    // Cookie and d are available, but not the second ML-KEM seed.
+    let mut rng = QueueRng::new(&[&[9; 48]]);
+    assert_eq!(service.step(&mut rng), Err(ServiceError::Entropy));
+    assert_eq!(service.step(&mut client_rng()), Err(ServiceError::Entropy));
 }
 
 #[test]

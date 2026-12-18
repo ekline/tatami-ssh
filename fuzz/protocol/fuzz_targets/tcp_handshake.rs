@@ -1916,9 +1916,11 @@ impl LivePeer {
                 Ok(ServiceStep::Rekeyed) => events.push(Event::Rekeyed),
                 Err(ServiceError::Transport(outcome)) => {
                     assert!(wire.is_empty(), "failed before complete corrupt packet");
-                    assert!(self.transport.step(&mut self.rng).is_err());
-                    assert!(self.transport.send(&[60]).is_err());
-                    assert!(self.transport.request_rekey().is_err());
+                    let error = ServiceError::Transport(outcome.clone());
+                    assert_eq!(self.transport.step(&mut self.rng), Err(error.clone()));
+                    assert_eq!(self.transport.send(&[60]), Err(error.clone()));
+                    assert_eq!(self.transport.feed(&[]), Err(error.clone()));
+                    assert_eq!(self.transport.request_rekey(), Err(error));
                     events.push(Event::Failed(outcome));
                     return events;
                 }
@@ -1950,6 +1952,8 @@ impl LivePeer {
         let inbound = self.sealer.seal(&[61, 1]);
         assert_eq!(self.flight(&inbound), [Delivered(vec![61, 1])]);
 
+        let mut cookie = [0; 16];
+        self.rng.clone().fill_bytes(&mut cookie);
         let mut sent = Vec::new();
         if start != 1 {
             self.transport.request_rekey().unwrap();
@@ -1977,7 +1981,6 @@ impl LivePeer {
             self.transport.send(&retry),
             Err(ServiceError::Busy)
         ));
-        let cookie = i_c[1..17].try_into().unwrap();
         assert_eq!(
             *i_c,
             Lists::tatami_client(cookie, sc.kex_policy, false, false).payload()
