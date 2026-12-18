@@ -100,6 +100,16 @@ RFC 10042's other two methods and SNTRUP are outside this profile. See the
 [specification inventory](specification-inventory.md#5-crypto-profile-status)
 and [provider review](crypto-provider-audit.md#tcp-hybrid-kex-w-45).
 
+## W-46 — TCP rekey host continuity (round 7A)
+
+After service handoff, require both the exact SSH public-key blob trusted at
+initial KEX and a fresh valid signature over the new exchange hash under the
+negotiated scheme before sending `NEWKEYS`. A fingerprint is not a substitute.
+[RFC 4253 §9](https://www.rfc-editor.org/rfc/rfc4253.html#section-9) permits
+key changes; Tatami deliberately binds one connection to one host key.
+Even a listed rotation key requires a new connection and trust decision.
+This [live library path](tcp-rekey.md) does not change W-33's diagnostic.
+
 ## Package naming (2026-09-27)
 
 All Cargo packages and Rust crate identifiers use the `tatami_ssh` prefix.

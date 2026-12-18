@@ -22,8 +22,10 @@ decisions. Protocol design state lives in
 ## Status
 
 Round 6 established shared server identity over SSH/TCP and QUIC/TLS. The
-[staged hybrid KEX profile](docs/decisions.md#w-45--hybrid-tcp-client-kex-2026-12-05)
-changes only the TCP client's initial key exchange. Neither diagnostic logs in a user or runs a command.
+TCP client library now supports [live rekey after `SERVICE_ACCEPT`](docs/tcp-rekey.md#driving-the-handed-off-service)
+with classical or hybrid KEX. Either peer can initiate; crossed requests start
+one exchange. The first session ID, trusted host key and service stay fixed.
+The default cap remains 64 protected packets per direction across all exchanges.
 
 - **`tatami probe`** — connects to an SSH server, sends a client
   identification, and reports the server's identification and its initial
@@ -62,7 +64,7 @@ show a peer advertising `zlib`; reporting is not negotiation
 The [architecture guide](docs/architecture.md) describes the portable wire
 codecs, key and trust policies, channel-opening engine, and host adapters.
 
-Not implemented: user authentication, rekeying, a TCP SSH server handshake,
+Not implemented: user authentication, automatic rekey triggers, a TCP SSH server handshake,
 writing or enrolling `known_hosts` (or reading `~/.ssh` implicitly),
 `@cert-authority` and host certificates, encrypted host keys, any SSH cipher
 other than `aes128-gcm@openssh.com`, live channels and data flow (only the
@@ -453,10 +455,9 @@ Ordinary `cargo test` never depends on nightly, cargo-fuzz or the corpora.
 
 ## Next milestones
 
-1. **[TCP rekeying](docs/tcp-rekey.md):** the library now hands off the verified
-   connection at `SERVICE_ACCEPT` (`tatami_ssh_tcp::io::handshake::establish_service`);
-   the CLI still disconnects. Next: client- and server-initiated rekey on the
-   protected connection, directional key rollover, and byte/time limits.
+1. **[TCP rekey scheduling](docs/tcp-rekey.md) (7B):** add per-key accounting,
+   automatic byte, packet and time triggers, and driver deadlines. In 7A the
+   caller owns I/O and deadlines; the CLI still disconnects.
 2. **QUIC mapping proposal, then implementation:** identification placement,
    control-stream bootstrap, bounded record framing, exporter binding and
    userauth inputs, channel/stream association (one channel per

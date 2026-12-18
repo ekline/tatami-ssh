@@ -1,6 +1,6 @@
 # Workspace architecture
 
-Status: round 6, with a subsequent TCP client KEX update (W-45). Open
+Status: round 7A (live TCP client rekey). Open
 protocol choices are tracked in `tatami-ssh-design-state-checkpoint.md`.
 
 All eight workspace libraries declare `no_std`; host adapters opt into `std`.
@@ -135,7 +135,7 @@ locally; CI installs it and requires the step.
 | `crates/tatami_ssh_tcp/src/negotiate.rs` (`kex`) | Client proposal; RFC 4253 §7.1 negotiation; strict-KEX spelling pairing; `first_kex_packet_follows`; AEAD-implies-no-MAC rule (W-30) (round 4) |
 | `crates/tatami_ssh_tcp/src/{transcript,hybrid}.rs` (`kex`) | X25519 and ML-KEM-768/X25519 client agreement, method-specific `K` encoding, exchange hash `H`, session ID and RFC 4253 §7.2 key derivation |
 | `crates/tatami_ssh_tcp/src/gcm.rs` (`kex`) | `aes128-gcm@openssh.com` seal/open (RFC 5647: length as AAD, 64-bit invocation counter, never reset) (round 4) |
-| `crates/tatami_ssh_tcp/src/handshake.rs` (`kex`) | Portable `ClientHandshake` state machine and `HandshakeReport`; scripted fixture server for tests (round 4) |
+| `crates/tatami_ssh_tcp/src/handshake.rs` (`kex`) | Portable `ClientHandshake`, `HandshakeReport` and live `ServiceTransport`; scripted peer fixtures |
 | `crates/tatami_ssh_tcp/src/io/handshake.rs` (`std`+`kex`) | Blocking driver with connect + overall deadlines and OS entropy (round 4) |
 | `crates/tatami_ssh_tcp/tests/openssh_handshake.rs` | Loopback OpenSSH interop; `TATAMI_REQUIRE_OPENSSH=1` requires the tools, `TATAMI_REQUIRE_OPENSSH_HYBRID=1` also requires `sshd` to accept the hybrid method |
 | `crates/tatami_ssh_quic/src/diag/{mod,identity,tls,server,client,inmem,udp}.rs` (`quinn-backend`) | QUIC/TLS diagnostic handshake observer: sans-I/O `ServerCore`/`ClientCore`, recording `ResolvesServerCert`, pinned certificate and RFC 7250 raw-public-key verifiers, rcgen test identities, in-memory pair for tests, UDP adapter (round 4); `HostKeyIdentity` and `SshHostKeyVerifier` for SSH host keys as raw public keys (round 5, W-40) |
@@ -310,6 +310,16 @@ drives it over a blocking socket with connect and overall deadlines and OS
 entropy. See the [OpenSSH fixture](../README.md#running-the-tcp-handshake)
 for interop.
 
+**Live TCP client (`kex`, 7A).** Unlike `run_handshake`, `establish_service`
+returns the stream and `handshake::ServiceTransport` at service acceptance.
+Its [sans-I/O loop](tcp-rekey.md#driving-the-handed-off-service) handles local,
+peer and crossed proposals without repeating identification or service setup.
+Each exchange uses fresh entropy and the retained signature provider. Local
+policy requires the original trusted host-key blob and a new valid signature.
+The first session ID and strictness persist; each direction switches keys at
+its own protected `NEWKEYS`. The default 64-packet budget per direction spans
+all keys, including rekey traffic.
+
 **Keys (round 4).** `tatami_ssh_keys` owns the algorithm-agnostic public-key
 and signature blob codecs (key-format name and signature-algorithm name are
 separate fields, as RFC 8332 requires; `HostKey::from_blob` and
@@ -386,10 +396,9 @@ for key-size/import limits and the [verified gates](../README.md#checks).
 All slices retain W-44: no SSH transport compression, including at rekey,
 after user authentication, or in the proposed QUIC record layer.
 
-1. **TCP rekeying:** the [service handoff](tcp-rekey.md) now preserves the
-   verified TCP stream, packet state and first session identifier for a caller.
-   Implement rekey from either endpoint, strict-KEX key rollover and byte/time
-   limits. The `EXT_INFO`-before-`USERAUTH_SUCCESS` opportunity still needs userauth.
+1. **[TCP rekey scheduling](tcp-rekey.md) (7B):** add per-key accounting,
+   automatic byte, packet and time triggers, and driver deadlines.
+   The `EXT_INFO`-before-`USERAUTH_SUCCESS` opportunity still needs userauth.
 2. **QUIC mapping proposal and implementation:** identification placement,
    control-stream bootstrap, bounded record framing, exporter binding and
    userauth inputs, channel/stream association (one channel per

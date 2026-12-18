@@ -1,36 +1,53 @@
 # TCP rekey: scope and acceptance criteria
 
-**Status:** service handoff implemented; on-wire rekey not yet implemented. The library can continue using the verified TCP connection after `SERVICE_ACCEPT`. The CLI diagnostic still disconnects. RFC 10042 hybrid KEX changes only the initial TCP client exchange. A two-exchange key-schedule test is not a second exchange on the wire.
+**Round 7A:** the TCP client library supports repeated key exchange on the same protected stream after `ssh-userauth` acceptance. Either endpoint can initiate; crossed proposals complete one exchange. `tatami handshake` and `run_handshake` remain short diagnostics: they disconnect at acceptance and report `RekeyNotSupported` for a pre-handoff rekey request. Service acceptance is not login.
+
+## Driving the handed-off service
+
+1. **Service handoff.** `tatami_ssh_tcp::io::handshake::establish_service` (`std,kex`) returns the connected `TcpStream` with its original timeouts and a non-cloneable `ServiceTransport`. With portable `kex`, drive `ClientHandshake::step_until_service` until `None`, then call `into_service`. Both paths retain unread input.
+2. **Live rekey.** Call `request_rekey()` for a local start; duplicate requests coalesce. For peer initiation just keep stepping. `step(&mut dyn CryptoRngCore)` draws fresh entropy only when an exchange starts. It replaces `receive()` because peer `KEXINIT` can require a write **before another read**.
+
+Rust example with caller-supplied I/O helpers. The driver owns both stream and transport. `read_nonempty_until` reads at most the given count and errors on EOF; `write_all_until` advances through the unsent suffix on short writes. Both enforce the same absolute deadline on every I/O attempt. Propagating an error drops both objects.
+
+```rust
+use tatami_ssh_tcp::handshake::ServiceStep;
+
+transport.request_rekey()?; // omit for a peer-initiated exchange
+loop {
+    check_deadline(deadline)?;
+    match transport.step(rng)? {
+        ServiceStep::Write(bytes) => write_all_until(&mut stream, &bytes, deadline)?,
+        ServiceStep::NeedInput => {
+            let bytes = read_nonempty_until(&mut stream, transport.room(), deadline)?;
+            transport.feed(&bytes)?;
+        }
+        ServiceStep::Payload(bytes) => deliver(bytes)?,
+        ServiceStep::Rekeyed => notify_rekeyed(),
+    }
+}
+```
+
+Step again after every event, including `Rekeyed`: the next packet may already be buffered. `send(&[u8])` takes a service payload including its message number, never KEX packets. Write the returned `Vec<u8>` in order, exactly once; never reseal. While `is_rekeying()` is true, keep new sends pending. `ServiceError::Busy` consumes neither payload nor packet budget; retry after `Rekeyed`. `disconnect()` consumes the transport and returns the final packet to write.
+
+`step`, `request_rekey`, `send`, `feed` and `disconnect` use `ServiceError`. Only `Busy` is recoverable. On `Entropy`, `HostKeyChanged`, `Transport(HandshakeOutcome)`, EOF, timeout or unrecoverable I/O error, discard transport and stream together. Never retry with stale keys.
 
 ## Keep the connection, replace the traffic keys
 
-[RFC 4253 §§7–9](https://www.rfc-editor.org/rfc/rfc4253.html#section-9) distinguishes three lifetimes:
+- **Connection.** Keep the original identification strings, first exchange hash as session ID, accepted service, extension state and initial strict-KEX decision. Do not repeat banners, service negotiation, initial markers or the first `EXT_INFO` opportunity. Later peer markers cannot change strictness.
+- **Trust.** Before local `NEWKEYS`, require a fresh signature verified by the retained provider under the negotiated scheme and the exact original trusted SSH public-key blob, not a fingerprint. [RFC 4253 §9](https://www.rfc-editor.org/rfc/rfc4253.html#section-9) permits key changes; **Tatami local policy (W-46)** requires a new connection even for a listed rotation key.
+- **Exchange.** Preserve `PreferHybrid`, `RequireHybrid` or `ClassicalOnly`; never retry a failure with a downgrade. Generate a fresh cookie, X25519 scalar and, for hybrid, ML-KEM-768 key material independently of padding. Hash the exact new proposals and fresh shares. Use the new `K` (hybrid SSH `string`, classical `mpint`) and `H` with the first session ID for derivation. Compression stays `none` (W-44).
+- **Ordering.** Deliver in-flight service messages once, in order, until peer `KEXINIT`, even after local `KEXINIT`. Then enforce [RFC 4253 §7.1](https://www.rfc-editor.org/rfc/rfc4253.html#section-7.1), including discarding one wrong guess. A second peer proposal during the exchange is fatal.
+- **Direction.** Protect KEX packets through `NEWKEYS` with the active AES-128-GCM keys. Switch outbound after sealing local `NEWKEYS`, inbound after authenticating and consuming peer `NEWKEYS`. Only [strict KEX](https://datatracker.ietf.org/doc/html/draft-ietf-sshm-strict-kex-03#section-3) resets that direction's SSH sequence number. Each new GCM counter starts from its new IV, never reset under an old key.
 
-| Lifetime | What Tatami must retain or replace |
-|---|---|
-| Connection | Retain the original identification strings, logical trust name/policy, first exchange hash as the session ID, initial strict-KEX decision, service and (eventually) authenticated user and open channels. Do not exchange banners or request the service a second time. |
-| Key exchange | Either endpoint sends `KEXINIT`. If proposals cross, finish **one** exchange, not two. Use a fresh cookie and fresh X25519 ephemeral; hybrid also needs a fresh ML-KEM-768 key pair. Verify the signature on the new exchange hash using the negotiated scheme. Derive fresh keys and IVs from the new shared secret and hash **and the original session ID**. Compression stays `none` (W-44). |
-| Packet direction | Send `NEWKEYS` under the old sending key; only later packets use the new sending key. Authenticate and consume the peer's `NEWKEYS` under the old receiving key before switching that direction. With strict KEX, reset that direction's SSH sequence number after each `NEWKEYS`; otherwise continue it. The AES-GCM invocation counter starts from the newly derived IV, not the SSH sequence number. |
+## Limits and evidence
 
-RFC 4253 permits the server to change host keys at re-exchange; it does not give an unknown key any trust. **Proposed first profile:** require the same SSH public-key blob as the initial exchange as well as a valid new signature. A second key listed for rotation may be used on a new connection. This is a deliberately narrower local policy, not a requirement on other SSH implementations.
+`max_protected_packets` remains **connection-wide, default 64 per direction**, including service negotiation and rekey packets. Neither key changes nor sequence resets replenish it. Exhaustion, bad tags, invalid signatures and phase errors are terminal.
 
-## Implementation order
+**Step 3 (7B):** add per-key directional byte and packet accounting, monotonic time triggers and driver scheduling with completion deadlines. Use injectable thresholds (RFC 4253 §9 recommends 1 GB or 1 hour) and reserve enough old-key capacity to finish KEX safely.
 
-1. **Done: separate the diagnostic's exit from the transport.** `tatami_ssh_tcp::io::handshake::establish_service` (`std,kex`) returns the connected `TcpStream` with its original I/O timeouts and a non-cloneable `ServiceTransport`. The portable path (`kex`) drives `ClientHandshake::step_until_service` until it returns `None`, then calls `into_service`. Both paths require the normal signature, trust and service-name checks. The transport retains its original session ID, accepted host identity, extension information, ciphers, counters, padding state and unread input. `run_handshake` and the CLI retain the diagnostic exit.
-2. **Drive a second exchange through the protected packet path.** Reuse the KEX codecs, negotiation, signature provider and trust checks; do not construct another `ClientHandshake` (it sends a banner and starts unprotected). Honor the connection's KEX policy: `RequireHybrid` must not fall back. Inject fresh entropy per exchange: never reuse the initial ML-KEM seeds (`d`, `z`) or X25519 scalar, and never draw KEX material from the packet-padding generator. Omit initial-only extension markers; do not renegotiate strictness or reopen the first `EXT_INFO` opportunity. Pause new service sends during KEX. Process messages already in flight in order as required by RFC 4253 §7.1; bound any buffering. Fail closed on a bad signature, key mismatch, malformed/out-of-phase packet, or timeout.
-3. **Schedule and bound rekey.** Track bytes and packets per direction under each key and elapsed monotonic time in the driver. Start with the RFC 4253 §9 recommendation (1 GB or 1 hour), with test-injectable limits. Trigger early enough to finish KEX under the old keys; never cross the cipher's hard usage limit or wrap a nonce. Suppress duplicate local triggers while KEX is pending and retain a deadline for completion. Do not turn an SSH sequence reset into a GCM nonce reset under an old key.
+**Scripted peer criteria:** independently derive keys and check ciphertext both ways before and after local, peer, crossed and repeated exchanges. Split old-key `NEWKEYS` and coalesce its tail with new-key data. Check strict/non-strict sequence state explicitly, stale-key rejection, method changes, trust failures and backpressure.
 
-### Driving the handed-off service
-
-The caller owns service deadlines and I/O. Call `receive()` before reading the socket: one read may have delivered `SERVICE_ACCEPT` and the next protected packet. On `Ok(None)`, read at most `room()` bytes and `feed()` them; on EOF, stop. `send(payload)` accepts an upper-layer SSH payload including its message number and returns a sealed packet. Write those exact bytes once, in order; never reseal after a short write. `disconnect()` consumes the transport and returns its final packet to write. Drop the transport and stream together on terminal I/O or protocol errors. No raw keys, shell, or userauth implementation are exposed.
-
-Until rekey exists this is a bounded single-key transport: `max_protected_packets` (64 by default) counts protected traffic from `NEWKEYS`, per direction, including service negotiation. A peer `KEXINIT` is terminal, not passed up as service data. Deterministic tests in `handshake.rs` exercise a complete and a partial packet coalesced with acceptance, both cipher directions, and failure on a bad tag. `service_handoff_leaves_the_verified_socket_open` proves OpenSSH can decrypt a caller-initiated disconnect on the original socket, not that a user logged in.
-
-## Evidence before calling rekey supported
-
-- Use the existing deterministic peer for client initiation, server initiation and crossed proposals. Send a protected service payload on either side of the change. Check a fragmented old-key `NEWKEYS` followed in the **same read** by a new-key packet; check both directions independently and with strict KEX off. Never accept an old-key packet after that direction switches. See [strict KEX §§3.1–3.3](https://www.ietf.org/archive/id/draft-ietf-sshm-strict-kex-03.html#section-3.3) (Internet-Draft).
-- Test that rekey uses the new method's encoding of `K` (SSH `string` for hybrid, `mpint` for classical) and the **first** `H` as session ID, including a method change when policy permits. Check fresh traffic keys, failed trust/signature, in-flight service messages, byte/time triggers and timeout without progress. Local limits must be testable without moving a gigabyte or waiting an hour. Extend the existing handshake fuzz model when wire behavior changes; there is no need for a new target for the KDF.
-- **OpenSSH interop belongs after login.** OpenSSH portable 10.2p1's [`ssh_packet_need_rekeying`](https://github.com/openssh/openssh-portable/blob/V_10_2_P1/packet.c) skips automatic rekey before authentication. A tiny `RekeyLimit` on today's pre-auth fixture is not a valid server-initiated rekey test. Once `publickey` and `exec` exist, force each initiator separately, confirm a second KEX in the server log and verify command output and exit status across the boundary. Report fixture evidence separately from OpenSSH interop.
+**OpenSSH:** initial handshake and handoff interoperability do not prove rekey. OpenSSH 10.2p1's [`ssh_packet_need_rekeying`](https://github.com/openssh/openssh-portable/blob/V_10_2_P1/packet.c) skips automatic rekey before authentication, even with a small `RekeyLimit`. After public-key login and `exec` exist, force each initiator separately and check server logs, command bytes and exit status across the change.
 
 ## What this unlocks for QUIC and services
 
