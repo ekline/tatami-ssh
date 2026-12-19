@@ -387,7 +387,7 @@ The guiding principle is to preserve observable SSH behavior while avoiding redu
 
 This does not imply that SSH channel-window parameters can simply be discarded. Parameters such as maximum packet size and initial channel configuration may retain protocol significance even when QUIC supplies the underlying flow control.
 
-The exact mapping is therefore deferred to the flow-control section.
+The exact mapping is therefore deferred to the flow-control section. Section 7.4 treats QUIC stream counts separately from byte credit and SSH channel admission.
 
 ### 6.6. Stream termination
 
@@ -452,7 +452,7 @@ This separation is intentional. It permits interoperability testing against conv
 
 ## 7. Connection Bootstrap
 
-**Provisional, Round 8A.1.** This section summarizes the [experimental profile under review](quic-bootstrap.md), not implemented behaviour. The diagnostic in Appendix A exchanges no SSH records.
+**Provisional, Round 8A.3.** This section summarizes the [experimental profile under review](quic-bootstrap.md), not implemented behaviour. The diagnostic in Appendix A exchanges no SSH records.
 
 ### 7.1. Transport prerequisites
 
@@ -462,7 +462,7 @@ Negotiate `RawPublicKey` via TLS `server_certificate_type` without X.509 fallbac
 
 ### 7.2. Control stream and records
 
-The client makes bidirectional stream 0 visible by writing its identification. No type prefix is needed. Both directions stay open for the session; unexpected termination ends it. The server should initially allow at least one client-initiated bidirectional stream.
+The client makes bidirectional stream 0 visible by writing its identification. No type prefix is needed. Both directions stay open for the session; unexpected termination ends it. For this experimental profile, the server SHOULD initially permit the client to initiate exactly one bidirectional stream. The client MUST reserve stream 0 for control traffic for the lifetime of the connection. The client SHOULD initially grant no server-initiated bidirectional streams. Both endpoints SHOULD initially grant no unidirectional streams. The server can reply on stream 0 without opening a stream. A server starting at zero MUST grant the first slot without waiting for identification.
 
 Each endpoint SHOULD grant its peer at least 4,096 octets of initial flow-control credit on the control stream and at least that much initial connection-level credit.
 
@@ -483,6 +483,14 @@ After verifying client Finished, the server validates `V_C` and promptly sends `
 Process each direction in order, not by read boundaries or inferred peer timing. Keep a bounded suffix under backpressure; apply no authentication effects before handoff. Discard pending data and close on malformed or out-of-phase records when processed, or on timeout (proposed application error `0x01`). The base grammar admits no other bootstrap messages.
 
 Implementation stops at binding inputs ready pending Round 8B (§5.3). A separate SSH host proof for agent use is a review question, not a record in this grammar. Channel opening, window mapping and cross-stream ordering remain open.
+
+### 7.4. Stream limits and user authentication
+
+For the proposed later channel profile, the server SHOULD defer additional bidirectional stream credit until SSH user authentication succeeds. Acceptance of the authentication service, a failed method and partial success are not successful authentication ([RFC 4252 §5.1](https://www.rfc-editor.org/rfc/rfc4252.html#section-5.1)).
+
+After success the server SHOULD promptly grant sufficient credit for operations permitted by local policy. It MUST NOT wait for `STREAMS_BLOCKED` before granting credit needed for progress. QUIC `MAX_STREAMS` and `SSH_MSG_USERAUTH_SUCCESS` can arrive in either order ([RFC 9000 §19.11](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.11)).
+
+The client MUST NOT initiate a channel stream until it has processed `SSH_MSG_USERAUTH_SUCCESS` and has sufficient QUIC stream credit. Neither condition implies the other. Stream credit does not authorize a channel or an operation on it. Each endpoint MUST enforce SSH admission policy independently.
 
 ## Appendix A. Implementation Status and Evidence (2026-09-20, updated 2026-09-26)
 

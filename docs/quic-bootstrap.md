@@ -1,6 +1,6 @@
 # SSH over QUIC: connection bootstrap
 
-**Round 8A.2 · experimental proposal under review.** This is a candidate wire profile, not an accepted specification, registered protocol or implementation claim. It takes one fresh QUIC connection through acceptance of `ssh-userauth`, **not** user authentication. The binding construction is a prerequisite for completing that path, not a value this proposal invents.
+**Round 8A.3 · experimental proposal under review.** This is a candidate wire profile, not an accepted specification, registered protocol or implementation claim. It takes one fresh QUIC connection through acceptance of `ssh-userauth`, **not** user authentication. The binding construction is a prerequisite for completing that path, not a value this proposal invents.
 
 **Evidence today.** The [QUIC handshake observer](quic-observer-readiness.md) demonstrates QUIC v1, TLS 1.3, ALPN negotiation, raw server keys, shared SSH trust decisions and availability of the regular TLS exporter. It opens no application stream and sends no SSH bytes. Its example ALPN `tatami-diag/0`, UDP 4433 default and discarded exporter probe do not bootstrap SSH. The [workspace decisions](decisions.md) on identification (W-12), identity (W-36–W-43) and compression (W-44) remain in force. Everything below about the new wire profile is proposed.
 
@@ -26,6 +26,18 @@ As soon as credit permits, the client opens stream 0 and **writes its identifica
 | Explicitly typed streams | Flexible creation order and room for new stream roles | Needs a bounded prefix parser, duplicate/unknown-type rules and admission limits before the role is known. Still an option for later non-control streams. |
 | Two unidirectional control streams | Both peers can send immediately and independently | Needs a slot and send credit in each direction, two recognition rules and paired failure handling. A bidirectional stream already has independent byte order per direction. |
 
+### Recommended initial stream counts
+
+| Advertiser | Parameter | Recommended value | Peer may initiate |
+|---|---|---:|---|
+| Server | `initial_max_streams_bidi` | 1 | Client control stream 0 only |
+| Client | `initial_max_streams_bidi` | 0 | No server-initiated bidirectional streams |
+| Both | `initial_max_streams_uni` | 0 | No unidirectional streams |
+
+These are recommendations, not peer conformance checks. The server replies on stream 0 without opening a stream. If the server starts at zero, it must grant the first bidirectional slot with `MAX_STREAMS` without waiting for `V_C`. A larger grant does not permit additional SSH streams before full user authentication. Bound pre-authentication memory, stream state and pending work independently of peer grants.
+
+A local open blocked for lack of credit is not a connection error. A peer exceeding the advertised QUIC stream count causes a transport `STREAM_LIMIT_ERROR`. Within granted credit, using a wrong stream during bootstrap is instead an SSH profile violation: close as in §4. See [RFC 9000 §4.6](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.6), [§21.8](https://www.rfc-editor.org/rfc/rfc9000.html#section-21.8) and [RFC 9308 §4.5](https://www.rfc-editor.org/rfc/rfc9308.html#section-4.5).
+
 ### Recommended startup credit
 
 The base exchange needs at most **257 + 21 = 278 stream octets per direction**: `4 + 253` for identification and `4 + 1 + 4 + 12` for the service message. Recommend **at least 4,096 octets** of initial control-stream and connection-level credit in each direction to leave room for future bootstrap messages without an intervening update. This is not a peer minimum, permission to send additional records or a change to the separate 65,536-octet control payload ceiling.
@@ -34,12 +46,12 @@ The precedent is HTTP/3's recommendation of at least 1,024 octets per unidirecti
 
 | Advertiser | Transport parameter | Suggested initial grant |
 |---|---|---:|
-| Server | `initial_max_streams_bidi` | ≥ 1 |
+
 | Server | `initial_max_stream_data_bidi_remote` (client opens) | ≥ 4,096 |
 | Client | `initial_max_stream_data_bidi_local` (client opens) | ≥ 4,096 |
 | Both | `initial_max_data` | ≥ 4,096 |
 
-`local` and `remote` are relative to the **advertiser**, not the sender of the bytes. The client's bidirectional stream-count grant limits server-created streams, not server replies on stream 0. No unidirectional slot is needed. Smaller or zero initial grants are valid. The server must allow stream 0 initially or send `MAX_STREAMS` for bidirectional streams without waiting for `V_C`. Both sides must grant stream and connection credit initially or via `MAX_STREAM_DATA` and `MAX_DATA` without first requiring the bytes they block. In particular, if the server grants zero initial stream data, the client needs a way to make stream 0 visible without payload (e.g. an empty STREAM frame without FIN) before the server can raise its limit. Do not assume an ordinary stream API exposes that option; prefer positive initial credit. Consume incrementally and replenish credit even for a partial header or body; waiting for a complete record can deadlock a small window. Bound transport and application buffers, keep driving credit updates and enforce the absolute deadline in §4 even while waiting to open stream 0. See [RFC 9308 §4.4](https://www.rfc-editor.org/rfc/rfc9308.html#section-4.4).
+`local` and `remote` are relative to the **advertiser**, not the sender of the bytes. Smaller or zero initial byte grants are valid. Both sides must grant stream and connection credit initially or via `MAX_STREAM_DATA` and `MAX_DATA` without first requiring the bytes they block. In particular, if the server grants zero initial stream data, the client needs a way to make stream 0 visible without payload (e.g. an empty STREAM frame without FIN) before the server can raise its limit. Do not assume an ordinary stream API exposes that option; prefer positive initial credit. Consume incrementally and replenish credit even for a partial header or body; waiting for a complete record can deadlock a small window. Bound transport and application buffers, keep driving credit updates and enforce the absolute deadline in §4 even while waiting to open stream 0. See [RFC 9308 §4.4](https://www.rfc-editor.org/rfc/rfc9308.html#section-4.4).
 
 Later budget an extra client bidirectional slot for control in addition to channel concurrency. A dedicated stream does not reserve connection credit. Later scheduling must keep control traffic moving even when channels stall. See [RFC 9000 §§2–4](https://www.rfc-editor.org/rfc/rfc9000.html#section-2) and [§18.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2).
 
@@ -168,6 +180,32 @@ A separately specified proof record could follow `V_S` and precede `SERVICE_ACCE
 **Later test, not evidence of compatibility:** use a stock OpenSSH `ssh-agent` and a disposable destination-restricted key. Check actual authorization of a userauth signing request, not just a successful session-bind response. Expect signing for a valid proof and allowed destination; require refusal or safe local failure for a mismatched host or session, a denied destination, or unavailable proof. Test forwarded agent chains and host-bound userauth separately.
 
 ## 6. Beyond service acceptance
+
+### Stream limits and user authentication
+
+**Proposal for the later channel profile.** Bootstrap ends at service acceptance. The implementation stop at binding inputs ready pending Round 8B remains unchanged.
+
+The server should defer additional client bidirectional slots until **full** authentication. Neither `SERVICE_ACCEPT`, a failed method nor partial multi-factor success triggers the grant ([RFC 4252 §5.1](https://www.rfc-editor.org/rfc/rfc4252.html#section-5.1)). On success, promptly grant enough slots for operations allowed by policy. Never wait for `STREAMS_BLOCKED` to grant credit needed for progress. The server can queue QUIC `MAX_STREAMS` (bidirectional frame type `0x12`, not an SSH message) alongside `SSH_MSG_USERAUTH_SUCCESS`. Either can arrive first. No extra acknowledgement is required, but waiting for the other condition can still add latency.
+
+The client must **both** process `SSH_MSG_USERAUTH_SUCCESS` **and** have a free bidirectional slot before initiating a channel stream. Neither implies the other. Stream counts govern opening streams; byte credit governs sending bytes. Neither authorizes a channel or an operation such as running a shell. Each endpoint must separately enforce SSH admission policy and bound pending opens.
+
+**Counting example.** With only stream 0 ever opened, ten client channel slots require a cumulative limit of **11**, not a delta of 10. Client bidirectional IDs are 0, 4, 8, …, 40. Reserve the control slot when sizing concurrency: a limit kept at 1 leaves no client channel stream. After one channel stream fully retires, raising the limit to 12 permits ID 44. Closing never recycles an ID. The effective wire limit cannot decrease; tighter policy can restrict admissions and future grants, not revoke credit already advertised. See [RFC 9000 §2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-2.1) and [§19.11](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.11).
+
+The client may grant server-initiated slots when enabling remote forwarding or other approved features. Cancellation cannot recall that credit. Ordering opens relative to authorization and cancellation remains unresolved, as do OPEN placement and SSH-window mapping.
+
+### Planned tests for the later profile
+
+| Case | Expected local action |
+|---|---|
+| Credit before success | Client records credit but waits for authenticated success before opening. |
+| Success before credit | Client waits for a slot; server grants proactively without a blocked notification. |
+| Partial authentication | Server withholds additional slots; client continues authentication on stream 0. |
+| Excess initial credit | Accept the grant, not extra bootstrap streams. Close on a wrong stream under §4. |
+| Zero initial slots | Server grants the first slot without waiting for identification; client opens stream 0 within the deadline. |
+| Replenishment | After a channel retires, grant the next cumulative slot if policy permits; keep stream 0 open. |
+| Channel denied despite credit | Enforce SSH refusal; do not start the requested operation. |
+
+### Other open mapping questions
 
 - Keep stream 0 available for global requests and ordered replies ([RFC 4254 §4](https://www.rfc-editor.org/rfc/rfc4254.html#section-4)). Future capabilities need explicit advertisement, timing and downgrade rules: [RFC 8308 §2](https://www.rfc-editor.org/rfc/rfc8308.html#section-2) relies on SSH KEX milestones absent here. Do not insert unsolicited `EXT_INFO` into this sequence.
 - A later channel profile could reuse the envelope around ordinary SSH channel messages on one bidirectional stream per channel. QUIC stream IDs are not SSH channel numbers; opening a stream does not grant permission. **Open:** where OPEN and its replies travel, association and admission, channel record limits, SSH windows versus QUIC credit, EOF/close semantics and ordering across streams. In particular, control-stream reply order alone cannot settle dependencies with a channel on another stream.

@@ -8,6 +8,16 @@ This is the current design and implementation handoff. The historical checkpoint
 
 ## 0. Implementation status — through round 7B
 
+**[Round 8A.3 — stream counts](quic-bootstrap.md#stream-limits-and-user-authentication) — proposal only.**
+Recommend one client-initiated bidirectional slot for control stream 0,
+no server-initiated slots and no unidirectional slots initially. A zero-start
+server must grant stream 0 without waiting for identification. In the later
+channel profile, grant additional slots promptly on full authentication,
+not service acceptance or partial success. Client channel streams require
+both processed `SSH_MSG_USERAUTH_SUCCESS` and stream credit; byte credit
+and SSH admission are separate. Draft 00 §7.4 does not extend bootstrap
+or lift the Round 8B implementation gate.
+
 **[Round 8A.2 — initial credit](quic-bootstrap.md#recommended-startup-credit) — proposal only.**
 The base exchange uses at most 278 octets per direction (257 + 21).
 Tatami recommends at least 4,096 octets of initial control-stream and
