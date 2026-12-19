@@ -267,13 +267,30 @@ pub fn raw_handshake(
     handshake_timeout: Duration,
     max_steps: usize,
 ) -> Result<RawHandshake, ConfigError> {
+    let transport = transport_config(handshake_timeout)?;
+    drive_raw(
+        (client_crypto, transport.clone()),
+        (server_crypto, transport),
+        server_name,
+        max_steps,
+        |_, _| true,
+    )
+}
+
+// Returning false from `connected` keeps both endpoints and the datagrams in
+// flight alive for another pump step, within the original virtual-time budget.
+fn drive_raw(
+    (client_crypto, client_transport): (Arc<QuicClientConfig>, Arc<quinn_proto::TransportConfig>),
+    (server_crypto, server_transport): (Arc<QuicServerConfig>, Arc<quinn_proto::TransportConfig>),
+    server_name: &str,
+    max_steps: usize,
+    mut connected: impl FnMut(&mut Connection, &mut Connection) -> bool,
+) -> Result<RawHandshake, ConfigError> {
     let s_addr: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 4433));
     let c_addr: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 50_000));
     let mut now = Instant::now();
-    let transport = transport_config(handshake_timeout)?;
-
     let mut sc = quinn_proto::ServerConfig::with_crypto(server_crypto);
-    sc.transport_config(transport.clone());
+    sc.transport_config(server_transport);
     let mut server = RawSide {
         endpoint: Endpoint::new(endpoint_config(), Some(Arc::new(sc)), false, None),
         conn: None,
@@ -283,7 +300,7 @@ pub fn raw_handshake(
     };
 
     let mut cc = quinn_proto::ClientConfig::new(client_crypto);
-    cc.transport_config(transport);
+    cc.transport_config(client_transport);
     cc.version(QUIC_VERSION_1);
     let mut client_endpoint = Endpoint::new(endpoint_config(), None, false, None);
     let (ch, conn) = client_endpoint
@@ -302,7 +319,21 @@ pub fn raw_handshake(
     let mut datagrams = 0;
     client.drive(now, &mut to_server);
     for _ in 0..max_steps {
-        if client.done() && (server.done() || (client.lost.is_some() && server.conn.is_none())) {
+        if client.connected && server.connected {
+            if client.lost.is_some()
+                || server.lost.is_some()
+                || connected(
+                    &mut client.conn.as_mut().unwrap().1,
+                    &mut server.conn.as_mut().unwrap().1,
+                )
+            {
+                break;
+            }
+            client.drive(now, &mut to_server);
+            server.drive(now, &mut to_client);
+        } else if client.done()
+            && (server.done() || (client.lost.is_some() && server.conn.is_none()))
+        {
             break;
         }
         if to_server.is_empty() && to_client.is_empty() {
@@ -411,10 +442,10 @@ pub fn run_client_into_blackhole(
     let mut out = Vec::new();
     let mut client = ClientCore::new(config, now, &mut out)?;
     for _ in 0..max_steps {
-        out.clear();
         if client.is_finished() {
             break;
         }
+        out.clear();
         now = match client.next_timeout() {
             Some(t) if t > now => t,
             _ => now + Duration::from_millis(1),
@@ -425,4 +456,172 @@ pub fn run_client_into_blackhole(
         client.finish(now, None),
         now.saturating_duration_since(start),
     ))
+}
+
+#[cfg(test)]
+mod stream_credit {
+    use super::*;
+    use crate::diag::identity::TestIdentity;
+    use crate::diag::tls::{
+        ClientTrust, ServerIdentityMode, client_crypto, hello_slot, server_crypto,
+    };
+    use quinn_proto::{Dir, ReadError, StreamId, VarInt};
+
+    fn write(conn: &mut Connection, id: StreamId, marker: u8) {
+        assert_eq!(conn.send_stream(id).write(&[marker]).unwrap(), 1);
+    }
+
+    // None expects FIN; a blocked read means the pump must run again.
+    fn received(conn: &mut Connection, id: StreamId, expected: Option<u8>) -> bool {
+        let mut stream = conn.recv_stream(id);
+        let mut chunks = stream.read(true).unwrap();
+        let result = chunks.next(1);
+        let _ = chunks.finalize();
+        match result {
+            Err(ReadError::Blocked) => false,
+            Ok(chunk) => {
+                assert_eq!(chunk.map(|c| c.bytes[0]), expected);
+                true
+            }
+            Err(e) => panic!("{id}: {e:?}"),
+        }
+    }
+
+    #[derive(Debug)]
+    enum Step {
+        Open,
+        Request,
+        Reply,
+        Grant,
+        Markers,
+        Finish,
+        Replenish,
+        Done,
+    }
+
+    #[test]
+    fn raise_and_replenish_while_stream_zero_stays_open() {
+        let identity = TestIdentity::generate_ed25519(&["localhost".to_string()]).unwrap();
+        let alpn = [b"stream-credit-test/0".to_vec()];
+        let client = client_crypto(
+            &ClientTrust::PinnedCertificateSha256(identity.certificate_sha256_fingerprint()),
+            &alpn,
+        )
+        .unwrap();
+        let server = server_crypto(
+            &identity.into(),
+            &alpn,
+            hello_slot(),
+            ServerIdentityMode::Certificate,
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(5);
+        let client_config = transport_config(timeout).unwrap();
+        let mut server_config = transport_config(timeout).unwrap();
+        Arc::get_mut(&mut server_config)
+            .unwrap()
+            .max_concurrent_bidi_streams(1u32.into());
+
+        let zero = StreamId::from(VarInt::from_u32(0));
+        let four = StreamId::from(VarInt::from_u32(4));
+        let mut step = Step::Open;
+        let mut accepted = false;
+        let (mut got_zero, mut got_four) = (false, false);
+        let (mut client_fin, mut server_fin) = (false, false);
+        let result = drive_raw(
+            (client, client_config),
+            (server, server_config),
+            "localhost",
+            1_000,
+            |c, s| {
+                assert!(!c.is_closed() && !s.is_closed());
+                step = match step {
+                    Step::Open => {
+                        assert_eq!(c.streams().open(Dir::Bi), Some(zero));
+                        write(c, zero, 0xa1);
+                        Step::Request
+                    }
+                    Step::Request => {
+                        if !accepted {
+                            let Some(id) = s.streams().accept(Dir::Bi) else {
+                                return false;
+                            };
+                            assert_eq!(id, zero);
+                            accepted = true;
+                        }
+                        if !received(s, zero, Some(0xa1)) {
+                            return false;
+                        }
+                        write(s, zero, 0xa2);
+                        Step::Reply
+                    }
+                    Step::Reply => {
+                        if !received(c, zero, Some(0xa2)) {
+                            return false;
+                        }
+                        assert_eq!(c.streams().open(Dir::Bi), None);
+                        assert_eq!(s.streams().open(Dir::Bi), None);
+                        assert_eq!(c.streams().open(Dir::Uni), None);
+                        assert_eq!(s.streams().open(Dir::Uni), None);
+                        s.set_max_concurrent_streams(Dir::Bi, 2u32.into());
+                        Step::Grant
+                    }
+                    Step::Grant => {
+                        let Some(id) = c.streams().open(Dir::Bi) else {
+                            return false;
+                        };
+                        assert_eq!(id, four);
+                        write(c, four, 0xb1);
+                        write(c, zero, 0xa3);
+                        accepted = false;
+                        Step::Markers
+                    }
+                    Step::Markers => {
+                        got_zero = got_zero || received(s, zero, Some(0xa3));
+                        if !accepted {
+                            let Some(id) = s.streams().accept(Dir::Bi) else {
+                                return false;
+                            };
+                            assert_eq!(id, four);
+                            accepted = true;
+                        }
+                        got_four = got_four || received(s, four, Some(0xb1));
+                        if !(got_zero && got_four) {
+                            return false;
+                        }
+                        assert_eq!(c.streams().open(Dir::Bi), None);
+                        c.send_stream(four).finish().unwrap();
+                        s.send_stream(four).finish().unwrap();
+                        Step::Finish
+                    }
+                    Step::Finish => {
+                        client_fin = client_fin || received(c, four, None);
+                        server_fin = server_fin || received(s, four, None);
+                        if !(client_fin && server_fin) {
+                            return false;
+                        }
+                        // Wait for cumulative credit, not a change to the concurrent target.
+                        let Some(id) = c.streams().open(Dir::Bi) else {
+                            return false;
+                        };
+                        assert_eq!(u64::from(id), 8);
+                        assert_eq!(s.max_concurrent_streams(Dir::Bi), 2);
+                        assert_eq!(c.streams().open(Dir::Bi), None);
+                        write(s, zero, 0xa4);
+                        Step::Replenish
+                    }
+                    Step::Replenish => {
+                        if !received(c, zero, Some(0xa4)) {
+                            return false;
+                        }
+                        Step::Done
+                    }
+                    Step::Done => unreachable!(),
+                };
+                matches!(step, Step::Done)
+            },
+        )
+        .unwrap();
+        assert!(result.completed() && matches!(step, Step::Done), "{step:?}");
+    }
 }
