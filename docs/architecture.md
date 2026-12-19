@@ -1,6 +1,7 @@
 # Workspace architecture
 
-Status: round 7B (scheduled TCP client rekey). Open
+Implementation: round 7B (scheduled TCP client rekey). Round 8A is a
+[QUIC bootstrap proposal](quic-bootstrap.md) under review. Open
 protocol choices are tracked in `tatami-ssh-design-state-checkpoint.md`.
 
 All eight workspace libraries declare `no_std`; host adapters opt into `std`.
@@ -413,9 +414,12 @@ after user authentication, or in the proposed QUIC record layer.
 1. **[TCP rekey scheduling](tcp-rekey.md) (7B, implemented):** portable
    scheduling and a blocking driver after client service acceptance.
    The `EXT_INFO`-before-`USERAUTH_SUCCESS` opportunity still needs userauth.
-2. **QUIC mapping proposal and implementation:** identification placement,
-   control-stream bootstrap, bounded record framing, exporter binding and
-   userauth inputs, channel/stream association (one channel per
+2. **QUIC mapping proposal and implementation:** [Round 8A](quic-bootstrap.md)
+   proposes client-opened stream 0, length-prefixed identification content
+   from `tatami_ssh_wire::ident` and bounded SSH messages. Framing and state
+   belong in `tatami_ssh_quic`, not the shared codec or TCP binding. Review
+   the exporter binding and userauth inputs (8B), then channel/stream
+   association (one channel per
    bidirectional stream, in-stream normal/extended data), ordering and error
    handling — security-sensitive binding decisions recorded in the
    checkpoint and reviewed before code. Observer (b) starts only then.

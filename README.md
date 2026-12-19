@@ -74,8 +74,9 @@ writing or enrolling `known_hosts` (or reading `~/.ssh` implicitly),
 `@cert-authority` and host certificates, encrypted host keys, any SSH cipher
 other than `aes128-gcm@openssh.com`, live channels and data flow (only the
 channel-opening codecs and state machine exist), PTY/exec/forwarding/SFTP,
-and SSH over QUIC (the ALPN value is experimental and unregistered; record
-framing, control stream and session binding are open).
+and SSH over QUIC. The [Round 8A bootstrap proposal](docs/quic-bootstrap.md)
+is under review. Its experimental ALPN, control stream and framing are not
+implemented; session binding is the subject of Round 8B.
 
 ## Running the probe
 
@@ -463,8 +464,8 @@ Ordinary `cargo test` never depends on nightly, cargo-fuzz or the corpora.
 1. **[TCP rekey scheduling](docs/tcp-rekey.md) (7B, implemented):**
    scripted peers cover automatic rekey. Real OpenSSH rekey testing awaits
    login and `exec` in milestone 4. The CLI still disconnects at acceptance.
-2. **QUIC mapping proposal, then implementation:** identification placement,
-   control-stream bootstrap, bounded record framing, exporter binding and
+2. **QUIC mapping proposal, then implementation:** review Round 8A's
+   identification, control stream and bounded records, then exporter binding and
    userauth inputs, channel/stream association (one channel per
    bidirectional stream, in-stream data framing), ordering and errors —
    security-sensitive binding decisions written down and reviewed first. No

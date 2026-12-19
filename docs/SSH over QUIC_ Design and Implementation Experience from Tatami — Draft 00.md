@@ -355,7 +355,7 @@ In particular, the design must answer whether the control stream is:
 * negotiated explicitly; or
 * established using some other deterministic rule.
 
-These questions are deferred to the wire-protocol section.
+Section 7 proposes a deterministic mapping for review.
 
 ### 6.3. SSH channel streams
 
@@ -423,7 +423,7 @@ Conceptually:
 ```text
              same SSH connection
                       │
-                same QUIC CID
+             same QUIC connection
                       │
              ┌────────┴────────┐
              │                 │
@@ -459,6 +459,24 @@ TCP
 The TCP implementation should not require QUIC stream concepts, QUIC connection identifiers, or QUIC migration semantics.
 
 This separation is intentional. It permits interoperability testing against conventional SSH implementations and prevents experimental QUIC-specific design decisions from becoming accidental requirements on the ordinary SSH/TCP protocol.
+
+## 7. Connection Bootstrap
+
+**Provisional, Round 8A.** This section summarizes the [experimental profile under review](quic-bootstrap.md), not implemented behaviour. The diagnostic in Appendix A exchanges no SSH records.
+
+### 7.1. Transport prerequisites
+
+The proposal uses QUIC v1 with a full TLS 1.3 handshake, directly over UDP (port 22 by configurable convention), without HTTP/3, resumption or 0-RTT. Both peers require the negotiated ALPN `tatami-ssh/0`, an unregistered experimental value distinct from `tatami-diag/0`. Before sending SSH bytes, the client verifies the TLS handshake and applies its SSH fingerprint or `known_hosts` policy to the complete SSH host-key blob converted from the server's TLS raw public key ([RFC 7250](https://www.rfc-editor.org/rfc/rfc7250.html)). There is no SSH key exchange, `NEWKEYS` or transport compression.
+
+### 7.2. Control stream and records
+
+The client opens bidirectional stream 0 and writes its identification without waiting for the server. This makes the stream visible. Its fixed ID identifies the control stream without a type prefix. The server validates the identification and returns its own on that stream. Both directions stay open for the session; unexpected termination ends the session. The server grants at least one client bidirectional stream. Both sides grant at least 278 initial bytes each at stream and connection level for this exchange ([RFC 9000 §18.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2)).
+
+Each record starts with a four-octet network-order payload length, independent of QUIC frame boundaries. The first payload per direction is the exact SSH identification content, including any comments, limited to 253 octets. Unlike the line exchange in [RFC 4253 §4.2](https://www.rfc-editor.org/rfc/rfc4253.html#section-4.2), there is no terminator or prelude. Only `2.0` is accepted. Subsequent records contain one SSH message number and its ordinary fields. Check the state-specific length before buffering the body; the proposed control payload ceiling is 65,536 octets.
+
+### 7.3. Service selection
+
+The two identifications and authenticated TLS context supply inputs for a session binding whose construction remains open (§5.3). Only after local derivation succeeds would the client request `ssh-userauth` and the server accept that exact service using `SSH_MSG_SERVICE_REQUEST` and `SSH_MSG_SERVICE_ACCEPT` on stream 0. Each payload is 17 octets ([RFC 4253 §10](https://www.rfc-editor.org/rfc/rfc4253.html#section-10)). Malformed or unexpected records and bootstrap timeout terminate the connection. Acceptance selects the service; it does not authenticate the user. Channel opening, credit mapping and cross-stream ordering remain separate questions.
 
 ## Appendix A. Implementation Status and Evidence (2026-09-20, updated 2026-09-26)
 

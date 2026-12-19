@@ -8,6 +8,15 @@ This is the current design and implementation handoff. The historical checkpoint
 
 ## 0. Implementation status — through round 7B
 
+**Design update, not implementation: [Round 8A](quic-bootstrap.md) is under
+review.** Draft 00 §7 proposes a full QUIC v1/TLS 1.3 handshake with shared
+SSH raw-key trust and experimental, unregistered ALPN `tatami-ssh/0`. The
+client writes first on bidirectional stream 0. A `uint32` length delimits
+both the initial identification in each direction (2.0 only, up to 253
+content octets) and subsequent SSH messages. Round 8B must specify and
+review the session binding before this path can reach `ssh-userauth`.
+No new workspace decision or SSH-over-QUIC implementation is implied.
+
 The workspace has the original seven packages plus `tatami_ssh_openssh_compat`.
 At `d7bb394`, workspace CI (stable and 1.85.0, required OpenSSH and bare-metal
 builds) and fuzz CI (ASan, all 21 targets) passed. [Validation evidence](../README.md#checks).
@@ -52,7 +61,7 @@ The round summaries retain the executable names used at the time. For current
 | Git server and SSHFS interoperability | Planned: Git clone, fetch and push with restricted accounts after `exec`; SSHFS mounts and filesystem operations with SFTP v3. Verify both OpenSSH roles over TCP, then Tatami over TCP and QUIC. | [Acceptance tests](architecture.md#git-server-and-sshfs-interoperability) |
 | Userauth, channels/data/window/EOF/close, PTY/exec/forwarding | Not started. Milestones: (1) automated TCP rekey scheduling (7B, implemented); (2) QUIC mapping proposal then implementation (below); (3) hostname resolution review (explicit shared resolver interface, DNSSEC/SSHFP policy explicit, logical trust name kept separate); (4) first authenticated command (`publickey`, channel data/windows, stdout/stderr, EOF/CLOSE, exit status against OpenSSH, then QUIC; process boundaries specified first); (5) Git server and SSHFS interoperability (above). PTY/shell and forwarding/SOCKS remain separate milestones. | — |
 | Deferred host-identity work | Encrypted host keys, signing agent/HSM, `@cert-authority`/host certificates, implicit `~/.ssh` files and enrollment, SSHFP/DNSSEC verification | — |
-| QUIC record framing, control stream/bootstrap, identification placement, association, session binding (AQ-015, AQ-018, AQ-020–AQ-023, AQ-026, P-04) | Not started; no wire choice made; observer (b) blocked on these | — |
+| QUIC bootstrap and mapping (AQ-015, AQ-018–AQ-023, AQ-026, P-04) | Control framing, ALPN and identification proposed, not adopted. Exporter construction, channel framing and association remain open; observer (b) still blocked. | [Round 8A proposal](quic-bootstrap.md) |
 
 **Protocol notes from the observer (round 2):** RFC 4253 §4.2 prelude lines are a server privilege; the observer classifies non-`SSH-` client bytes as unexpected input rather than a prelude (W-19). A client `1.99` identification is an anomaly to report, not a licence for SSH-1 behaviour. RFC 8308 `no-flow-control` requires a single simultaneous channel and is not a template for the multichannel QUIC mapping; the observer sends no `KEXINIT` and therefore neither offers nor receives `EXT_INFO` (see `specification-inventory.md` §2). None of this settles AQ-015/AQ-018–AQ-023/AQ-026.
 
@@ -280,7 +289,7 @@ The raw-key concern follows from TLS raw keys using DER `SubjectPublicKeyInfo`; 
 
 ### 4.1 Corrections to older research notes
 
-**ALPN:** RFC 9001 requires authenticated protocol negotiation in the cryptographic handshake. ALPN is required unless another mechanism supplies it. A configured UDP port alone does not establish that property. Keep the configurable deployment intent; do not assume omission is automatically valid. No ALPN wire value is selected here. [RFC 9001 §8.1](https://www.rfc-editor.org/rfc/rfc9001.html#section-8.1).
+**ALPN:** RFC 9001 requires authenticated protocol negotiation in the cryptographic handshake. ALPN is required unless another mechanism supplies it. A configured UDP port alone does not establish that property. Keep the configurable deployment intent; do not assume omission is automatically valid. Round 8A proposes a distinct experimental value; none is adopted here. [RFC 9001 §8.1](https://www.rfc-editor.org/rfc/rfc9001.html#section-8.1).
 
 **Exporter terminology:** RFC 9266 is titled *Channel Bindings for TLS 1.3*. Its named `tls-exporter` binding has fixed inputs: label `EXPORTER-Channel-Binding`, empty context and 32 output bytes. A Tatami-specific label/context would use the TLS exporter mechanism but would not be that exact registered binding. The choice remains open. [RFC 9266 §§2, 4](https://www.rfc-editor.org/rfc/rfc9266.html#section-2).
 
@@ -288,7 +297,7 @@ The raw-key concern follows from TLS raw keys using DER `SubjectPublicKeyInfo`; 
 
 ## 5. Draft progress, validation and next handoff
 
-The historical checkpoint reports that Draft 00 Sections 1–6 were established conceptually. Their actual prose is not present as a complete separate draft in the inputs read for this task; this checkpoint does not claim to have revised unseen text. Section 7 bootstrap remains design work. This audit supplies material for Sections 9–11, with session-binding and userauth dependencies in Sections 8 and 12. No new normative wire specification or submitted Internet-Draft is claimed.
+The historical checkpoint covered Draft 00 Sections 1–6. Round 8A adds a provisional Section 7, Connection Bootstrap, before the historical appendices. Next: review the [session-binding questions](quic-bootstrap.md#5-round-8b-session-binding-review) for Section 8 and the userauth inputs for Section 12. The opening audit supplies material for Sections 9–11. No normative wire specification or submitted Internet-Draft is claimed.
 
 ### Proposed design prose for the future channel-opening section
 
