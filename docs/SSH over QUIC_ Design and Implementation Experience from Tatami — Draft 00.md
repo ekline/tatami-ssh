@@ -462,7 +462,15 @@ Negotiate `RawPublicKey` via TLS `server_certificate_type` without X.509 fallbac
 
 ### 7.2. Control stream and records
 
-The client makes bidirectional stream 0 visible by writing its identification. No type prefix is needed. Both directions stay open for the session; unexpected termination ends it. Recommend one initial client bidirectional slot and 257 + 21 = 278 octets of stream and connection credit per direction for the base exchange. Smaller grants are valid: allow `MAX_STREAMS`, `MAX_STREAM_DATA` and `MAX_DATA` updates, consume incrementally and never wait for data blocked by one's own limits. The absolute bootstrap deadline includes waiting for stream 0 ([RFC 9308 §4.4](https://www.rfc-editor.org/rfc/rfc9308.html#section-4.4)).
+The client makes bidirectional stream 0 visible by writing its identification. No type prefix is needed. Both directions stay open for the session; unexpected termination ends it. The server should initially allow at least one client-initiated bidirectional stream.
+
+Each endpoint SHOULD grant its peer at least 4,096 octets of initial flow-control credit on the control stream and at least that much initial connection-level credit.
+
+The base exchange uses at most 278 octets per direction: 257 for the framed identification and 21 for the framed service message. The recommended credit leaves room for future bootstrap messages without an intervening credit update. For comparison, HTTP/3 recommends at least 1,024 octets per unidirectional stream and sufficient credit to avoid blocking its control stream ([RFC 9114 Sections 6.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2) and [6.2.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1)).
+
+Smaller initial grants are valid. Endpoints MUST support incremental reception of control records and MUST NOT assume that an entire record fits within the available credit. Endpoints SHOULD replenish stream and connection credit to keep control traffic moving. An endpoint MUST NOT wait for data that its own limits prevent the peer from sending.
+
+The 4,096-octet recommendation is Tatami's design choice, not an HTTP/3 parameter. Even with zero initial grants, endpoints must allow progress through `MAX_STREAMS`, `MAX_STREAM_DATA` and `MAX_DATA` updates as applicable. The absolute bootstrap deadline includes waiting for stream 0 ([RFC 9308 §4.4](https://www.rfc-editor.org/rfc/rfc9308.html#section-4.4)).
 
 Each record starts with a four-octet network-order payload length, independent of QUIC frame boundaries. The first payload per direction is the exact SSH identification content, including any comments, limited to 253 octets. Unlike the line exchange in [RFC 4253 §4.2](https://www.rfc-editor.org/rfc/rfc4253.html#section-4.2), there is no terminator or prelude. Only `2.0` is accepted. Subsequent records contain one SSH message number and its ordinary fields. Check the state-specific length before buffering the body; the proposed control payload ceiling is 65,536 octets.
 

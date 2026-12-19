@@ -8,11 +8,18 @@ This is the current design and implementation handoff. The historical checkpoint
 
 ## 0. Implementation status — through round 7B
 
+**[Round 8A.2 — initial credit](quic-bootstrap.md#recommended-startup-credit) — proposal only.**
+The base exchange uses at most 278 octets per direction (257 + 21).
+Tatami recommends at least 4,096 octets of initial control-stream and
+connection credit per direction, not a peer minimum or a change to the
+65,536-octet control payload ceiling. Round 8B must check whether the
+server host signature and its framing fit alongside the base exchange
+within that credit.
+
 **[Round 8A.1 review](quic-bootstrap.md#4-bootstrap-state-machine) — proposal only.**
 Pipeline service selection after `V_C`, but process each direction in order
 under local binding and handoff rules. Send `V_S` without waiting for the
-request. The base 278 octets per direction are recommended startup credit,
-not a peer minimum. Stop implementation at binding inputs ready. Round 8B
+request. Stop implementation at binding inputs ready. Round 8B
 must review the binding and [possible SSH host proof for agent use](quic-bootstrap.md#agent-compatibility-question);
 no proof record or agent compatibility is assumed.
 

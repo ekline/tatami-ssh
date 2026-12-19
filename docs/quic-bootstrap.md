@@ -1,6 +1,6 @@
 # SSH over QUIC: connection bootstrap
 
-**Round 8A.1 · experimental proposal under review.** This is a candidate wire profile, not an accepted specification, registered protocol or implementation claim. It takes one fresh QUIC connection through acceptance of `ssh-userauth`, **not** user authentication. The binding construction is a prerequisite for completing that path, not a value this proposal invents.
+**Round 8A.2 · experimental proposal under review.** This is a candidate wire profile, not an accepted specification, registered protocol or implementation claim. It takes one fresh QUIC connection through acceptance of `ssh-userauth`, **not** user authentication. The binding construction is a prerequisite for completing that path, not a value this proposal invents.
 
 **Evidence today.** The [QUIC handshake observer](quic-observer-readiness.md) demonstrates QUIC v1, TLS 1.3, ALPN negotiation, raw server keys, shared SSH trust decisions and availability of the regular TLS exporter. It opens no application stream and sends no SSH bytes. Its example ALPN `tatami-diag/0`, UDP 4433 default and discarded exporter probe do not bootstrap SSH. The [workspace decisions](decisions.md) on identification (W-12), identity (W-36–W-43) and compression (W-44) remain in force. Everything below about the new wire profile is proposed.
 
@@ -28,14 +28,16 @@ As soon as credit permits, the client opens stream 0 and **writes its identifica
 
 ### Recommended startup credit
 
-The base exchange needs at most **257 + 21 = 278 stream octets per direction**: `4 + 253` for identification and `4 + 1 + 4 + 12` for the service message. These receive grants let both flights proceed without waiting for credit updates. They are **not peer minima** or permission to send additional records.
+The base exchange needs at most **257 + 21 = 278 stream octets per direction**: `4 + 253` for identification and `4 + 1 + 4 + 12` for the service message. Recommend **at least 4,096 octets** of initial control-stream and connection-level credit in each direction to leave room for future bootstrap messages without an intervening update. This is not a peer minimum, permission to send additional records or a change to the separate 65,536-octet control payload ceiling.
+
+The precedent is HTTP/3's recommendation of at least 1,024 octets per unidirectional stream and sufficient credit to avoid blocking control traffic ([RFC 9114 §6.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2) and [§6.2.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1)). The 4,096-octet value for this bidirectional control stream is Tatami's recommendation, not HTTP/3's.
 
 | Advertiser | Transport parameter | Suggested initial grant |
 |---|---|---:|
-| Server | `initial_max_streams_bidi` | 1 |
-| Server | `initial_max_stream_data_bidi_remote` (client opens) | 278 |
-| Client | `initial_max_stream_data_bidi_local` (client opens) | 278 |
-| Both | `initial_max_data` | 278 |
+| Server | `initial_max_streams_bidi` | ≥ 1 |
+| Server | `initial_max_stream_data_bidi_remote` (client opens) | ≥ 4,096 |
+| Client | `initial_max_stream_data_bidi_local` (client opens) | ≥ 4,096 |
+| Both | `initial_max_data` | ≥ 4,096 |
 
 `local` and `remote` are relative to the **advertiser**, not the sender of the bytes. The client's bidirectional stream-count grant limits server-created streams, not server replies on stream 0. No unidirectional slot is needed. Smaller or zero initial grants are valid. The server must allow stream 0 initially or send `MAX_STREAMS` for bidirectional streams without waiting for `V_C`. Both sides must grant stream and connection credit initially or via `MAX_STREAM_DATA` and `MAX_DATA` without first requiring the bytes they block. In particular, if the server grants zero initial stream data, the client needs a way to make stream 0 visible without payload (e.g. an empty STREAM frame without FIN) before the server can raise its limit. Do not assume an ordinary stream API exposes that option; prefer positive initial credit. Consume incrementally and replenish credit even for a partial header or body; waiting for a complete record can deadlock a small window. Bound transport and application buffers, keep driving credit updates and enforce the absolute deadline in §4 even while waiting to open stream 0. See [RFC 9308 §4.4](https://www.rfc-editor.org/rfc/rfc9308.html#section-4.4).
 
@@ -161,7 +163,7 @@ OpenSSH's [`session-bind@openssh.com`](https://github.com/openssh/openssh-portab
 
 **Candidate for review, not part of the base grammar:** the server could produce an SSH signature using the same host key authenticated by TLS, over exactly its **locally derived, connection-specific** identifier. Never sign an identifier supplied by a peer. Put domain separation in the derivation, not a prefix on the signed bytes. Derive the identifier independently of this signature. The client must verify the proof locally against its own identifier and the authenticated host key before using it with the agent. Do not fall back to unrestricted signing if a required proof is missing or invalid.
 
-A separately specified proof record could follow `V_S` and precede `SERVICE_ACCEPT` in the same server flight. Keep the acceptance payload at 17 octets. **Do not send an unsolicited proof in this profile.** A proof would add its full framed length to the server flight's 278-octet budget and require corresponding client receive credit. It also costs another server signature before user authentication; a TLS-only signer may not support SSH signatures at all. Round 8B must evaluate signer availability, mandatory versus negotiated use, signaling, downgrade resistance, encoding and size limits before defining any record.
+A separately specified proof record could follow `V_S` and precede `SERVICE_ACCEPT` in the same server flight. Keep the acceptance payload at 17 octets. **Do not send an unsolicited proof in this profile.** Round 8B must verify whether the proposed server host signature, all proof fields and framing fit alongside the maximum base exchange within the client's recommended initial stream and connection grants. At 4,096 octets, that leaves `4,096 − 278 = 3,818` octets for the complete proof record if no other data consumes credit. It also costs another server signature before user authentication; a TLS-only signer may not support SSH signatures at all. Round 8B must evaluate signer availability, mandatory versus negotiated use, signaling, downgrade resistance, encoding and size limits before defining any record.
 
 **Later test, not evidence of compatibility:** use a stock OpenSSH `ssh-agent` and a disposable destination-restricted key. Check actual authorization of a userauth signing request, not just a successful session-bind response. Expect signing for a valid proof and allowed destination; require refusal or safe local failure for a mismatched host or session, a denied destination, or unavailable proof. Test forwarded agent chains and host-bound userauth separately.
 
