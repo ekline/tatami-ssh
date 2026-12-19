@@ -8,6 +8,21 @@ This is the current design and implementation handoff. The historical checkpoint
 
 ## 0. Implementation status — through round 7B
 
+**[Round 8A.1 review](quic-bootstrap.md#4-bootstrap-state-machine) — proposal only.**
+Pipeline service selection after `V_C`, but process each direction in order
+under local binding and handoff rules. Send `V_S` without waiting for the
+request. The base 278 octets per direction are recommended startup credit,
+not a peer minimum. Stop implementation at binding inputs ready. Round 8B
+must review the binding and [possible SSH host proof for agent use](quic-bootstrap.md#agent-compatibility-question);
+no proof record or agent compatibility is assumed.
+
+**Standing review questions:**
+
+1. What existing SSH behavior changes?
+2. Can ordinary QUIC APIs implement it?
+3. What proof or trust assumption changes?
+4. Which specifications apply or are deliberately departed from?
+
 **Design update, not implementation: [Round 8A](quic-bootstrap.md) is under
 review.** Draft 00 §7 proposes a full QUIC v1/TLS 1.3 handshake with shared
 SSH raw-key trust and experimental, unregistered ALPN `tatami-ssh/0`. The

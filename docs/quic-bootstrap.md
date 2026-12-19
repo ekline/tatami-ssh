@@ -1,21 +1,24 @@
 # SSH over QUIC: connection bootstrap
 
-**Round 8A · experimental proposal under review.** This is a candidate wire profile, not an accepted specification, registered protocol or implementation claim. It takes one fresh QUIC connection through acceptance of `ssh-userauth`, **not** user authentication. The binding construction is a prerequisite for completing that path, not a value this proposal invents.
+**Round 8A.1 · experimental proposal under review.** This is a candidate wire profile, not an accepted specification, registered protocol or implementation claim. It takes one fresh QUIC connection through acceptance of `ssh-userauth`, **not** user authentication. The binding construction is a prerequisite for completing that path, not a value this proposal invents.
 
 **Evidence today.** The [QUIC handshake observer](quic-observer-readiness.md) demonstrates QUIC v1, TLS 1.3, ALPN negotiation, raw server keys, shared SSH trust decisions and availability of the regular TLS exporter. It opens no application stream and sends no SSH bytes. Its example ALPN `tatami-diag/0`, UDP 4433 default and discarded exporter probe do not bootstrap SSH. The [workspace decisions](decisions.md) on identification (W-12), identity (W-36–W-43) and compression (W-44) remain in force. Everything below about the new wire profile is proposed.
 
 ## 1. Transport and trust gate
 
-- Use QUIC v1 over UDP, port **22** by Tatami convention, configurable. This is not a claim of a port assignment for this binding. Run directly over QUIC, not HTTP/3. Require the exact negotiated ALPN bytes `tatami-ssh/0` (experimental, unregistered; no trailing NUL). Offer only this value for this profile. An absent or different selection fails; do not sniff for SSH, reinterpret a diagnostic connection or silently retry another transport. Use a distinct ALPN for an incompatible revision. See [RFC 7301 §3](https://www.rfc-editor.org/rfc/rfc7301.html#section-3) and [RFC 9001 §8.1](https://www.rfc-editor.org/rfc/rfc9001.html#section-8.1).
+- Use QUIC v1 directly over UDP, without HTTP/3. Default to configurable port **22**. [IANA assigns UDP/22 to SSH](https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.xhtml?page=1); that does not standardize this binding.
+- Offer and require exactly `tatami-ssh/0` (experimental ALPN bytes, no trailing NUL). Register an ALPN identifier before deployment and use a different identifier for incompatible wire revisions. [RFC 9001 §8.1](https://www.rfc-editor.org/rfc/rfc9001.html#section-8.1) permits another authenticated agreement mechanism; this profile defines none. Without agreement, fail with TLS `no_application_protocol` (QUIC crypto error `0x0178`), not the post-handshake application failure `0x01`. Never infer the protocol from port, SNI or SSH-looking bytes, reinterpret a diagnostic connection or silently retry another transport. See [RFC 7301 §§3, 6](https://www.rfc-editor.org/rfc/rfc7301.html#section-3).
 - Require a full TLS 1.3 handshake. Disable 0-RTT and session resumption at both ends; do not issue or use resumption tickets. Only use 1-RTT application data after local handshake completion, not merely when keys become available. The server gates processing on verifying the client Finished; this does **not** authenticate an SSH user. Handshake completion and QUIC handshake confirmation are distinct ([RFC 9001 §4.1](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.1)).
-- Before connecting, prepare exactly one policy: a read-only `known_hosts` lookup or an SSH SHA-256 fingerprint pin. Bind the ASCII-lowercased logical host, bare for port 22 and `[host]:port` otherwise. Never substitute SNI, a resolved address or a migrated path. Require the server's SSH host key as a TLS raw public key, not an X.509 fallback. Strictly convert its DER SubjectPublicKeyInfo to the complete SSH public-key blob. Match that blob or its SSH fingerprint, **not** a hash of the DER. Require both policy acceptance and successful TLS proof of possession (`CertificateVerify`) and Finished verification before the client sends any SSH bytes. QUIC address validation proves neither. See [RFC 7250 §§3–4](https://www.rfc-editor.org/rfc/rfc7250.html#section-3) and [RFC 8446 §4.4](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4).
+- Before connecting, prepare exactly one policy: a read-only `known_hosts` lookup or an SSH SHA-256 fingerprint pin. Bind the ASCII-lowercased logical host, bare for port 22 and `[host]:port` otherwise. Never substitute SNI, a resolved address or a migrated path. The client offers only `RawPublicKey` in TLS `server_certificate_type`; require the server to select it. Reject omission or X.509 fallback. Strictly convert its DER SubjectPublicKeyInfo to the complete SSH public-key blob. Match that blob or its SSH fingerprint, **not** a hash of the DER. Require both policy acceptance and successful TLS proof of possession (`CertificateVerify`) and Finished verification before the client sends any SSH bytes. QUIC address validation proves neither. See [RFC 7250 §§3–4](https://www.rfc-editor.org/rfc/rfc7250.html#section-3) and [RFC 8446 §4.4](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4).
 - QUIC/TLS supplies key establishment and packet protection. No SSH `KEXINIT`, method exchange, `NEWKEYS`, binary packet padding, SSH MAC or second encryption layer. No SSH transport compression at any stage.
+
+**Key selection.** Start testing with Ed25519. How to select among multiple host keys and which key profile all endpoints must support remain open. Shared identity and trust policy are not a recommendation to reuse one RSA private key across schemes: SSH RSA/SHA-2 uses RSASSA-PKCS1-v1_5 ([RFC 8332 §3](https://www.rfc-editor.org/rfc/rfc8332.html#section-3)), whereas TLS 1.3 RSA `CertificateVerify` uses RSASSA-PSS ([RFC 8446 §4.4.3](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.3)). [RFC 8017 §6](https://www.rfc-editor.org/rfc/rfc8017.html#section-6) recommends using a given RSA key pair in only one scheme.
 
 ## 2. Finding the control stream
 
 Reserve **stream ID 0**, the first client-initiated bidirectional stream, exclusively for SSH control for the life of the connection. Identify it by ID, not callback order. Offset zero in **each direction** starts a record length; there is no stream-type prefix. Keep both directions open through service acceptance and beyond. Never replace a failed control stream. No other application stream is allowed during this bootstrap.
 
-The client opens stream 0 and **writes its identification immediately**, driving QUIC output without waiting for server application data or sending FIN. Allocating a local stream handle need not tell the peer anything. The server waits for stream 0 data, validates the client identification and writes its own on the same stream. It does not wait for a service request. This costs a turn compared with simultaneous banners but makes progress independent of empty writes or a particular stack's stream-open notification.
+As soon as credit permits, the client opens stream 0 and **writes its identification**, driving output without waiting for server application data or sending FIN. Allocating a local handle need not notify the peer. The client can immediately follow with the service request. The server sends its identification promptly after validating the client's, **without waiting for the request**. This also lets a client wait for the server identification before requesting service.
 
 | Layout | Benefit | Cost and disposition |
 |---|---|---|
@@ -23,20 +26,20 @@ The client opens stream 0 and **writes its identification immediately**, driving
 | Explicitly typed streams | Flexible creation order and room for new stream roles | Needs a bounded prefix parser, duplicate/unknown-type rules and admission limits before the role is known. Still an option for later non-control streams. |
 | Two unidirectional control streams | Both peers can send immediately and independently | Needs a slot and send credit in each direction, two recognition rules and paired failure handling. A bidirectional stream already has independent byte order per direction. |
 
-### Minimum initial credit
+### Recommended startup credit
 
-For the proposed successful exchange, each direction carries at most **278 stream bytes**: `4 + 253` for identification and `4 + 1 + 4 + 12` for the service message. Count both length fields, not QUIC packet overhead. Require the following **advertised receive limits** so neither side needs a credit update just to finish bootstrap:
+The base exchange needs at most **257 + 21 = 278 stream octets per direction**: `4 + 253` for identification and `4 + 1 + 4 + 12` for the service message. These receive grants let both flights proceed without waiting for credit updates. They are **not peer minima** or permission to send additional records.
 
-| Advertiser | Transport parameter | Minimum |
+| Advertiser | Transport parameter | Suggested initial grant |
 |---|---|---:|
 | Server | `initial_max_streams_bidi` | 1 |
 | Server | `initial_max_stream_data_bidi_remote` (client opens) | 278 |
 | Client | `initial_max_stream_data_bidi_local` (client opens) | 278 |
 | Both | `initial_max_data` | 278 |
 
-`local` and `remote` are relative to the **advertiser**, not the sender of the bytes. The client's bidirectional stream-count grant limits server-created streams, not server replies on stream 0. No unidirectional slot is needed. Treat a missing or insufficient required limit as an incompatible profile, not a reason to wait for `MAX_*`. Larger grants do not authorize extra bootstrap streams or records. Allow for bounded transport buffering even from a peer that violates the application rules.
+`local` and `remote` are relative to the **advertiser**, not the sender of the bytes. The client's bidirectional stream-count grant limits server-created streams, not server replies on stream 0. No unidirectional slot is needed. Smaller or zero initial grants are valid. The server must allow stream 0 initially or send `MAX_STREAMS` for bidirectional streams without waiting for `V_C`. Both sides must grant stream and connection credit initially or via `MAX_STREAM_DATA` and `MAX_DATA` without first requiring the bytes they block. In particular, if the server grants zero initial stream data, the client needs a way to make stream 0 visible without payload (e.g. an empty STREAM frame without FIN) before the server can raise its limit. Do not assume an ordinary stream API exposes that option; prefer positive initial credit. Consume incrementally and replenish credit even for a partial header or body; waiting for a complete record can deadlock a small window. Bound transport and application buffers, keep driving credit updates and enforce the absolute deadline in §4 even while waiting to open stream 0. See [RFC 9308 §4.4](https://www.rfc-editor.org/rfc/rfc9308.html#section-4.4).
 
-These are startup minima, not useful steady-state windows. Replenish stream and connection credit as bytes are consumed; later budget an extra client bidirectional slot for control in addition to channel concurrency. A dedicated stream does not reserve connection credit. Later scheduling must keep control traffic moving even when channels stall. See [RFC 9000 §§2–4](https://www.rfc-editor.org/rfc/rfc9000.html#section-2) and [§18.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2).
+Later budget an extra client bidirectional slot for control in addition to channel concurrency. A dedicated stream does not reserve connection credit. Later scheduling must keep control traffic moving even when channels stall. See [RFC 9000 §§2–4](https://www.rfc-editor.org/rfc/rfc9000.html#section-2) and [§18.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2).
 
 ## 3. Record boundary and identification
 
@@ -57,7 +60,7 @@ uint32  N             number of payload octets, excluding this field
 byte[N] payload       exactly one identification OR exactly one SSH message
 ```
 
-Propose a **65,536-octet payload ceiling** for this control envelope, not a QUIC limit or an inherited SSH/TCP packet size. Apply tighter state limits **first**: identification `1..253` inclusive before syntax checks; the only successful service request and acceptance each require **exactly 17**. Neither length zero nor a sentinel for streaming is legal. A decoder needs only four header bytes and at most 253 payload bytes of scratch space during bootstrap. Check the unsigned length against the current state before conversion, addition, allocation or waiting for the body. Use checked sizes, bound any queued input and outstanding work, and consume one exact body before interpreting the next header in the new state. Retain partial input; never scan forward for a plausible boundary. Hand off any unread suffix at the service boundary without interpreting it as another bootstrap record.
+The proposed **65,536-octet control payload ceiling** is a local design choice: bound per-record buffering and parsing work while leaving room for larger future control messages. It is neither a QUIC limit nor an inherited SSH/TCP packet size, and does not require preallocating 64 KiB. Apply tighter state limits **first**: identification `1..253` inclusive before syntax checks; the only successful service request and acceptance each require **exactly 17**. Neither length zero nor a sentinel for streaming is legal. A decoder needs only four header bytes and at most 253 payload bytes of scratch space during bootstrap. Check the unsigned length against the current state before conversion, addition, allocation or waiting for the body. Use checked sizes, bound any queued input and outstanding work, and consume one exact body before interpreting the next header in the new state. Retain partial input; never scan forward for a plausible boundary. Hand off any unread suffix at the service boundary without interpreting it as another bootstrap record.
 
 ### First record in each direction
 
@@ -77,39 +80,72 @@ Keep the ordinary SSH message byte and all message-specific fields. For [RFC 425
 
 ## 4. Bootstrap state machine
 
-The handshake is a prerequisite, not repeated by the SSH layer. Each endpoint advances on **its own** verified inputs. Arrows show application records, not packetization or acknowledgements.
+**Pipeline transmission, not trust decisions.** The client can send the two records of the first flight without an intervening response. The server can likewise return both records in one flight. This can save one application RTT compared with waiting for `V_S` before requesting service. The diagram shows two **possible** application flights after TLS, not required coalescing, packet boundaries or a requirement to wait for the whole flight.
 
 ```mermaid
 sequenceDiagram
     participant C as Client
     participant S as Server
-    C->>S: QUIC v1 and TLS 1.3 handshake
-    S->>C: Selected ALPN, raw host key, proof and Finished
-    Note over C: Verify TLS and accept SSH host identity
-    C->>S: Client Finished
-    Note over S: Verify Finished before processing SSH
-    C->>S: Stream 0 first record V_C
-    S->>C: Stream 0 first record V_S
-    Note over C,S: Binding inputs ready on each side, Round 8B gate
-    C->>S: SSH_MSG_SERVICE_REQUEST ssh-userauth
-    S->>C: SSH_MSG_SERVICE_ACCEPT ssh-userauth
+    Note over C,S: Full TLS handshake and exact ALPN, no early data
+    Note over C: Complete TLS and verify server identity and trust
+    C->>S: Flight 1 on stream 0 — V_C then SERVICE_REQUEST ssh-userauth
+    Note over S: Verify client Finished before processing SSH
+    Note over S: Validate V_C and queue V_S immediately
+    Note over S: Derive binding, then process request
+    S->>C: Flight 2 on stream 0 — V_S then SERVICE_ACCEPT ssh-userauth
+    Note over S: Hand off after committing acceptance to ordered output
+    Note over C: Validate V_S, derive binding, then validate acceptance
     Note over C,S: Service selected, user not authenticated
 ```
 
-| Local state | Client transition | Server transition |
-|---|---|---|
-| Transport gate | Check handshake, ALPN, credit and host trust; enter identification. | Check handshake, ALPN and credit; await client stream 0. |
-| Identification | Write `V_C` first; validate `V_S`. | Validate `V_C` on stream 0; write `V_S` there. |
-| Binding inputs ready | Retain both strings and authenticated context; require successful local binding derivation before requesting service. | Same inputs in the same role order; require successful local derivation before processing a request. |
-| Service | Write one request; wait for matching acceptance. | Require the exact request and an available service; write matching acceptance. |
-| Handoff | On valid acceptance, enter userauth. | After queuing the complete acceptance in order, enter userauth. |
+### Sender obligations
 
-Finish queued records in order across short writes. Do not wait for the peer to acknowledge a write before reading. A local binding calculation sends no record here. Service acceptance does not demonstrate that the two binding values match. **Until Round 8B is reviewed, stop at inputs ready**; no empty, constant or diagnostic substitute and no authentication bypass.
+- **Client:** after §1 succeeds, send `V_C` first. Send exactly one request for `ssh-userauth`, either immediately or after receiving `V_S`. This selects a service; it carries no user identity, credentials or proof and needs no derived binding. Do not send `SSH_MSG_USERAUTH_REQUEST` until local binding derivation succeeds, the matching acceptance is validated and any required host proof is verified.
+- **Server:** send `V_S` promptly after validating `V_C`, even if no request has arrived. Never wait for acknowledgement of `V_S`. Queue acceptance only after successful local derivation and validation of the exact request for an available service. Do not delay `V_S` to fill a flight.
+
+### Receiver transitions
+
+| Local gate | Client | Server |
+|---|---|---|
+| Transport ready | Complete TLS, check ALPN and server trust. | Check ALPN and verify client Finished before processing SSH. |
+| Identification | Validate `V_S` after sending `V_C`. | Validate `V_C` and send `V_S` on stream 0. |
+| Binding inputs ready | Use authenticated context and exact `V_C`, `V_S` to derive locally before acting on acceptance. | Derive locally from the same role-ordered inputs before processing the request. |
+| Service | Require an outstanding request and validate the matching acceptance. | Require the exact request and service availability; queue matching acceptance. |
+| Handoff | Only after successful derivation and validated acceptance. | Only after committing the whole acceptance to ordered output ahead of any later records, not on peer acknowledgement. |
+
+**Implementation stop: binding inputs ready.** The remaining transitions describe the proposal pending Round 8B, not a working service path. No dummy binding, diagnostic substitute or authentication bypass. Service acceptance is neither authentication nor evidence that both endpoints derived the same identifier.
+
+QUIC orders bytes within each direction, not across directions. Decode in order and apply each record only when its local gate permits. Preserve the unsent suffix on short writes. Retain a bounded unread suffix when blocked, stop reading when storage or output capacity is exhausted, and resume buffered work before reading more. Do not infer when the peer saw a response from read boundaries, callbacks or acknowledgements. No authentication effects before handoff. On failure discard pending input and output.
+
+For identical bytes and local prerequisites, changing read sizes must not change the outcome:
+
+| Input or event | Expected local result |
+|---|---|
+| Split four-byte header | Retain the partial header; check length once complete, before collecting the body. |
+| `V_C` + request in one read | Validate `V_C`, send `V_S`, derive, then process the request once. |
+| `V_S` + acceptance in one read | Validate `V_S`, derive, then check acceptance against the outstanding request. |
+| Request followed by a userauth suffix | A sender that skipped the wait violated its obligations. The receiver cannot infer this from coalescing. Commit acceptance before handing the suffix to userauth, exactly as for separate reads. |
+| Binding fails with bytes buffered | Discard them and close; no service or authentication effects. |
+| Client delays request until `V_S` | Server sends `V_S` independently and processes the later request under the same deadline. |
+
+### Bootstrap message policy
+
+After identification and before handoff, the base grammar is closed. Unlike [RFC 4253 §§10–11](https://www.rfc-editor.org/rfc/rfc4253.html#section-10), it uses QUIC connection close for termination and does not import generic SSH transport messages. The table applies **when processing a record**, not to an unread suffix destined for another state. `Close` means terminate bootstrap as below.
+
+| SSH message | Proposed bootstrap treatment and receiver action |
+|---|---|
+| `SERVICE_REQUEST` / `SERVICE_ACCEPT` | Retain §10 fields. Accept only the exact service, role and state above. Close on mismatch or unavailable service. |
+| `DISCONNECT` | Replaced by QUIC close. Close on receipt; send no SSH reply. |
+| `IGNORE` / `DEBUG` | Forbidden, not skipped or displayed. Close. |
+| `UNIMPLEMENTED` | Forbidden. Close; do not generate it. There is no global SSH packet sequence number to quote as required by §11.4. QUIC packet numbers and stream offsets are not substitutes. |
+| `EXT_INFO` | No bootstrap negotiation point. Close; later extension rules remain open. |
+| `KEXINIT` / `NEWKEYS` / KEX method messages | Replaced by QUIC/TLS key establishment and updates. Close. |
+| Unknown or other out-of-phase types | Close rather than skip or answer with `UNIMPLEMENTED`. |
 
 ### Failure and time bounds
 
 - Bound transport establishment separately. At local handshake completion start a single monotonic bootstrap deadline (suggested local default **10 seconds**, configurable, subject to an earlier caller deadline). Include waiting for stream 0, trust work still pending, binding and blocked writes. Never renew it on fragments, keepalives or progress; wake even without reads. A QUIC idle timer alone does not bound a trickling peer.
-- Fail on a wrong stream, invalid length or syntax, unsupported version, duplicate identification, wrong service, trailing fields, or any unexpected message, including early userauth, KEX or extension traffic. The initial profile has no skip-unknown rule. Do not buffer speculative later phases to bypass the binding gate.
+- Fail on a wrong stream, invalid length or syntax, unsupported version, duplicate identification, wrong service, trailing fields **inside** a record, or a malformed or out-of-phase record when processed. A following record sharing the same read is not a trailing field.
 - Treat premature EOF, FIN even at a record boundary, `RESET_STREAM` or `STOP_SENDING` on control as terminal while the session is live. A partial header or body at EOF is truncation. Connection loss also ends the session. Never reopen control, transfer it to another stream or retain a partial login.
 - Leave TLS alerts and QUIC transport violations to their respective layers. For a local bootstrap failure after establishment, discard pending SSH state and close the whole connection with a QUIC application `CONNECTION_CLOSE` when possible ([RFC 9000 §10.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2)). Propose application error `0x01` for bootstrap failure, local to this experimental ALPN, **not** a QUIC transport code. Keep detailed reasons local and bounded; never depend on delivery of a final SSH record or echo untrusted input.
 
@@ -118,6 +154,16 @@ Finish queued records in order across short writes. Do not wait for the peer to 
 Specify how to supply the session identifier used by [RFC 4252 §7](https://www.rfc-editor.org/rfc/rfc4252.html#section-7) public-key authentication. Require access to this connection's **regular** TLS 1.3 exporter, negotiated profile/ALPN, authenticated server SSH blob and exact role-ordered `V_C`, `V_S`. The server uses its presented identity, not the client's local trust configuration. Do not use an early exporter, addresses, connection IDs or mutable key phases. Do not expose exporter secrets to the SSH engine or logs.
 
 The regular exporter secret covers the handshake transcript through server Finished, including ALPN, **not** the later SSH identifications ([RFC 8446 §§7.1, 7.5](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.5)). Round 8B should define how to bind both strings explicitly; decide which already authenticated facts to encode again, domain separation, label, unambiguous context encoding, output length, signature input and whether explicit confirmation is needed. A custom exporter is not automatically the registered [RFC 9266 §2](https://www.rfc-editor.org/rfc/rfc9266.html#section-2) `tls-exporter` binding. Require agreement and negative test vectors for role reversal, changed comments, different profiles, identities and fresh connections. No construction or equivalence to the SSH exchange hash is asserted here.
+
+### Agent compatibility question
+
+OpenSSH's [`session-bind@openssh.com`](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.agent) lets an agent check a host-key signature over a session identifier without knowing the socket type. [The agent](https://github.com/openssh/openssh-portable/blob/master/ssh-agent.c) verifies the **raw identifier octets**, not the SSH `string` length prefix used to carry them. TLS `CertificateVerify` signs a TLS context and transcript hash, not this identifier. Neither that TLS proof nor an SSH host proof is the user's authentication signature.
+
+**Candidate for review, not part of the base grammar:** the server could produce an SSH signature using the same host key authenticated by TLS, over exactly its **locally derived, connection-specific** identifier. Never sign an identifier supplied by a peer. Put domain separation in the derivation, not a prefix on the signed bytes. Derive the identifier independently of this signature. The client must verify the proof locally against its own identifier and the authenticated host key before using it with the agent. Do not fall back to unrestricted signing if a required proof is missing or invalid.
+
+A separately specified proof record could follow `V_S` and precede `SERVICE_ACCEPT` in the same server flight. Keep the acceptance payload at 17 octets. **Do not send an unsolicited proof in this profile.** A proof would add its full framed length to the server flight's 278-octet budget and require corresponding client receive credit. It also costs another server signature before user authentication; a TLS-only signer may not support SSH signatures at all. Round 8B must evaluate signer availability, mandatory versus negotiated use, signaling, downgrade resistance, encoding and size limits before defining any record.
+
+**Later test, not evidence of compatibility:** use a stock OpenSSH `ssh-agent` and a disposable destination-restricted key. Check actual authorization of a userauth signing request, not just a successful session-bind response. Expect signing for a valid proof and allowed destination; require refusal or safe local failure for a mismatched host or session, a denied destination, or unavailable proof. Test forwarded agent chains and host-bound userauth separately.
 
 ## 6. Beyond service acceptance
 

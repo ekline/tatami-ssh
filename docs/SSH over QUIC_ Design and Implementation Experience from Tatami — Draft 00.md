@@ -345,17 +345,7 @@ Candidate contents include:
 * global requests and their responses; and
 * other SSH state that cannot naturally be associated with an individual channel.
 
-The exact stream direction, stream type, creation rules, and bootstrap procedure remain to be specified.
-
-In particular, the design must answer whether the control stream is:
-
-* a conventional bidirectional QUIC stream;
-* a specially typed QUIC stream;
-* created by a fixed endpoint;
-* negotiated explicitly; or
-* established using some other deterministic rule.
-
-Section 7 proposes a deterministic mapping for review.
+Section 7 proposes reserving client-initiated bidirectional stream 0 for the lifetime of the connection. Its ID identifies the role without a type prefix. Only identification and service selection are in the proposed bootstrap grammar; the other candidate uses above remain open.
 
 ### 6.3. SSH channel streams
 
@@ -462,21 +452,29 @@ This separation is intentional. It permits interoperability testing against conv
 
 ## 7. Connection Bootstrap
 
-**Provisional, Round 8A.** This section summarizes the [experimental profile under review](quic-bootstrap.md), not implemented behaviour. The diagnostic in Appendix A exchanges no SSH records.
+**Provisional, Round 8A.1.** This section summarizes the [experimental profile under review](quic-bootstrap.md), not implemented behaviour. The diagnostic in Appendix A exchanges no SSH records.
 
 ### 7.1. Transport prerequisites
 
-The proposal uses QUIC v1 with a full TLS 1.3 handshake, directly over UDP (port 22 by configurable convention), without HTTP/3, resumption or 0-RTT. Both peers require the negotiated ALPN `tatami-ssh/0`, an unregistered experimental value distinct from `tatami-diag/0`. Before sending SSH bytes, the client verifies the TLS handshake and applies its SSH fingerprint or `known_hosts` policy to the complete SSH host-key blob converted from the server's TLS raw public key ([RFC 7250](https://www.rfc-editor.org/rfc/rfc7250.html)). There is no SSH key exchange, `NEWKEYS` or transport compression.
+Use QUIC v1 with a full TLS 1.3 handshake, without HTTP/3, resumption or 0-RTT. The configurable default UDP/22 is assigned to SSH, not evidence of a standardized QUIC binding. Require exact experimental ALPN `tatami-ssh/0`, distinct from `tatami-diag/0`. No other agreement mechanism is defined. Absent agreement fails with TLS `no_application_protocol` (QUIC `0x0178`), not an application error ([RFC 9001 §8.1](https://www.rfc-editor.org/rfc/rfc9001.html#section-8.1)). The identifier is unregistered; register before deployment and distinguish incompatible revisions.
+
+Negotiate `RawPublicKey` via TLS `server_certificate_type` without X.509 fallback ([RFC 7250](https://www.rfc-editor.org/rfc/rfc7250.html)). Before sending SSH bytes, the client completes TLS, verifies server proof of possession and applies its SSH fingerprint or `known_hosts` policy to the converted SSH host-key blob. Start testing with Ed25519; multi-key selection and a minimum interoperable profile remain open. Shared trust does not imply recommending RSA key reuse across signature schemes. There is no SSH key exchange, `NEWKEYS` or transport compression.
 
 ### 7.2. Control stream and records
 
-The client opens bidirectional stream 0 and writes its identification without waiting for the server. This makes the stream visible. Its fixed ID identifies the control stream without a type prefix. The server validates the identification and returns its own on that stream. Both directions stay open for the session; unexpected termination ends the session. The server grants at least one client bidirectional stream. Both sides grant at least 278 initial bytes each at stream and connection level for this exchange ([RFC 9000 §18.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2)).
+The client makes bidirectional stream 0 visible by writing its identification. No type prefix is needed. Both directions stay open for the session; unexpected termination ends it. Recommend one initial client bidirectional slot and 257 + 21 = 278 octets of stream and connection credit per direction for the base exchange. Smaller grants are valid: allow `MAX_STREAMS`, `MAX_STREAM_DATA` and `MAX_DATA` updates, consume incrementally and never wait for data blocked by one's own limits. The absolute bootstrap deadline includes waiting for stream 0 ([RFC 9308 §4.4](https://www.rfc-editor.org/rfc/rfc9308.html#section-4.4)).
 
 Each record starts with a four-octet network-order payload length, independent of QUIC frame boundaries. The first payload per direction is the exact SSH identification content, including any comments, limited to 253 octets. Unlike the line exchange in [RFC 4253 §4.2](https://www.rfc-editor.org/rfc/rfc4253.html#section-4.2), there is no terminator or prelude. Only `2.0` is accepted. Subsequent records contain one SSH message number and its ordinary fields. Check the state-specific length before buffering the body; the proposed control payload ceiling is 65,536 octets.
 
 ### 7.3. Service selection
 
-The two identifications and authenticated TLS context supply inputs for a session binding whose construction remains open (§5.3). Only after local derivation succeeds would the client request `ssh-userauth` and the server accept that exact service using `SSH_MSG_SERVICE_REQUEST` and `SSH_MSG_SERVICE_ACCEPT` on stream 0. Each payload is 17 octets ([RFC 4253 §10](https://www.rfc-editor.org/rfc/rfc4253.html#section-10)). Malformed or unexpected records and bootstrap timeout terminate the connection. Acceptance selects the service; it does not authenticate the user. Channel opening, credit mapping and cross-stream ordering remain separate questions.
+Two possible application flights are `V_C` then `SSH_MSG_SERVICE_REQUEST` and `V_S` then `SSH_MSG_SERVICE_ACCEPT`. Each service payload is 17 octets for `ssh-userauth` ([RFC 4253 §10](https://www.rfc-editor.org/rfc/rfc4253.html#section-10)). The request carries no identity, credentials or proof. Sending it without waiting for `V_S` or local binding derivation can save one application RTT; neither coalescing nor pipelining is required.
+
+After verifying client Finished, the server validates `V_C` and promptly sends `V_S` even if the request is delayed. It derives its binding before processing the request, then commits acceptance of the exact available service to ordered output before handoff. No acknowledgement of `V_S` is needed. The client validates `V_S`, derives its binding and validates the matching acceptance before handoff. It sends no user authentication request until then and until any required host proof verifies. Acceptance proves neither user identity nor binding agreement.
+
+Process each direction in order, not by read boundaries or inferred peer timing. Keep a bounded suffix under backpressure; apply no authentication effects before handoff. Discard pending data and close on malformed or out-of-phase records when processed, or on timeout (proposed application error `0x01`). The base grammar admits no other bootstrap messages.
+
+Implementation stops at binding inputs ready pending Round 8B (§5.3). A separate SSH host proof for agent use is a review question, not a record in this grammar. Channel opening, window mapping and cross-stream ordering remain open.
 
 ## Appendix A. Implementation Status and Evidence (2026-09-20, updated 2026-09-26)
 
