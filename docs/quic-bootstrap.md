@@ -1,6 +1,6 @@
 # SSH over QUIC: connection bootstrap
 
-**Round 8A.3 · experimental proposal under review.** This is a candidate wire profile, not an accepted specification, registered protocol or implementation claim. It takes one fresh QUIC connection through acceptance of `ssh-userauth`, **not** user authentication. The binding construction is a prerequisite for completing that path, not a value this proposal invents.
+**Round 8B.2 · experimental proposal under review.** This is a candidate wire profile, not an accepted specification, registered protocol or implementation claim. Bootstrap ends at acceptance of `ssh-userauth`, **not** user authentication. [Section 5](#5-round-8b-session-binding-review) proposes how to derive the identifier needed for that path; the §4 implementation stop remains in force.
 
 **Evidence today.** The [QUIC handshake observer](quic-observer-readiness.md) demonstrates QUIC v1, TLS 1.3, ALPN negotiation, raw server keys, shared SSH trust decisions and availability of the regular TLS exporter. It opens no application stream and sends no SSH bytes. Its example ALPN `tatami-diag/0`, UDP 4433 default and discarded exporter probe do not bootstrap SSH. The [workspace decisions](decisions.md) on identification (W-12), identity (W-36–W-43) and compression (W-44) remain in force. Everything below about the new wire profile is proposed.
 
@@ -127,7 +127,7 @@ sequenceDiagram
 | Service | Require an outstanding request and validate the matching acceptance. | Require the exact request and service availability; queue matching acceptance. |
 | Handoff | Only after successful derivation and validated acceptance. | Only after committing the whole acceptance to ordered output ahead of any later records, not on peer acknowledgement. |
 
-**Implementation stop: binding inputs ready.** The remaining transitions describe the proposal pending Round 8B, not a working service path. No dummy binding, diagnostic substitute or authentication bypass. Service acceptance is neither authentication nor evidence that both endpoints derived the same identifier.
+**Implementation stop: binding inputs ready.** Derivation and the remaining transitions await review of the §5 candidate; they are not a working service path. No dummy binding, diagnostic substitute or authentication bypass. Service acceptance is neither authentication nor evidence that both endpoints derived the same identifier.
 
 QUIC orders bytes within each direction, not across directions. Decode in order and apply each record only when its local gate permits. Preserve the unsent suffix on short writes. Retain a bounded unread suffix when blocked, stop reading when storage or output capacity is exhausted, and resume buffered work before reading more. Do not infer when the peer saw a response from read boundaries, callbacks or acknowledgements. No authentication effects before handoff. On failure discard pending input and output.
 
@@ -165,9 +165,73 @@ After identification and before handoff, the base grammar is closed. Unlike [RFC
 
 ## 5. Round 8B: session binding review
 
-Specify how to supply the session identifier used by [RFC 4252 §7](https://www.rfc-editor.org/rfc/rfc4252.html#section-7) public-key authentication. Require access to this connection's **regular** TLS 1.3 exporter, negotiated profile/ALPN, authenticated server SSH blob and exact role-ordered `V_C`, `V_S`. The server uses its presented identity, not the client's local trust configuration. Do not use an early exporter, addresses, connection IDs or mutable key phases. Do not expose exporter secrets to the SSH engine or logs.
+SSH user authentication needs a session identifier. TCP retains the first SSH exchange hash ([RFC 4253 §7.2](https://www.rfc-editor.org/rfc/rfc4253.html#section-7.2)). QUIC has no SSH key exchange. This candidate supplies the identifier without reproducing that hash, deriving SSH traffic keys or authenticating the user.
 
-The regular exporter secret covers the handshake transcript through server Finished, including ALPN, **not** the later SSH identifications ([RFC 8446 §§7.1, 7.5](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.5)). Round 8B should define how to bind both strings explicitly; decide which already authenticated facts to encode again, domain separation, label, unambiguous context encoding, output length, signature input and whether explicit confirmation is needed. A custom exporter is not automatically the registered [RFC 9266 §2](https://www.rfc-editor.org/rfc/rfc9266.html#section-2) `tls-exporter` binding. Require agreement and negative test vectors for role reversal, changed comments, different profiles, identities and fresh connections. No construction or equivalence to the SSH exchange hash is asserted here.
+**Candidate for review only.** P-04 remains open. This is neither a standard nor an implemented Tatami feature.
+
+### Derivation and encoding
+
+```text
+C = string(ALPN) || string(V_C) || string(V_S) || string(K_S)
+SID = TLS-Exporter("EXPERIMENTAL-tatami-ssh-session-id-v0", C, 32)
+```
+
+Both endpoints concatenate the four [RFC 4251 §5](https://www.rfc-editor.org/rfc/rfc4251.html#section-5) binary strings in the order shown, independent of arrival order. Each `string` is a four-octet unsigned big-endian byte count followed by exactly that many octets. There is no outer wrapper around `C`.
+
+- `ALPN` is the selected value `tatami-ssh/0`, without TLS list framing. Both ALPN and the exporter label are ASCII without a trailing NUL. The label is for private experimentation under [RFC 5705 §4](https://www.rfc-editor.org/rfc/rfc5705.html#section-4), distinct from the diagnostic probe. Track exporter-label registration separately from ALPN registration for publication.
+- `V_C` and `V_S` are the exact validated §3 identification payloads, client then server, including all comments and spaces. Never reconstruct them from parsed fields. Include neither CRLF nor a record header in the payload; encode each length once.
+- `K_S` is the complete canonical SSH public-key blob for the raw server key authenticated on this connection. The server uses the key it actually presented; the client converts the authenticated SPKI as in §1. For Ed25519, wrap `string("ssh-ed25519") || string(32-byte public key)` in **one** outer SSH string ([RFC 8709 §4](https://www.rfc-editor.org/rfc/rfc8709.html#section-4)). Exclude DER, textual key lines, fingerprints, trust-source details and local aliases. Require an unambiguous canonical mapping before extending this candidate beyond Ed25519.
+
+Use this connection's **regular** TLS 1.3 exporter with the negotiated cipher suite's hash ([RFC 8446 §7.1](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.1) and [§7.5](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.5)). Pass `C` itself, not its digest. TLS hashes the context and supplies its internal label prefix. Never use the early exporter. This is not the [RFC 9266 §2](https://www.rfc-editor.org/rfc/rfc9266.html#section-2) `tls-exporter` channel binding.
+
+The regular exporter secret covers the transcript through server Finished, including ALPN and server key material, but predates the SSH identifications. Including both identifications binds those later bytes. Repeating ALPN and `K_S` makes the SSH profile and key representation explicit at the cost of requiring canonical encoding. Neither repeated field independently authenticates the peer.
+
+### Lifetime and use in user authentication
+
+Apply §§1 and 4: complete the handshake, agree on ALPN, require client acceptance of server identity and trust, and require the server to verify client Finished. Each endpoint derives locally once both identifications are fixed and it has validated the peer's. The client may pipeline its service request; the server processes the request and the client acts on acceptance only after their respective local derivations succeed. Missing inputs or exporter failure take the §4 failure path, with no placeholder, alternate label or fallback.
+
+Keep one SID across all streams, migration and QUIC key updates. Exclude addresses, connection IDs and key phases. Derive anew on reconnect. Pass only the 32 SID octets to the SSH engine, never TLS secrets or an exporter handle. Never log live SIDs or exporter values. There is no standalone SID record.
+
+For [RFC 4252 §7](https://www.rfc-editor.org/rfc/rfc4252.html#section-7), the user's `publickey` signature covers these bytes in order:
+
+```text
+00 00 00 20 || SID || 0x32
+|| string(user name) || string(service name) || string("publickey")
+|| 0x01 || string(public key algorithm name) || string(user public-key blob)
+```
+
+The first four octets (hex) encode the length of the 32-byte SID. Neither that prefix nor the SID is sent as a request field. The request begins with `0x32` (decimal 50, `SSH_MSG_USERAUTH_REQUEST`); `0x01` is the signature-present boolean. The user public key is distinct in role from the server host key `K_S`. Exclude the signature field and QUIC framing from the signed input.
+
+No separate confirmation message is proposed for this public-key path. Service acceptance does not prove agreement. Verifying the user signature against the server's local SID tests agreement at the server; the client receives no separate server-signed confirmation. Revisit this before adding methods without a session-bound signature.
+
+### Public synthetic example
+
+These public test data check serialization and exporter calculation, not a handshake or a way to obtain live secrets. Use the [RFC 8032 §7.1 TEST 1](https://www.rfc-editor.org/rfc/rfc8032.html#section-7.1) public key, ALPN `tatami-ssh/0`, `V_C` = `SSH-2.0-client` and `V_S` = `SSH-2.0-server test`. The four encoded fields concatenate to 112 octets; the final field contains a 51-octet blob. Ignore line breaks in this hex encoding of `C`:
+
+```text
+0000000c746174616d692d7373682f30
+0000000e5353482d322e302d636c69656e74
+000000135353482d322e302d7365727665722074657374
+000000330000000b7373682d6564323535313900000020
+d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+```
+
+For this fixture only, use SHA-256 and the synthetic 32-byte `exporter_master_secret` containing `0x00, 0x01, …, 0x1f` in order. Start directly at RFC 8446 §7.5 with that secret and the exact label above, not at the handshake key schedule. The digest below checks serialization only.
+
+```text
+SHA-256(C)
+05369c596ea01ffe61ffb484491f5c1a157a61df6cef856fb26cd7402d54f742
+SID
+c566f15312485681945e84df9178e25922078c405983cfd66a3686cc1a76811b
+SID if only V_C and V_S are exchanged (incorrect role order)
+04dbe4a117adfbcedcdca93cf6f4491587b1bdffd9703c8327f30e9099a21aa3
+SID if only V_S gains one trailing 0x20 (length 20, C length 113)
+f0eeab22da3681af9614aec63e1ea82b6039fe93d15a426a10cf827274c305f5
+```
+
+Each mutation starts from the original fixture, not the preceding variant. Swapping identical strings would not change `C`. These checks do not authorize alternative live profiles.
+
+**Review evidence.** Require a second implementation to reproduce the example. Plan tests for different valid host keys, maximum-length identifications, rejection of wrong ALPN before derivation, freshness on reconnect and stability across migration and key updates. The [Round 8B.1 SSH-pin test](../crates/tatami_ssh_quic/tests/host_key.rs) demonstrates only peer agreement and reconnect freshness under a diagnostic label with an SSH pin, not this construction.
 
 ### Agent compatibility question
 
@@ -175,19 +239,19 @@ The regular exporter secret covers the handshake transcript through server Finis
 
 OpenSSH's [`session-bind@openssh.com`](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.agent) lets an agent check a host-key signature over a session identifier without knowing the socket type. [The agent](https://github.com/openssh/openssh-portable/blob/master/ssh-agent.c) verifies the **raw identifier octets**, not the SSH `string` length prefix used to carry them. TLS `CertificateVerify` signs a TLS context and transcript hash, not this identifier. Neither that TLS proof nor an SSH host proof is the user's authentication signature.
 
-**Candidate for review, not part of the base grammar:** the server could produce an SSH signature using the same host key authenticated by TLS, over exactly its **locally derived, connection-specific** identifier. Never sign an identifier supplied by a peer. Put domain separation in the derivation, not a prefix on the signed bytes. Derive the identifier independently of this signature. The client must verify the proof locally against its own identifier and the authenticated host key before using it with the agent. Do not fall back to unrestricted signing if a required proof is missing or invalid.
+**Candidate for review, not part of the base grammar:** the server could produce an SSH signature using the same host key authenticated by TLS, over the **raw 32 octets of its locally derived, connection-specific SID**, without an SSH string length prefix. Never sign a peer-supplied SID. Put domain separation in the derivation, not a prefix on the signed bytes. Derive the identifier independently of this signature. The client must verify the proof locally against its own identifier and the authenticated host key before using it with the agent. If local policy requires a proof that the profile cannot supply or the client cannot verify, fail that path without relaxing restrictions.
 
 **Round 8B key-policy question:** evaluate Ed25519 first. Separate TCP and QUIC RSA keys alone do not resolve cross-scheme use. Even a QUIC-only RSA key could sign TLS `CertificateVerify` with PSS ([RFC 8446 §4.4.3](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.3)) and the candidate SSH proof with PKCS#1 v1.5 ([RFC 8332 §3](https://www.rfc-editor.org/rfc/rfc8332.html#section-3)). Review that combination against [RFC 8017 §6](https://www.rfc-editor.org/rfc/rfc8017.html#section-6) before selecting a key profile.
 
 A separately specified proof record could follow `V_S` and precede `SERVICE_ACCEPT` in the same server flight. Keep the acceptance payload at 17 octets. **Do not send an unsolicited proof in this profile.** Round 8B must verify whether the proposed server host signature, all proof fields and framing fit alongside the maximum base exchange within the client's recommended initial stream and connection grants. At 4,096 octets, that leaves `4,096 − 278 = 3,818` octets for the complete proof record if no other data consumes credit. It also costs another server signature before user authentication; a TLS-only signer may not support SSH signatures at all. Round 8B must evaluate signer availability, mandatory versus negotiated use, signaling, downgrade resistance, encoding and size limits before defining any record.
 
-**Later test, not evidence of compatibility:** use a stock OpenSSH `ssh-agent` and a disposable destination-restricted key. Check actual authorization of a userauth signing request, not just a successful session-bind response. Expect signing for a valid proof and allowed destination; require refusal or safe local failure for a mismatched host or session, a denied destination, or unavailable proof. Test forwarded agent chains and host-bound userauth separately.
+**Separate end-to-end review, not a compatibility claim:** require an authorization test with an unmodified OpenSSH `ssh-agent` and a disposable destination-restricted key. Check actual authorization of a userauth signing request, not just a successful session-bind response. Expect signing for a valid proof and allowed destination; require refusal or safe local failure for a mismatched host or session, a denied destination, or unavailable proof. Test forwarded agent chains and host-bound userauth separately.
 
 ## 6. Beyond service acceptance
 
 ### Stream limits and user authentication
 
-**Proposal for the later channel profile.** Bootstrap ends at service acceptance. The implementation stop at binding inputs ready pending Round 8B remains unchanged.
+**Proposal for the later channel profile.** Bootstrap ends at service acceptance. The §4 implementation stop at binding inputs ready remains in force pending review of §5.
 
 The server should defer additional client bidirectional slots until **full** authentication. Neither `SERVICE_ACCEPT`, a failed method nor partial multi-factor success triggers the grant ([RFC 4252 §5.1](https://www.rfc-editor.org/rfc/rfc4252.html#section-5.1)). On success, promptly grant enough slots for operations allowed by policy. Never wait for `STREAMS_BLOCKED` to grant credit needed for progress. The server can queue QUIC `MAX_STREAMS` (bidirectional frame type `0x12`, not an SSH message) alongside `SSH_MSG_USERAUTH_SUCCESS`. Either can arrive first. No extra acknowledgement is required, but waiting for the other condition can still add latency.
 

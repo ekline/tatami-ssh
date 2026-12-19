@@ -8,6 +8,10 @@ This is the current design and implementation handoff. The historical checkpoint
 
 ## 0. Implementation status — through round 7B
 
+**[Round 8B.2 — candidate QUIC session identifier](quic-bootstrap.md#5-round-8b-session-binding-review).**
+P-04 remains open. The synthetic example is for independent review;
+implementation still stops at binding inputs ready.
+
 **[Round 8A.4 — agent and key policy](agent-and-key-policy.md) — planned.**
 Round 9 targets TCP `publickey` login with an existing local agent and no
 private-key file accessible to the client. Round 8B must review [restricted-key
