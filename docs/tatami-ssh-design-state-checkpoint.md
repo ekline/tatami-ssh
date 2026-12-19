@@ -8,6 +8,13 @@ This is the current design and implementation handoff. The historical checkpoint
 
 ## 0. Implementation status — through round 7B
 
+**[Round 8A.4 — agent and key policy](agent-and-key-policy.md) — planned.**
+Round 9 targets TCP `publickey` login with an existing local agent and no
+private-key file accessible to the client. Round 8B must review [restricted-key
+proofs and RSA scheme separation](quic-bootstrap.md#agent-compatibility-question).
+A native daemon, forwarding and server host-key signing are independent later
+milestones.
+
 **[Round 8A.3 — stream counts](quic-bootstrap.md#stream-limits-and-user-authentication) — proposal only.**
 Recommend one client-initiated bidirectional slot for control stream 0,
 no server-initiated slots and no unidirectional slots initially. A zero-start
@@ -92,7 +99,7 @@ The round summaries retain the executable names used at the time. For current
 | SFTP / file transfer | Direction recorded (W-25); nothing implemented | — |
 | Git server and SSHFS interoperability | Planned: Git clone, fetch and push with restricted accounts after `exec`; SSHFS mounts and filesystem operations with SFTP v3. Verify both OpenSSH roles over TCP, then Tatami over TCP and QUIC. | [Acceptance tests](architecture.md#git-server-and-sshfs-interoperability) |
 | Userauth, channels/data/window/EOF/close, PTY/exec/forwarding | Not started. Milestones: (1) automated TCP rekey scheduling (7B, implemented); (2) QUIC mapping proposal then implementation (below); (3) hostname resolution review (explicit shared resolver interface, DNSSEC/SSHFP policy explicit, logical trust name kept separate); (4) first authenticated command (`publickey`, channel data/windows, stdout/stderr, EOF/CLOSE, exit status against OpenSSH, then QUIC; process boundaries specified first); (5) Git server and SSHFS interoperability (above). PTY/shell and forwarding/SOCKS remain separate milestones. | — |
-| Deferred host-identity work | Encrypted host keys, signing agent/HSM, `@cert-authority`/host certificates, implicit `~/.ssh` files and enrollment, SSHFP/DNSSEC verification | — |
+| Deferred host-identity work | Encrypted host keys, server host-key signing via agent/HSM, `@cert-authority`/host certificates, implicit `~/.ssh` files and enrollment, SSHFP/DNSSEC verification | — |
 | QUIC bootstrap and mapping (AQ-015, AQ-018–AQ-023, AQ-026, P-04) | Control framing, ALPN and identification proposed, not adopted. Exporter construction, channel framing and association remain open; observer (b) still blocked. | [Round 8A proposal](quic-bootstrap.md) |
 
 **Protocol notes from the observer (round 2):** RFC 4253 §4.2 prelude lines are a server privilege; the observer classifies non-`SSH-` client bytes as unexpected input rather than a prelude (W-19). A client `1.99` identification is an anomaly to report, not a licence for SSH-1 behaviour. RFC 8308 `no-flow-control` requires a single simultaneous channel and is not a template for the multichannel QUIC mapping; the observer sends no `KEXINIT` and therefore neither offers nor receives `EXT_INFO` (see `specification-inventory.md` §2). None of this settles AQ-015/AQ-018–AQ-023/AQ-026.

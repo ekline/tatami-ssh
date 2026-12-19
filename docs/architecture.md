@@ -429,8 +429,11 @@ after user authentication, or in the proposed QUIC record layer.
    search domains, split DNS; explicit DNSSEC/SSHFP policy (an AD bit from an
    arbitrary resolver is not validation); DNS I/O outside the portable core;
    a pure-Rust stub resolver evaluated, none selected.
-4. **First authenticated command:** `publickey` userauth in `tatami_ssh_auth`
-   consuming `session_id` (contract §2.2 item 6), a `session` channel with
+4. **First authenticated command:** [Round 9](agent-and-key-policy.md) plans
+   `publickey` userauth in `tatami_ssh_auth`, consuming the transport's session
+   binding (contract §2.2 item 6) and constructing the signature input. A Unix
+   adapter handles the operator's existing agent outside the portable engine.
+   Follow login with a `session` channel with
    `exec`, data, window accounting (EID 3878), stdout/stderr, `EOF`/`CLOSE`
    and exit status against OpenSSH, then over QUIC, with server
    privilege/environment/process boundaries specified before Tatami starts
@@ -442,7 +445,8 @@ after user authentication, or in the proposed QUIC record layer.
 PTY/`shell` and forwarding/SOCKS remain separate milestones. A second cipher
 and `hmac-sha2-256` require a specified negotiation path (W-30 gap).
 
-Deferred host-identity work: encrypted host keys, signing agents/HSMs,
+A native agent daemon and agent forwarding are independent later milestones.
+Deferred host-identity work: encrypted host keys, server host-key signing via agents/HSMs,
 `@cert-authority` and host certificates, implicit `~/.ssh` files and
 enrollment, SSHFP/DNSSEC verification.
 

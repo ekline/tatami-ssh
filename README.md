@@ -474,15 +474,17 @@ Ordinary `cargo test` never depends on nightly, cargo-fuzz or the corpora.
    instead of `ToSocketAddrs` (TCP) and first-address (QUIC); deadlines,
    A/AAAA racing, caching, search domains, split DNS; explicit DNSSEC and
    SSHFP policy. The logical trust name stays separate (W-38).
-4. **First authenticated command:** `publickey` userauth, channel data and
-   windows, stdout/stderr, `EOF`/`CLOSE` and exit status against OpenSSH,
-   then over QUIC; server privilege/process boundaries specified first.
+4. **First authenticated command:** Round 9 targets `publickey` login with
+   [the operator's existing SSH agent](docs/agent-and-key-policy.md). Then test
+   channel data and windows, stdout/stderr, `EOF`/`CLOSE` and exit status
+   against OpenSSH, then over QUIC; specify server privilege/process boundaries first.
 5. **[Git server and SSHFS interoperability](docs/architecture.md#git-server-and-sshfs-interoperability):**
    test clone, fetch and push via non-PTY `exec`, and real SSHFS mounts via
    SFTP v3 (W-25). Test OpenSSH as both client and server over TCP, and
    Tatami peers over TCP and QUIC. PTY/shell and forwarding/SOCKS remain
    separate milestones.
 
-Also deferred: encrypted host keys, signing agents/HSMs, `@cert-authority`
+A native agent daemon and agent forwarding remain separate future work.
+Also deferred: encrypted host keys, agent/HSM signing of server host keys, `@cert-authority`
 and host certificates, implicit `~/.ssh` files and enrollment, and SSHFP/DNSSEC
 verification.
