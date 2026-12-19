@@ -178,7 +178,7 @@ fn raw_public_key_peer_identity_is_the_spki_and_x509_peer_identity_is_the_certif
             .export_keying_material(&mut b, b"EXPERIMENTAL-tatami-ssh-binding-v0", b"ctx")
             .is_ok()
     );
-    assert_eq!(a, b);
+    assert!(a == b, "peer exports differ with a raw public key");
 
     // X.509: the same accessor yields the certificate DER.
     let x509 = raw_handshake(

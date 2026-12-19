@@ -79,7 +79,7 @@ fn exporter_is_unavailable_before_the_handshake_completes() {
         !export(&h.client, &mut out, LABEL, CONTEXT),
         "export before the handshake must fail"
     );
-    assert_eq!(out, [0u8; 32], "buffer untouched on failure");
+    assert!(out == [0u8; 32], "failed export modified the buffer");
 }
 
 #[test]
@@ -92,8 +92,8 @@ fn exporter_matches_across_ends_and_separates_labels_contexts_lengths_and_connec
     let mut server_out = [0u8; 32];
     assert!(export(&h.client, &mut client_out, LABEL, CONTEXT));
     assert!(export(server, &mut server_out, LABEL, CONTEXT));
-    assert_eq!(client_out, server_out, "same label/context must agree");
-    assert_ne!(client_out, [0u8; 32]);
+    assert!(client_out == server_out, "same label/context must agree");
+    assert!(client_out != [0u8; 32], "exporter returned all zeros");
 
     let mut other_label = [0u8; 32];
     assert!(export(
@@ -102,7 +102,7 @@ fn exporter_matches_across_ends_and_separates_labels_contexts_lengths_and_connec
         b"EXPERIMENTAL-tatami-other-label",
         CONTEXT
     ));
-    assert_ne!(other_label, client_out, "label must separate outputs");
+    assert!(other_label != client_out, "label must separate outputs");
 
     let mut other_context = [0u8; 32];
     assert!(export(
@@ -111,17 +111,16 @@ fn exporter_matches_across_ends_and_separates_labels_contexts_lengths_and_connec
         LABEL,
         b"other-context"
     ));
-    assert_ne!(other_context, client_out, "context must separate outputs");
+    assert!(other_context != client_out, "context must separate outputs");
 
     let mut empty_context = [0u8; 32];
     assert!(export(&h.client, &mut empty_context, LABEL, b""));
-    assert_ne!(empty_context, client_out);
+    assert!(empty_context != client_out, "empty context repeated output");
 
     let mut longer = [0u8; 64];
     assert!(export(&h.client, &mut longer, LABEL, CONTEXT));
-    assert_ne!(
-        &longer[..32],
-        &client_out[..],
+    assert!(
+        longer[..32] != client_out[..],
         "HKDF-Expand output depends on the requested length"
     );
 
@@ -136,9 +135,9 @@ fn exporter_matches_across_ends_and_separates_labels_contexts_lengths_and_connec
         LABEL,
         CONTEXT
     ));
-    assert_eq!(second, second_server);
-    assert_ne!(
-        second, client_out,
+    assert!(second == second_server, "peer exports differ on reconnect");
+    assert!(
+        second != client_out,
         "a new connection must have new exporter output"
     );
     let _ = (h.endpoints(), h2.endpoints());

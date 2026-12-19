@@ -26,7 +26,7 @@ use tatami_ssh_quic::diag::rustls;
 use tatami_ssh_quic::diag::server::{DiagServerConfig, HandshakeOutcome};
 use tatami_ssh_quic::diag::tls::{
     ClientTrust, ServerIdentityMode, SshHostTrust, SshIdentityCheck, client_crypto_recording,
-    identity_slot, provider,
+    hello_slot, identity_slot, provider, server_crypto,
 };
 use tatami_ssh_quic::keys::Sha256Fingerprint;
 
@@ -133,6 +133,48 @@ fn host_key_with_ssh_pin_completes_and_reports_the_ssh_fingerprint() {
     let (fp, decision) = judged(&client.ssh_identity);
     assert_eq!(fp, Sha256Fingerprint::of_blob(&k.blob));
     assert!(decision.is_trusted());
+}
+
+#[test]
+fn ssh_pinned_host_exporter_agrees_across_peers_and_changes_on_reconnect() {
+    let k = key();
+    let connect_and_export = || {
+        let alpn = [ALPN.to_vec()];
+        let slot = identity_slot();
+        let client = client_crypto_recording(&pin(&k), &alpn, slot.clone()).unwrap();
+        let server = server_crypto(
+            &host(&k).into(),
+            &alpn,
+            hello_slot(),
+            ServerIdentityMode::RawPublicKey,
+        )
+        .unwrap();
+        let hs = raw_handshake(client, server, "localhost", Duration::from_secs(5), 1_000).unwrap();
+        assert!(hs.completed(), "SSH-pinned handshake did not complete");
+        let (fp, decision) = judged(&slot.lock().unwrap());
+        assert_eq!(fp, Sha256Fingerprint::of_blob(&k.blob));
+        assert!(decision.is_trusted());
+
+        // Same probe inputs as exporter.rs, not an SSH session identifier.
+        let label = b"EXPERIMENTAL-tatami-ssh-binding-v0";
+        let context = b"tatami-test-context";
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        let peer = hs.server.as_ref().expect("server connection");
+        for (conn, out) in [(&hs.client, &mut a), (peer, &mut b)] {
+            assert!(
+                conn.crypto_session()
+                    .export_keying_material(out, label, context)
+                    .is_ok(),
+                "export failed after handshake completion"
+            );
+        }
+        assert!(a == b, "peer exports differ");
+        a
+    };
+    let first = connect_and_export();
+    let second = connect_and_export();
+    assert!(first != second, "fresh connection repeated exporter output");
 }
 
 #[test]
