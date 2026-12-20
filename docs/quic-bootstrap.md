@@ -231,7 +231,9 @@ f0eeab22da3681af9614aec63e1ea82b6039fe93d15a426a10cf827274c305f5
 
 Each mutation starts from the original fixture, not the preceding variant. Swapping identical strings would not change `C`. These checks do not authorize alternative live profiles.
 
-**Review evidence.** Require a second implementation to reproduce the example. Plan tests for different valid host keys, maximum-length identifications, rejection of wrong ALPN before derivation, freshness on reconnect and stability across migration and key updates. The [Round 8B.1 SSH-pin test](../crates/tatami_ssh_quic/tests/host_key.rs) demonstrates only peer agreement and reconnect freshness under a diagnostic label with an SSH pin, not this construction.
+**Review evidence.** The [Round 8B.3 offline test](../crates/tatami_ssh_quic/tests/session_binding_vectors.rs) reproduces the public 112-octet `C`, its SHA-256 digest and all three SIDs (baseline, exchanged identifications, and a trailing space in `V_S`). It also checks serialization of two 253-octet identifications, not enforcement of the limit. This is not a QUIC login. Security review, reproduction by a second implementation and interoperability with an independent peer are still required.
+
+Plan tests for different valid host keys, identification length enforcement, rejection of wrong ALPN before derivation, freshness on reconnect and stability across migration and key updates. The [Round 8B.1 SSH-pin test](../crates/tatami_ssh_quic/tests/host_key.rs) demonstrates only peer agreement and reconnect freshness under a diagnostic label with an SSH pin, not this construction.
 
 ### Agent compatibility question
 
