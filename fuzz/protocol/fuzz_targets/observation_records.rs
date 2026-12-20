@@ -1,5 +1,5 @@
 #![no_main]
-//! `tatami_ssh::server::observe::Encoder` on constructed `ListenerEvent`s whose
+//! `tatami_ssh_cli::server::observe::Encoder` on constructed `ListenerEvent`s whose
 //! untrusted fields are mutated, checked against `serde_json`, an
 //! independent RFC 3339 formatter, closed code sets and a derived size bound
 //! (`state_support::record_ref`).
@@ -88,7 +88,7 @@ use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use serde_json::{Value as J, json};
-use tatami_ssh::server::observe::{
+use tatami_ssh_cli::server::observe::{
     Encoder, SCHEMA_VERSION, observation_record, rfc3339, summary_record,
 };
 use tatami_ssh_fuzz_protocol::state_support::json_ref::{self, Node, decode_hex_lower};

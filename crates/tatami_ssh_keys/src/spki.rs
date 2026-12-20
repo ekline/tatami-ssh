@@ -35,6 +35,9 @@ use core::fmt;
 
 #[cfg(feature = "ed25519")]
 use crate::blob::{ED25519_BLOB_LEN, ED25519_PUBLIC_KEY_LEN, encode_ed25519_blob};
+use crate::der::{self, Reader, TAG_BIT_STRING, TAG_OID, TAG_SEQUENCE};
+#[cfg(feature = "rsa")]
+use crate::der::{TAG_INTEGER, TAG_NULL};
 #[cfg(feature = "ed25519")]
 use crate::ed25519::Ed25519PublicKey;
 use crate::error::KeyError;
@@ -90,13 +93,6 @@ const KNOWN_CURVES: &[(&[u8], &str)] = &[
     (&[0x2b, 0x81, 0x04, 0x00, 0x23], "secp521r1"),
     (&[0x2b, 0x81, 0x04, 0x00, 0x0a], "secp256k1"),
 ];
-
-const TAG_INTEGER: u8 = 0x02;
-const TAG_BIT_STRING: u8 = 0x03;
-#[cfg(feature = "rsa")]
-const TAG_NULL: u8 = 0x05;
-const TAG_OID: u8 = 0x06;
-const TAG_SEQUENCE: u8 = 0x30;
 
 /// Why bytes are not a supported SPKI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,115 +221,40 @@ impl fmt::Display for SpkiError {
 
 impl core::error::Error for SpkiError {}
 
-/// A minimal strict DER reader for the fixed SPKI shapes.
-struct Der<'a> {
-    rest: &'a [u8],
-}
-
-impl<'a> Der<'a> {
-    /// Reads one TLV with tag `tag`, returning its content.
-    fn read(&mut self, tag: u8, field: &'static str) -> Result<&'a [u8], SpkiError> {
-        let (&found, after_tag) = self
-            .rest
-            .split_first()
-            .ok_or(SpkiError::Truncated { field })?;
-        if found != tag {
-            return Err(SpkiError::UnexpectedTag {
+/// The strict DER reader's failures are SPKI failures, one for one.
+impl From<der::Error> for SpkiError {
+    fn from(e: der::Error) -> Self {
+        match e {
+            der::Error::Truncated { field } => SpkiError::Truncated { field },
+            der::Error::UnexpectedTag {
                 field,
-                expected: tag,
+                expected,
                 found,
-            });
-        }
-        let (&first, mut after_len) = after_tag
-            .split_first()
-            .ok_or(SpkiError::Truncated { field })?;
-        let len = match first {
-            0..=0x7f => usize::from(first),
-            0x81 => {
-                let (&b, rest) = after_len
-                    .split_first()
-                    .ok_or(SpkiError::Truncated { field })?;
-                if b < 0x80 {
-                    return Err(SpkiError::NonCanonicalLength { field });
-                }
-                after_len = rest;
-                usize::from(b)
-            }
-            0x82 => {
-                if after_len.len() < 2 {
-                    return Err(SpkiError::Truncated { field });
-                }
-                let (bytes, rest) = after_len.split_at(2);
-                let n = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
-                if n < 0x100 {
-                    return Err(SpkiError::NonCanonicalLength { field });
-                }
-                after_len = rest;
-                n
-            }
-            // Indefinite (0x80) is forbidden in DER; longer forms cannot
-            // describe anything that fits a key structure honestly.
-            _ => return Err(SpkiError::NonCanonicalLength { field }),
-        };
-        if after_len.len() < len {
-            return Err(SpkiError::Truncated { field });
-        }
-        let (content, rest) = after_len.split_at(len);
-        self.rest = rest;
-        Ok(content)
-    }
-
-    /// Reads a minimal positive INTEGER and returns its magnitude without
-    /// the sign-padding zero.
-    #[cfg(feature = "rsa")]
-    fn positive_integer(&mut self, field: &'static str) -> Result<&'a [u8], SpkiError> {
-        let v = self.read(TAG_INTEGER, field)?;
-        match v {
-            [] => Err(SpkiError::NonCanonicalInteger { field }),
-            [b, ..] if b & 0x80 != 0 => Err(SpkiError::NonCanonicalInteger { field }),
-            [0, next, ..] if next & 0x80 == 0 => Err(SpkiError::NonCanonicalInteger { field }),
-            [0] => Err(SpkiError::NonCanonicalInteger { field }),
-            [0, rest @ ..] => Ok(rest),
-            _ => Ok(v),
-        }
-    }
-
-    fn finish(&self, field: &'static str) -> Result<(), SpkiError> {
-        if self.rest.is_empty() {
-            Ok(())
-        } else {
-            Err(SpkiError::TrailingBytes {
+            } => SpkiError::UnexpectedTag {
                 field,
-                count: self.rest.len(),
-            })
+                expected,
+                found,
+            },
+            der::Error::NonCanonicalLength { field } => SpkiError::NonCanonicalLength { field },
+            der::Error::TrailingBytes { field, count } => SpkiError::TrailingBytes { field, count },
+            #[cfg(feature = "rsa")]
+            der::Error::NonCanonicalInteger { field } => SpkiError::NonCanonicalInteger { field },
         }
     }
-}
-
-/// DER tag-length-value with a minimal length (lengths up to 65535).
-fn tlv(tag: u8, content: &[u8], out: &mut Vec<u8>) {
-    out.push(tag);
-    let len = content.len();
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len < 0x100 {
-        out.extend_from_slice(&[0x81, len as u8]);
-    } else {
-        debug_assert!(len <= 0xffff, "SPKI structures are far below 64 KiB");
-        out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
-    }
-    out.extend_from_slice(content);
 }
 
 /// A minimal positive DER INTEGER for a magnitude with no leading zero.
-#[cfg_attr(not(feature = "rsa"), allow(dead_code))]
+///
+/// No validated key has an empty magnitude (the `crate::rsa` policy rejects
+/// it). One is still written as it always was here, with empty content,
+/// rather than as the zero that [`der::push_integer`] writes.
+#[cfg(feature = "rsa")]
 fn positive_integer(magnitude: &[u8], out: &mut Vec<u8>) {
-    let mut content = Vec::with_capacity(magnitude.len() + 1);
-    if magnitude.first().is_some_and(|b| b & 0x80 != 0) {
-        content.push(0);
+    if magnitude.is_empty() {
+        der::tlv(TAG_INTEGER, &[], out);
+    } else {
+        der::push_integer(magnitude, out);
     }
-    content.extend_from_slice(magnitude);
-    tlv(TAG_INTEGER, &content, out);
 }
 
 fn known(table: &[(&[u8], &'static str)], oid: &[u8]) -> Option<&'static str> {
@@ -342,13 +263,13 @@ fn known(table: &[(&[u8], &'static str)], oid: &[u8]) -> Option<&'static str> {
 
 /// Parses any supported SPKI into a validated [`HostKey`].
 pub fn host_key_from_spki(spki: &[u8]) -> Result<HostKey, SpkiError> {
-    let mut outer = Der { rest: spki };
+    let mut outer = Reader { rest: spki };
     let body = outer.read(TAG_SEQUENCE, "SubjectPublicKeyInfo")?;
     outer.finish("SubjectPublicKeyInfo")?;
 
-    let mut fields = Der { rest: body };
+    let mut fields = Reader { rest: body };
     let alg = fields.read(TAG_SEQUENCE, "AlgorithmIdentifier")?;
-    let mut alg_fields = Der { rest: alg };
+    let mut alg_fields = Reader { rest: alg };
     let oid = alg_fields.read(TAG_OID, "algorithm OID")?;
     let params = alg_fields.rest;
 
@@ -380,7 +301,7 @@ pub fn host_key_from_spki(spki: &[u8]) -> Result<HostKey, SpkiError> {
         }
         #[cfg(feature = "rsa")]
         OID_RSA_ENCRYPTION => {
-            let mut p = Der { rest: params };
+            let mut p = Reader { rest: params };
             let null = p
                 .read(TAG_NULL, "RSA parameters")
                 .map_err(|_| SpkiError::ParametersInvalid)?;
@@ -390,10 +311,10 @@ pub fn host_key_from_spki(spki: &[u8]) -> Result<HostKey, SpkiError> {
             if unused != 0 {
                 return Err(SpkiError::NonZeroUnusedBits(unused));
             }
-            let mut k = Der { rest: key };
+            let mut k = Reader { rest: key };
             let seq = k.read(TAG_SEQUENCE, "RSAPublicKey")?;
             k.finish("RSAPublicKey")?;
-            let mut ints = Der { rest: seq };
+            let mut ints = Reader { rest: seq };
             let n = ints.positive_integer("modulus")?;
             let e = ints.positive_integer("publicExponent")?;
             ints.finish("RSAPublicKey body")?;
@@ -406,7 +327,7 @@ pub fn host_key_from_spki(spki: &[u8]) -> Result<HostKey, SpkiError> {
         }
         #[cfg(feature = "ecdsa-p256")]
         OID_EC_PUBLIC_KEY => {
-            let mut p = Der { rest: params };
+            let mut p = Reader { rest: params };
             let curve = p
                 .read(TAG_OID, "EC parameters")
                 .map_err(|_| SpkiError::ParametersInvalid)?;
@@ -438,20 +359,20 @@ pub fn host_key_spki(key: &HostKey) -> Vec<u8> {
         #[cfg(feature = "rsa")]
         HostKey::Rsa(k) => {
             let mut alg = Vec::new();
-            tlv(TAG_OID, OID_RSA_ENCRYPTION, &mut alg);
-            tlv(TAG_NULL, &[], &mut alg);
+            der::tlv(TAG_OID, OID_RSA_ENCRYPTION, &mut alg);
+            der::tlv(TAG_NULL, &[], &mut alg);
             let mut ints = Vec::new();
             positive_integer(k.modulus(), &mut ints);
             positive_integer(k.exponent(), &mut ints);
             let mut rsa_key = Vec::new();
-            tlv(TAG_SEQUENCE, &ints, &mut rsa_key);
+            der::tlv(TAG_SEQUENCE, &ints, &mut rsa_key);
             let mut bit_string = alloc::vec![0u8];
             bit_string.extend_from_slice(&rsa_key);
             let mut body = Vec::new();
-            tlv(TAG_SEQUENCE, &alg, &mut body);
-            tlv(TAG_BIT_STRING, &bit_string, &mut body);
+            der::tlv(TAG_SEQUENCE, &alg, &mut body);
+            der::tlv(TAG_BIT_STRING, &bit_string, &mut body);
             let mut out = Vec::new();
-            tlv(TAG_SEQUENCE, &body, &mut out);
+            der::tlv(TAG_SEQUENCE, &body, &mut out);
             out
         }
         #[cfg(feature = "ecdsa-p256")]
@@ -492,11 +413,11 @@ pub fn ed25519_public_key_from_spki(spki: &[u8]) -> Result<Ed25519PublicKey, Spk
 /// The algorithm OID of a (well-formed) SPKI, for error reporting.
 #[cfg(feature = "ed25519")]
 fn spki_algorithm_oid(spki: &[u8]) -> Option<&[u8]> {
-    let mut outer = Der { rest: spki };
+    let mut outer = Reader { rest: spki };
     let body = outer.read(TAG_SEQUENCE, "").ok()?;
-    let mut fields = Der { rest: body };
+    let mut fields = Reader { rest: body };
     let alg = fields.read(TAG_SEQUENCE, "").ok()?;
-    Der { rest: alg }.read(TAG_OID, "").ok()
+    Reader { rest: alg }.read(TAG_OID, "").ok()
 }
 
 /// The DER SPKI for an Ed25519 `key` (always [`ED25519_SPKI_LEN`] bytes).
@@ -712,6 +633,7 @@ mod tests {
 #[cfg(all(test, feature = "rsa"))]
 mod rsa_tests {
     use super::*;
+    use crate::der::tlv;
     use crate::test_vectors::*;
 
     #[test]
@@ -841,6 +763,21 @@ mod rsa_tests {
     }
 
     #[test]
+    fn integer_writer_keeps_its_encoding_of_an_empty_magnitude() {
+        // Unreachable through the public API; pinned so sharing the writer
+        // with `openssh_key` (where empty is zero, `02 01 00`) changes
+        // nothing here.
+        let mut out = Vec::new();
+        positive_integer(&[], &mut out);
+        assert_eq!(out, [TAG_INTEGER, 0]);
+
+        let mut out = Vec::new();
+        positive_integer(&[0x7f], &mut out);
+        positive_integer(&[0x80], &mut out);
+        assert_eq!(out, [TAG_INTEGER, 1, 0x7f, TAG_INTEGER, 2, 0, 0x80]);
+    }
+
+    #[test]
     fn rsa_pss_and_other_algorithms_are_named() {
         let mut spki = b64(RSA_2048_SPKI);
         // rsaEncryption ...01.01.01 -> id-RSASSA-PSS ...01.01.0a
@@ -871,6 +808,7 @@ mod rsa_tests {
 #[cfg(all(test, feature = "ecdsa-p256"))]
 mod p256_tests {
     use super::*;
+    use crate::der::tlv;
     use crate::test_vectors::*;
 
     fn err(bytes: &[u8]) -> SpkiError {

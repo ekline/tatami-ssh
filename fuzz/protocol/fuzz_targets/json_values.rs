@@ -1,5 +1,5 @@
 #![no_main]
-//! `tatami_ssh::json::Value` serialization and `tatami_ssh::text` escaping against
+//! `tatami_ssh_cli::json::Value` serialization and `tatami_ssh_cli::text` escaping against
 //! independent references (`state_support::json_ref`) and `serde_json`.
 //!
 //! # Input layout
@@ -53,8 +53,8 @@
 //!   quoted form in a JSON string round-trips through the tokenizer.
 
 use libfuzzer_sys::fuzz_target;
-use tatami_ssh::json::Value;
-use tatami_ssh::text::{escape_bytes, quoted};
+use tatami_ssh_cli::json::Value;
+use tatami_ssh_cli::text::{escape_bytes, quoted};
 use tatami_ssh_fuzz_protocol::state_support::json_ref::{
     self, Node, collect_strings, decode_hex_lower, scan_strings, unescape_terminal,
 };

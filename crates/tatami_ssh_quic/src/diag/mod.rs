@@ -57,10 +57,11 @@
 //! | [`tls`] | rustls glue: recording `ResolvesServerCert`, pinned verifiers, SSH host-key verifier, QUIC crypto configs |
 //! | [`server`] | `DiagServerConfig`, sans-I/O `ServerCore`, `DiagServer` (bound UDP socket, blocking run), events |
 //! | [`client`] | `DiagClientConfig`, sans-I/O `ClientCore`, blocking `run`, `ClientOutcome` |
-//! | [`inmem`] | Two cores exchanging datagrams through queues, for tests |
+//! | `inmem` | Two cores exchanging datagrams through queues, for tests; compiled only with the `test-util` feature |
 
 pub mod client;
 pub mod identity;
+#[cfg(any(test, feature = "test-util"))]
 pub mod inmem;
 pub mod server;
 pub mod tls;
@@ -73,12 +74,13 @@ pub use quinn_proto;
 pub use rustls;
 
 use std::net::SocketAddr;
-use std::string::String;
+use std::string::{String, ToString as _};
 use std::sync::Arc;
 use std::time::Duration;
 use std::vec::Vec;
 
 use quinn_proto::{EndpointConfig, IdleTimeout, TransportConfig, VarInt};
+use tatami_ssh_wire::text::Escaped;
 
 /// QUIC version this backend speaks and accepts (RFC 9000).
 pub const QUIC_VERSION_1: u32 = 0x0000_0001;
@@ -224,17 +226,7 @@ impl EndpointResponse {
 #[must_use]
 pub fn bounded_escaped(bytes: &[u8], max: usize) -> String {
     let n = bytes.len().min(max);
-    let mut out = String::with_capacity(n);
-    for &b in &bytes[..n] {
-        match b {
-            b'\\' => out.push_str("\\\\"),
-            0x20..=0x7e => out.push(char::from(b)),
-            _ => {
-                use core::fmt::Write as _;
-                let _ = write!(out, "\\x{b:02x}");
-            }
-        }
-    }
+    let mut out = Escaped::new(&bytes[..n]).to_string();
     if bytes.len() > n {
         out.push_str("...");
     }

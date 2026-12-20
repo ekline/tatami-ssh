@@ -4,7 +4,7 @@ Status through round 6. Observer **(a)** below — the TLS/QUIC handshake
 observer — is **implemented** as `tatami_ssh_quic::diag` behind the
 `quinn-backend` feature (W-31). The current commands are `tatamid observe
 --transport quic` and `tatami handshake --transport quic` behind the
-facade feature `quic-diag` (W-35; originally separate `tatami-quic-*`
+`tatami_ssh_cli` feature `quic-diag` (W-35; originally separate `tatami-quic-*`
 binaries). Observer **(b)** — the SSH-over-QUIC observer — is **not
 started**; every mapping question it depends on remains open (P-03–P-05,
 AQ-015, AQ-018–AQ-023, AQ-026). Sections 1 and 2 distinguish the two observers; §3 records the backend decision, §4 the corrections
@@ -25,22 +25,22 @@ SSH payloads (W-44).
 |---|---|
 | Backend: `quinn-proto` 0.11.18 (`rustls-ring`, `ring`), `rustls` 0.23.45 (`ring`, `std`, `tls12`), `rcgen` 0.13.2 for test identities; MSRV stays 1.85 | `crates/tatami_ssh_quic/Cargo.toml`, `crypto-provider-audit.md`, `cargo tree -p tatami_ssh_quic --features quinn-backend` |
 | Sans-I/O cores (`ServerCore`, `ClientCore`) driven by a blocking UDP loop; no async runtime | `crates/tatami_ssh_quic/src/diag/{server,client,udp}.rs` |
-| Full handshake completes on both ends; offered vs negotiated ALPN and SNI consistent; exporter available after completion | `tests/inmem_handshake.rs::matching_identity_and_alpn_completes_on_both_sides`, `tests/loopback.rs::matching_handshake_over_loopback`, `tatami_ssh/tests/quic_cli.rs::end_to_end_handshake_with_pin_and_exporter_probe` |
+| Full handshake completes on both ends; offered vs negotiated ALPN and SNI consistent; exporter available after completion | `tests/inmem_handshake.rs::matching_identity_and_alpn_completes_on_both_sides`, `tests/loopback.rs::matching_handshake_over_loopback`, `tatami_ssh_cli/tests/quic_cli.rs::end_to_end_handshake_with_pin_and_exporter_probe` |
 | Wrong certificate pin fails at the client with `certificate_unknown` (alert 46 via rustls `CertificateError::Other`); the server records `Failed`, `ConnectionLost`, still with the offered ClientHello and the negotiated ALPN | `tests/inmem_handshake.rs::wrong_pin_fails_with_certificate_error_on_both_sides`, `tests/loopback.rs::wrong_identity_over_loopback` |
 | ALPN mismatch fails with `no_application_protocol` (alert 120, "peer doesn't support any known protocol") | `tests/inmem_handshake.rs::alpn_mismatch_fails_with_no_application_protocol`, `tests/loopback.rs::wrong_alpn_over_loopback` |
 | No listener → `TimedOut` at the client deadline, `datagrams_received == 0` | `tests/loopback.rs::no_listener_times_out_within_the_deadline`, `tests/inmem_handshake.rs::client_into_blackhole_times_out_at_its_deadline` |
-| `require_validation` → one Retry, two `Incoming`, accepted connection reports `peer_address_validated: true`, `validation_method: retry_token` | `tests/loopback.rs::require_validation_sends_retry_and_reports_validated_peer`, `tatami_ssh/tests/quic_cli.rs::require_validation_is_visible_in_records` |
+| `require_validation` → one Retry, two `Incoming`, accepted connection reports `peer_address_validated: true`, `validation_method: retry_token` | `tests/loopback.rs::require_validation_sends_retry_and_reports_validated_peer`, `tatami_ssh_cli/tests/quic_cli.rs::require_validation_is_visible_in_records` |
 | Exporter: fails before completion (buffer untouched), equal at both ends, differs by label, context, length and connection | `tests/exporter.rs` |
 | RFC 7250 raw public keys work end to end; `peer_identity()` is the 44-byte SPKI DER; wrong SPKI pin fails; no silent downgrade in either direction; three fingerprints of one Ed25519 key differ | `tests/rpk.rs` |
 | No SSH byte on the wire: every captured datagram checked for `SSH-` | `tests/inmem_handshake.rs::assert_no_ssh_bytes` |
 | 0-RTT never attempted (`zero_rtt_attempted: false` both ends) | `tests/inmem_handshake.rs` |
 | (Round 5) SSH host key as raw public key: SSH-blob pin and `known_hosts` succeed; wrong pin, changed key, revoked key, a port-22 entry for UDP 4433 and negated entries fail; a certificate peer is refused by SSH trust; an X.509 client is refused by a host-key server; a host key cannot be presented as a certificate; a trusted key with a foreign `CertificateVerify` signature fails | `tatami_ssh_quic/tests/host_key.rs` (in-memory) |
-| (Round 5) Same key served by OpenSSH `sshd` on TCP port P and the QUIC observer with `--host-key` on UDP port P; one `known_hosts` entry accepts both; same fingerprint as `ssh-keygen -lf`; SSHFP from the QUIC raw key equals the TCP one and `ssh-keygen -r` | `tatami_ssh/tests/host_identity.rs` (passed locally with `OpenSSH_10.2p1`; skips without OpenSSH except under `TATAMI_REQUIRE_OPENSSH=1`, which CI sets) |
+| (Round 5) Same key served by OpenSSH `sshd` on TCP port P and the QUIC observer with `--host-key` on UDP port P; one `known_hosts` entry accepts both; same fingerprint as `ssh-keygen -lf`; SSHFP from the QUIC raw key equals the TCP one and `ssh-keygen -r` | `tatami_ssh_cli/tests/host_identity.rs` (passed locally with `OpenSSH_10.2p1`; skips without OpenSSH except under `TATAMI_REQUIRE_OPENSSH=1`, which CI sets) |
 
 Round 6 tests also cover RSA and P-256 (`tatami_ssh_quic/tests/host_key_types.rs`,
-`tatami_ssh/tests/host_identity.rs`); see the [CI evidence](../README.md#checks).
+`tatami_ssh_cli/tests/host_identity.rs`); see the [CI evidence](../README.md#checks).
 The original round 4 tests passed on the development machine on 2026-09-20
-(`cargo test -p tatami_ssh_quic --features quinn-backend`; `cargo test -p tatami_ssh
+(`cargo test -p tatami_ssh_quic --features quinn-backend`; `cargo test -p tatami_ssh_cli
 --features std,tcp,quic-diag --test quic_cli`). This is a loopback experiment with
 Tatami on both ends; **no interoperability with any other QUIC or TLS
 implementation is claimed**, and the ALPN value is unregistered.

@@ -759,21 +759,26 @@ impl OpeningEngine {
         }
         match self.consume_reply(target) {
             ReplyTarget::Pending(handle) => {
-                let Some(State::PendingOutgoing {
-                    channel_type,
-                    local_number,
-                    local,
-                }) = self.get(handle).cloned()
-                else {
-                    unreachable!("locate_reply returned a pending outgoing slot")
-                };
-                self.set(
-                    handle,
-                    State::Established {
+                // `locate_reply` found this slot pending. Take its state
+                // rather than clone it; anything else is put back untouched.
+                let slot = &mut self.slots[handle.index as usize];
+                let (channel_type, local_number, local) = match slot.state.take() {
+                    Some(State::PendingOutgoing {
+                        channel_type,
                         local_number,
-                        peer_number,
-                    },
-                );
+                        local,
+                    }) => (channel_type, local_number, local),
+                    other => {
+                        slot.state = other;
+                        return Err(Violation::UnknownRecipient {
+                            recipient: msg.recipient_channel,
+                        });
+                    }
+                };
+                slot.state = Some(State::Established {
+                    local_number,
+                    peer_number,
+                });
                 self.pending_outgoing -= 1;
                 Ok(Event::Established {
                     handle,

@@ -1,5 +1,5 @@
 //! `tatamid observe --transport quic`: options, identity loading, JSON Lines
-//! records and a blocking `run` over [`tatami_ssh_quic::diag::server`].
+//! records and a blocking `run` over [`tatami_ssh::quic::diag::server`].
 //!
 //! # `quic_handshake_observation` record
 //!
@@ -23,14 +23,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tatami_ssh_keys::openssh_key::{HostPrivateKey, MAX_PRIVATE_KEY_BYTES, PrivateKeyError};
-use tatami_ssh_quic::diag::identity::{
+use tatami_ssh::keys::openssh_key::{HostPrivateKey, MAX_PRIVATE_KEY_BYTES, PrivateKeyError};
+use tatami_ssh::quic::diag::identity::{
     HostKeyIdentity, IdentityError, PresentedIdentity, ServerIdentity, TestIdentity,
 };
-use tatami_ssh_quic::diag::server::{
+use tatami_ssh::quic::diag::server::{
     BindError, DiagServer, DiagServerConfig, HandshakeObservation, ServerEvent, StopHandle, Summary,
 };
-use tatami_ssh_quic::diag::{DEFAULT_HANDSHAKE_TIMEOUT, QUIC_VERSION_1};
+use tatami_ssh::quic::diag::{DEFAULT_HANDSHAKE_TIMEOUT, QUIC_VERSION_1};
 
 use super::time::{millis, now_rfc3339, rfc3339};
 use super::{bytes_list, bytes_value, string_list};
@@ -105,7 +105,7 @@ pub enum RunError {
     /// Identity could not be loaded or generated.
     Identity(IdentityError),
     /// The host key file could not be read (size, permissions, I/O).
-    HostKeyFile(crate::host::files::FileError),
+    HostKeyFile(tatami_ssh::host::files::FileError),
     /// The host key file is not a supported key.
     HostKey {
         /// The file.
@@ -232,9 +232,9 @@ pub fn prepare(options: Options) -> Result<Prepared, RunError> {
 /// writing any copy. The provider re-validates the converted key and proves
 /// possession before any socket exists (see `HostKeyIdentity`).
 pub fn load_host_key(path: &std::path::Path) -> Result<HostKeyIdentity, RunError> {
-    use tatami_ssh_keys::openssh_key::PrivateKeyFormat;
-    use tatami_ssh_quic::diag::identity::PrivateKeyEncoding;
-    let text = crate::host::files::read_private_key(path, MAX_PRIVATE_KEY_BYTES)
+    use tatami_ssh::keys::openssh_key::PrivateKeyFormat;
+    use tatami_ssh::quic::diag::identity::PrivateKeyEncoding;
+    let text = tatami_ssh::host::files::read_private_key(path, MAX_PRIVATE_KEY_BYTES)
         .map_err(RunError::HostKeyFile)?;
     let key = HostPrivateKey::from_openssh(&text).map_err(|error| RunError::HostKey {
         path: path.to_path_buf(),

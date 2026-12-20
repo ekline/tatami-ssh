@@ -20,7 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tatami_ssh::quic_diag::server::SCHEMA_VERSION;
+use tatami_ssh_cli::quic_diag::server::SCHEMA_VERSION;
 
 const SERVER: &str = env!("CARGO_BIN_EXE_tatamid");
 const CLIENT: &str = env!("CARGO_BIN_EXE_tatami");

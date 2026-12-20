@@ -1,9 +1,13 @@
 //! Reusable SSH client and server composition.
 //!
-//! `tatami_ssh` is the application-facing facade. It owns the reusable [`client`]
-//! and [`server`] modules, application configuration, filesystem and policy
-//! integrations, and (behind `std`) the host adapters in `host`. It does not
-//! duplicate protocol state machines that belong to lower packages.
+//! `tatami_ssh` is the application-facing library facade. It re-exports the
+//! protocol packages (`keys`, `auth`, `connection` and the optional `tcp`
+//! and `quic` bindings), owns the reusable [`client`] and [`server`] modules
+//! (documentation-only scaffolds today), the host trust selection in `trust`
+//! and (behind `std`) the host adapters in `host`. It does not duplicate
+//! protocol state machines that belong to lower packages. The command-line
+//! programs (`tatami`, `tatamid`) and their diagnostic modules live in
+//! `tatami_ssh_cli`, which depends on this crate only.
 //!
 //! # Features
 //!
@@ -12,8 +16,10 @@
 //! | `tcp` | Enables the `tatami_ssh_tcp` binding, re-exported as `tcp`. |
 //! | `quic` | Enables the `tatami_ssh_quic` binding, re-exported as `quic`. |
 //! | `std` | Enables `host` and forwards `std` to any enabled binding. |
-//! | `kex` | Enables the portable TCP key-exchange profile in `tatami_ssh_tcp` and `tatami_ssh_keys`, and with `std` the `client::handshake` module and the `tatami handshake` command. |
-//! | `quic-diag` | Enables the host-only QUIC/TLS diagnostic backend and, with `tcp`, the `--transport quic` mode of the `tatami handshake` and `tatamid observe` commands. |
+//! | `kex` | Enables the portable TCP key-exchange profile in `tatami_ssh_tcp` and `tatami_ssh_keys`, and with `std` the `trust` module. |
+//! | `quic-diag` | Enables the host-only QUIC/TLS diagnostic backend in `tatami_ssh_quic`, and with it `trust` and `host::files::read_private_key`. |
+//! | `rsa`, `ecdsa-p256` | Enable RSA / ECDSA P-256 host keys in `tatami_ssh_keys` (and `tatami_ssh_quic` when present) and the `ring`-backed verification provider `host::signature`. Host-only: imply `std` and `kex`. |
+//! | `openssh-hashed-hosts` | Enables legacy hashed `known_hosts` names in `tatami_ssh_keys`. |
 //!
 //! `std` never selects a transport on its own: with `std` alone, no binding
 //! is compiled. Bindings are independent; either, both or neither may be
@@ -22,16 +28,10 @@
 //!
 //! # Binaries
 //!
-//! `tatami` and `tatamid` are built only with `std,tcp`. The
-//! client offers the TCP initial-offer probe (`client::probe`) and, when
-//! `kex` is also enabled, the active TCP handshake (`client::handshake`),
-//! which performs key exchange, verifies the host signature against an
-//! operator-supplied `SHA256:` pin and requests `ssh-userauth` but never
-//! authenticates a user. The server offers the TCP diagnostic observer
-//! (`server::observe`), which performs no key exchange. When `quic-diag` is
-//! also enabled, both binaries accept `--transport quic` for the
-//! experimental QUIC/TLS handshake diagnostic (`quic_diag`); there are no
-//! separate QUIC binaries.
+//! This crate builds no binaries. `tatami` and `tatamid`, the TCP
+//! initial-offer probe, the active TCP handshake, the TCP diagnostic
+//! observer and the QUIC/TLS handshake diagnostic are in `tatami_ssh_cli`,
+//! whose features mirror this crate's by name.
 //!
 //! # Portability
 //!
@@ -40,7 +40,6 @@
 //! even in host builds.
 
 #![no_std]
-#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 extern crate alloc;
@@ -56,11 +55,7 @@ pub use tatami_ssh_quic as quic;
 pub use tatami_ssh_tcp as tcp;
 
 pub mod client;
-pub mod json;
-#[cfg(feature = "quic-diag")]
-pub mod quic_diag;
 pub mod server;
-pub mod text;
 #[cfg(all(feature = "std", any(feature = "kex", feature = "quic-diag")))]
 pub mod trust;
 

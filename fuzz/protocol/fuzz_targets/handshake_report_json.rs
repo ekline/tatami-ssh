@@ -1,5 +1,5 @@
 #![no_main]
-//! `tatami_ssh::client::handshake::Report::{to_json, write_text}` on reports
+//! `tatami_ssh_cli::client::handshake::Report::{to_json, write_text}` on reports
 //! assembled from their public fields.
 //!
 //! # Input layout
@@ -56,8 +56,8 @@ use libfuzzer_sys::fuzz_target;
 use serde_json::Value as J;
 use std::path::PathBuf;
 
-use tatami_ssh::client::handshake::{Completion, Report, TrustConfig, TrustConfigError};
 use tatami_ssh::host::files::FileError;
+use tatami_ssh_cli::client::handshake::{Completion, Report, TrustConfig, TrustConfigError};
 use tatami_ssh_fuzz_protocol::kex_support::base64;
 use tatami_ssh_fuzz_protocol::kex_support::crypto::HarnessRng;
 use tatami_ssh_fuzz_protocol::kex_support::lists::{Lists, methods};

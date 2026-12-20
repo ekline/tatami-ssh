@@ -97,634 +97,52 @@
 //! [`HandshakeReport`] contains no secret: algorithm names, the host-key
 //! fingerprint and blob length, counters, flags and the outcome. Keys, the
 //! shared secret and the ephemeral scalar are zeroized when dropped.
+//!
+//! [`InputBuffer`]: crate::initial::InputBuffer
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use rand_core::{CryptoRngCore, RngCore};
-use sha2::{Digest, Sha256};
-use tatami_ssh_keys::algorithm::SignatureScheme;
-use tatami_ssh_keys::blob::{PublicKeyBlob, SignatureBlob};
-use tatami_ssh_keys::error::KeyError;
-use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
-use tatami_ssh_keys::host_key::HostKey;
+use rand_core::CryptoRngCore;
 use tatami_ssh_keys::provider::SignatureProvider;
-use tatami_ssh_keys::trust::{HostIdentity, TrustDecision, UntrustedReason};
-use tatami_ssh_wire::ext_info::{ExtInfo, ExtInfoError};
-use tatami_ssh_wire::kex::{KexEcdhInit, KexEcdhReply, NewKeys};
-use tatami_ssh_wire::kexinit::{KexInit, OwnedKexInit};
+use tatami_ssh_keys::trust::TrustDecision;
+use tatami_ssh_wire::ext_info::ExtInfo;
+use tatami_ssh_wire::kexinit::OwnedKexInit;
+use tatami_ssh_wire::msg;
 use tatami_ssh_wire::transport::{
     Debug as DebugMsg, Disconnect, Ignore, ServiceAccept, ServiceRequest, Unimplemented,
     disconnect_reason,
 };
-use tatami_ssh_wire::{EncodeError, MessageError, msg};
-use zeroize::{Zeroize, Zeroizing};
 
-use crate::gcm::{AeadDirection, LENGTH_LEN, OpenError, OpenStep, SealError, TAG_LEN};
 pub use crate::ident::OwnedIdentification;
-use crate::ident::{
-    IdentAnomaly, IdentError, IdentLimits, IdentStep, IdentificationReader,
-    InvalidLocalIdentification, build_identification,
-};
+use crate::ident::{IdentStep, IdentificationReader};
+use crate::initial::MsgName;
 pub use crate::initial::SkippedMessage;
-use crate::initial::{InitialLimits, InputBuffer, InputOverflow, MsgName};
-use crate::negotiate::{
-    ClientProposal, HostKeyAlgorithms, KexPolicy, Negotiated, NegotiationError, StrictKex,
-    negotiate,
+use crate::transcript::SessionId;
+
+mod config;
+mod engine;
+mod link;
+mod outcome;
+mod padding;
+mod report;
+mod schedule;
+mod service;
+
+pub use config::{
+    COMPLETE_DESCRIPTION, DEFAULT_SOFTWARE_VERSION, HandshakeConfig, REKEY_DESCRIPTION,
 };
-use crate::packet::{
-    HEADER_LEN, PacketError, PacketLimits, PacketStep, decode_initial_packet,
-    encode_initial_packet_with,
+use engine::{Core, ReplyFacts};
+pub use outcome::{HandshakeInitError, HandshakeOutcome, LimitKind, Phase, ProtocolViolation};
+pub use report::{
+    Advertised, ExtInfoSummary, HandshakeReport, HostIdentityOwned, HostKeySummary,
+    ServerDisconnect, Step,
 };
-use crate::transcript::{
-    ClientEphemeral, ExchangeHashInputs, KexError, KeySchedule, KeySet, PendingEphemeral,
-    SessionId, exchange_hash,
-};
-
-/// Software version token sent in the client identification.
-pub const DEFAULT_SOFTWARE_VERSION: &str = crate::probe::DEFAULT_SOFTWARE_VERSION;
-
-/// Description sent in the final `DISCONNECT` after `SERVICE_ACCEPT`.
-pub const COMPLETE_DESCRIPTION: &[u8] = b"tatami diagnostic complete";
-
-/// Description sent in the `DISCONNECT` that answers a re-exchange request.
-pub const REKEY_DESCRIPTION: &[u8] = b"rekeying is not supported by this diagnostic";
-
-/// Configuration for one handshake. Numeric limits are local policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HandshakeConfig {
-    /// `softwareversion` token for the client identification.
-    pub software_version: String,
-    /// Allowed key exchanges. The default prefers RFC 10042, but permits RFC 8731.
-    pub kex_policy: KexPolicy,
-    /// Offer `ext-info-c` and accept a server `EXT_INFO`.
-    pub advertise_ext_info: bool,
-    /// Offer both strict-KEX client markers.
-    pub offer_strict_kex: bool,
-    /// Identification phase limits.
-    pub ident: IdentLimits,
-    /// Packet-length cap for both unprotected and protected packets.
-    pub packet: PacketLimits,
-    /// Maximum packets accepted before the server `NEWKEYS`, inclusive.
-    pub max_pre_kex_packets: usize,
-    /// Maximum framed bytes accepted before the server `NEWKEYS`, inclusive.
-    pub max_pre_kex_bytes: usize,
-    /// Connection-wide cap per direction, including service negotiation and
-    /// every protected rekey packet. Sequence resets do not renew it.
-    /// Only an explicit [`LifetimeQuota`] choice at [`ServiceTransport::schedule`]
-    /// can replace this cap after service acceptance.
-    pub max_protected_packets: usize,
-    /// Maximum `nr-extensions` accepted in `EXT_INFO`.
-    pub max_ext_info_extensions: usize,
-    /// Service requested after `NEWKEYS`; `ssh-userauth` by default.
-    pub service: Vec<u8>,
-    /// Host signature schemes to offer. `None` (the default): every scheme
-    /// this build and the supplied provider can verify, in
-    /// [`SignatureScheme::PREFERENCE`] order. `Some`: exactly this list, in
-    /// this order (to force one scheme); construction fails if one of them
-    /// cannot be verified.
-    pub host_key_algorithms: Option<HostKeyAlgorithms>,
-}
-
-impl Default for HandshakeConfig {
-    fn default() -> Self {
-        let initial = InitialLimits::default();
-        HandshakeConfig {
-            software_version: String::from(DEFAULT_SOFTWARE_VERSION),
-            kex_policy: KexPolicy::default(),
-            advertise_ext_info: true,
-            offer_strict_kex: true,
-            ident: IdentLimits::default(),
-            packet: initial.packet,
-            max_pre_kex_packets: initial.max_packets,
-            max_pre_kex_bytes: initial.max_bytes,
-            max_protected_packets: 64,
-            max_ext_info_extensions: 64,
-            service: tatami_ssh_wire::algorithms::SSH_USERAUTH.to_vec(),
-            host_key_algorithms: None,
-        }
-    }
-}
-
-impl HandshakeConfig {
-    /// Largest amount of unconsumed input the state machine will hold.
-    #[must_use]
-    pub fn buffer_capacity(&self) -> usize {
-        let cap = self.packet.max_packet_length as usize;
-        let unprotected = cap + HEADER_LEN;
-        let protected = cap + LENGTH_LEN + TAG_LEN;
-        let ident = self
-            .ident
-            .max_prelude_line
-            .max(self.ident.max_identification_line);
-        protected.max(unprotected).max(ident) + ident
-    }
-}
-
-/// Where the handshake is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    /// Waiting for the server identification (prelude lines may arrive).
-    ServerIdentification,
-    /// Waiting for the server `KEXINIT`.
-    ServerKexInit,
-    /// The selected method's init (30) was sent; waiting for its reply (31).
-    EcdhReply,
-    /// Signature verified; waiting for [`ClientHandshake::provide_trust`].
-    TrustDecision,
-    /// Client `NEWKEYS` sent; waiting for the server `NEWKEYS`.
-    ServerNewKeys,
-    /// Both directions protected; `SERVICE_REQUEST` sent.
-    Service,
-    /// The caller took over the accepted service; no user login is implied.
-    Established,
-    /// A terminal outcome exists.
-    Finished,
-}
-
-impl Phase {
-    /// Stable, machine-readable name.
-    #[must_use]
-    pub const fn code(self) -> &'static str {
-        match self {
-            Phase::ServerIdentification => "server_identification",
-            Phase::ServerKexInit => "server_kexinit",
-            Phase::EcdhReply => "kex_ecdh_reply",
-            Phase::TrustDecision => "trust_decision",
-            Phase::ServerNewKeys => "server_newkeys",
-            Phase::Service => "service",
-            Phase::Established => "established",
-            Phase::Finished => "finished",
-        }
-    }
-}
-
-impl fmt::Display for Phase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Phase::ServerIdentification => "awaiting server identification",
-            Phase::ServerKexInit => "awaiting server KEXINIT",
-            Phase::EcdhReply => "awaiting key exchange reply",
-            Phase::TrustDecision => "awaiting host trust decision",
-            Phase::ServerNewKeys => "awaiting server NEWKEYS",
-            Phase::Service => "awaiting SERVICE_ACCEPT",
-            Phase::Established => "using the accepted service",
-            Phase::Finished => "finished",
-        })
-    }
-}
-
-/// Owned copy of what a trust policy gets to see.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostIdentityOwned {
-    /// Public-key algorithm name from the blob.
-    pub algorithm: String,
-    /// The complete host-key blob (`K_S`).
-    pub blob: Vec<u8>,
-    /// SHA-256 of `blob`.
-    pub sha256: Sha256Fingerprint,
-}
-
-impl HostIdentityOwned {
-    /// Borrowed view for [`tatami_ssh_keys::trust::HostTrustPolicy::decide`].
-    #[must_use]
-    pub fn as_identity(&self) -> HostIdentity<'_> {
-        HostIdentity {
-            algorithm: self.algorithm.as_bytes(),
-            blob: &self.blob,
-            sha256: self.sha256,
-        }
-    }
-}
-
-/// Result of [`ClientHandshake::step`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Step {
-    /// No progress possible without more input.
-    NeedMore,
-    /// Serialized bytes are waiting in [`ClientHandshake::take_output`].
-    Send,
-    /// The host signature verified; call [`ClientHandshake::provide_trust`]
-    /// before anything else is sent.
-    TrustDecisionRequired(HostIdentityOwned),
-    /// The handshake has finished. Further calls return the same value.
-    Finished(Box<HandshakeOutcome>),
-}
-
-/// A protocol violation that ends the handshake.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProtocolViolation {
-    /// Identification phase failure (including an unsupported version).
-    Ident(IdentError),
-    /// Unprotected packet framing failure.
-    Packet(PacketError),
-    /// Protected packet framing failure other than a tag mismatch.
-    Protected(OpenError),
-    /// A packet had an empty payload.
-    EmptyPayload,
-    /// A recognised message failed to decode.
-    Message {
-        /// Message number.
-        number: u8,
-        /// Decoder error.
-        error: MessageError,
-    },
-    /// `K_S` is malformed or of an unsupported algorithm.
-    HostKey(KeyError),
-    /// `Q_S` is malformed or produced an all-zero secret.
-    Kex(KexError),
-    /// `EXT_INFO` failed validation.
-    ExtInfo(ExtInfoError),
-    /// `SERVICE_ACCEPT` named a different service than requested.
-    ServiceMismatch {
-        /// What we asked for.
-        requested: Vec<u8>,
-        /// What the server accepted.
-        accepted: Vec<u8>,
-    },
-    /// A packet could not be sealed.
-    Seal(SealError),
-    /// A `KEXINIT` payload could not be encoded (cannot happen with the
-    /// fixed proposal; reported rather than panicked on).
-    Encode(EncodeError),
-}
-
-impl fmt::Display for ProtocolViolation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ProtocolViolation::Ident(e) => write!(f, "identification: {e}"),
-            ProtocolViolation::Packet(e) => write!(f, "packet framing: {e}"),
-            ProtocolViolation::Protected(e) => write!(f, "protected packet: {e}"),
-            ProtocolViolation::EmptyPayload => f.write_str("packet with empty payload"),
-            ProtocolViolation::Message { number, error } => {
-                write!(f, "malformed {}: {error}", MsgName(*number))
-            }
-            ProtocolViolation::HostKey(e) => write!(f, "host key: {e}"),
-            ProtocolViolation::Kex(e) => write!(f, "key agreement: {e}"),
-            ProtocolViolation::ExtInfo(e) => write!(f, "EXT_INFO: {e}"),
-            ProtocolViolation::ServiceMismatch {
-                requested,
-                accepted,
-            } => write!(
-                f,
-                "SERVICE_ACCEPT named {} byte(s) of service, not the requested {} byte(s)",
-                accepted.len(),
-                requested.len()
-            ),
-            ProtocolViolation::Seal(e) => write!(f, "sealing: {e}"),
-            ProtocolViolation::Encode(e) => write!(f, "encoding: {e}"),
-        }
-    }
-}
-
-/// Which local budget was exhausted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LimitKind {
-    /// More than [`HandshakeConfig::max_pre_kex_packets`] packets.
-    PreKexPackets {
-        /// The configured limit.
-        limit: usize,
-    },
-    /// More than [`HandshakeConfig::max_pre_kex_bytes`] bytes.
-    PreKexBytes {
-        /// The configured limit.
-        limit: usize,
-    },
-    /// More than [`HandshakeConfig::max_protected_packets`] packets.
-    ProtectedPackets {
-        /// The configured limit.
-        limit: usize,
-    },
-}
-
-impl fmt::Display for LimitKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LimitKind::PreKexPackets { limit } => {
-                write!(f, "more than {limit} packets before NEWKEYS")
-            }
-            LimitKind::PreKexBytes { limit } => write!(f, "more than {limit} bytes before NEWKEYS"),
-            LimitKind::ProtectedPackets { limit } => {
-                write!(f, "more than {limit} protected packets")
-            }
-        }
-    }
-}
-
-/// Terminal outcome of a handshake.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HandshakeOutcome {
-    /// Key exchange, host verification, `NEWKEYS` and `SERVICE_ACCEPT` all
-    /// succeeded and our `DISCONNECT` was queued.
-    Completed,
-    /// The trust policy refused the host key. No `NEWKEYS` was sent.
-    HostNotTrusted {
-        /// The policy's reason.
-        reason: UntrustedReason,
-    },
-    /// The host signature over the exchange hash did not verify (algorithm
-    /// mismatch, malformed blob or invalid signature).
-    SignatureInvalid,
-    /// RFC 4253 §7.1 negotiation failed.
-    NegotiationFailed(NegotiationError),
-    /// A strict-KEX rule was broken.
-    StrictKexViolation {
-        /// What was seen.
-        detail: String,
-    },
-    /// A protocol violation.
-    ProtocolError(ProtocolViolation),
-    /// The server sent `DISCONNECT`.
-    ServerDisconnected {
-        /// Reason code.
-        reason_code: u32,
-        /// Raw description. Untrusted.
-        description: Vec<u8>,
-    },
-    /// The server requested a re-exchange, which this diagnostic does not
-    /// support. The diagnostic queues a `DISCONNECT`; a handed-off transport
-    /// instead fails closed.
-    RekeyNotSupported,
-    /// A message that is not valid in the phase it arrived in.
-    UnexpectedMessage {
-        /// Message number.
-        number: u8,
-        /// Phase it arrived in.
-        phase: Phase,
-    },
-    /// A protected packet failed authentication.
-    TagMismatch,
-    /// The adapter reported end of input.
-    Eof {
-        /// Phase at EOF.
-        phase: Phase,
-    },
-    /// The caller offered more input than the buffer bound allows.
-    InputOverflow(InputOverflow),
-    /// A local budget was exhausted.
-    Limit(LimitKind),
-}
-
-impl HandshakeOutcome {
-    /// Stable, machine-readable code.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        match self {
-            HandshakeOutcome::Completed => "completed",
-            HandshakeOutcome::HostNotTrusted { .. } => "host_not_trusted",
-            HandshakeOutcome::SignatureInvalid => "signature_invalid",
-            HandshakeOutcome::NegotiationFailed(_) => "negotiation_failed",
-            HandshakeOutcome::StrictKexViolation { .. } => "strict_kex_violation",
-            HandshakeOutcome::ProtocolError(_) => "protocol_error",
-            HandshakeOutcome::ServerDisconnected { .. } => "server_disconnected",
-            HandshakeOutcome::RekeyNotSupported => "rekey_not_supported",
-            HandshakeOutcome::UnexpectedMessage { .. } => "unexpected_message",
-            HandshakeOutcome::TagMismatch => "tag_mismatch",
-            HandshakeOutcome::Eof { .. } => "eof",
-            HandshakeOutcome::InputOverflow(_) => "input_overflow",
-            HandshakeOutcome::Limit(_) => "limit",
-        }
-    }
-
-    /// `true` only for [`HandshakeOutcome::Completed`].
-    #[must_use]
-    pub const fn is_complete(&self) -> bool {
-        matches!(self, HandshakeOutcome::Completed)
-    }
-}
-
-impl fmt::Display for HandshakeOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HandshakeOutcome::Completed => f.write_str("complete: service accepted"),
-            HandshakeOutcome::HostNotTrusted { reason } => {
-                write!(f, "host key not trusted: {reason:?}")
-            }
-            HandshakeOutcome::SignatureInvalid => {
-                f.write_str("host signature over the exchange hash is invalid")
-            }
-            HandshakeOutcome::NegotiationFailed(e) => write!(f, "negotiation failed: {e}"),
-            HandshakeOutcome::StrictKexViolation { detail } => {
-                write!(f, "strict KEX violation: {detail}")
-            }
-            HandshakeOutcome::ProtocolError(e) => write!(f, "protocol error: {e}"),
-            HandshakeOutcome::ServerDisconnected { reason_code, .. } => {
-                match disconnect_reason::name(*reason_code) {
-                    Some(name) => write!(f, "server disconnected: {name}"),
-                    None => write!(f, "server disconnected: reason code {reason_code}"),
-                }
-            }
-            HandshakeOutcome::RekeyNotSupported => {
-                f.write_str("server requested a re-exchange; not supported")
-            }
-            HandshakeOutcome::UnexpectedMessage { number, phase } => {
-                write!(f, "unexpected {} while {phase}", MsgName(*number))
-            }
-            HandshakeOutcome::TagMismatch => f.write_str("protected packet failed authentication"),
-            HandshakeOutcome::Eof { phase } => write!(f, "connection closed by peer while {phase}"),
-            HandshakeOutcome::InputOverflow(e) => write!(f, "{e}"),
-            HandshakeOutcome::Limit(l) => write!(f, "limit exceeded: {l}"),
-        }
-    }
-}
-
-impl core::error::Error for HandshakeOutcome {}
-
-impl From<ProtocolViolation> for HandshakeOutcome {
-    fn from(v: ProtocolViolation) -> Self {
-        HandshakeOutcome::ProtocolError(v)
-    }
-}
-
-/// Failure of [`ClientHandshake::new`].
-#[derive(Debug)]
-pub enum HandshakeInitError {
-    /// The configured software version cannot form a valid identification.
-    Identification(InvalidLocalIdentification),
-    /// The entropy source failed.
-    Entropy(rand_core::Error),
-    /// The proposal could not be encoded (cannot happen with the fixed
-    /// lists; surfaced rather than panicked on).
-    Encode(EncodeError),
-    /// A configured host-key algorithm cannot be verified: its key-type
-    /// feature is off, or it needs a signature provider that was not
-    /// supplied or does not support it.
-    HostKeyAlgorithm(SignatureScheme),
-}
-
-impl fmt::Display for HandshakeInitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HandshakeInitError::Identification(e) => write!(f, "{e}"),
-            HandshakeInitError::Entropy(e) => write!(f, "entropy source failed: {e}"),
-            HandshakeInitError::Encode(e) => write!(f, "cannot encode KEXINIT: {e}"),
-            HandshakeInitError::HostKeyAlgorithm(s) => write!(
-                f,
-                "host-key algorithm {s} cannot be verified by this build (feature or signature provider missing)"
-            ),
-        }
-    }
-}
-
-impl core::error::Error for HandshakeInitError {}
-
-/// The two initial proposals.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Advertised {
-    /// Ours, as sent.
-    pub client: OwnedKexInit,
-    /// The server's, if received.
-    pub server: Option<OwnedKexInit>,
-}
-
-/// The presented host key, without the key itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostKeySummary {
-    /// Public-key algorithm.
-    pub algorithm: String,
-    /// SHA-256 of the complete blob (`ssh-keygen -l` form).
-    pub fingerprint: Sha256Fingerprint,
-    /// Length of the blob in bytes.
-    pub blob_len: usize,
-}
-
-/// What the server's `EXT_INFO` said.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ExtInfoSummary {
-    /// An `EXT_INFO` was received as the first protected packet.
-    pub received: bool,
-    /// The `server-sig-algs` name-list, if present.
-    pub server_sig_algs: Option<Vec<String>>,
-    /// Every extension name, known or not, in wire order.
-    pub extension_names: Vec<String>,
-}
-
-/// A server `DISCONNECT`, recorded even when it is not the outcome.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServerDisconnect {
-    /// Reason code.
-    pub reason_code: u32,
-    /// Raw description. Untrusted.
-    pub description: Vec<u8>,
-}
-
-/// Everything observed, with no secret.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HandshakeReport {
-    /// Current phase.
-    pub phase: Phase,
-    /// Our identification without `CR LF` (`V_C`).
-    pub client_identification: Vec<u8>,
-    /// Server lines before its identification. Untrusted text.
-    pub server_prelude_lines: Vec<Vec<u8>>,
-    /// The server identification.
-    pub server_identification: Option<OwnedIdentification>,
-    /// Anomalies of the server identification.
-    pub server_identification_anomalies: Vec<IdentAnomaly>,
-    /// Both `KEXINIT`s.
-    pub advertised: Advertised,
-    /// The negotiation result.
-    pub selected: Option<Negotiated>,
-    /// Strict-KEX markers and decision (client side only until the server
-    /// `KEXINIT` arrives).
-    pub strict_kex: StrictKex,
-    /// Whether the server `KEXINIT` was the first packet after its
-    /// identification.
-    pub kexinit_was_first_packet: Option<bool>,
-    /// `IGNORE`/`DEBUG`/`UNIMPLEMENTED` messages accepted, in order.
-    pub skipped_messages: Vec<SkippedMessage>,
-    /// A wrongly guessed first key-exchange packet was discarded.
-    pub server_guess_discarded: bool,
-    /// The presented host key.
-    pub host_key: Option<HostKeySummary>,
-    /// Whether the host signature verified.
-    pub signature_valid: Option<bool>,
-    /// Why it did not, if it did not.
-    pub signature_error: Option<String>,
-    /// The trust policy's decision.
-    pub trust: Option<TrustDecision>,
-    /// Our `NEWKEYS` was queued.
-    pub newkeys_sent: bool,
-    /// The server `NEWKEYS` was received.
-    pub newkeys_received: bool,
-    /// Protected packets sealed.
-    pub protected_packets_sent: u32,
-    /// Protected packets opened.
-    pub protected_packets_received: u32,
-    /// Sequence number of the next packet we send.
-    pub send_sequence: u32,
-    /// Sequence number of the next packet we expect.
-    pub receive_sequence: u32,
-    /// `EXT_INFO` observations; `Some` once the protected phase began.
-    pub ext_info: Option<ExtInfoSummary>,
-    /// Service named in `SERVICE_ACCEPT`, if received and matching.
-    pub service_accepted: Option<String>,
-    /// A server `DISCONNECT`, if one was received.
-    pub server_disconnect: Option<ServerDisconnect>,
-    /// Terminal outcome, once finished.
-    pub outcome: Option<HandshakeOutcome>,
-    /// Always `false`: this diagnostic never authenticates.
-    pub user_authenticated: bool,
-}
-
-/// Padding bytes for outgoing packets: SHA-256 in counter mode over a seed
-/// drawn once from the injected entropy source. See the module notes. It
-/// deliberately does not implement `CryptoRng`: it is an expander for
-/// padding, never a source of key material.
-struct PaddingSource {
-    seed: Zeroizing<[u8; 32]>,
-    counter: u64,
-    block: Zeroizing<[u8; 32]>,
-    used: usize,
-}
-
-impl PaddingSource {
-    fn new(seed: [u8; 32]) -> Self {
-        PaddingSource {
-            seed: Zeroizing::new(seed),
-            counter: 0,
-            block: Zeroizing::new([0; 32]),
-            used: 32,
-        }
-    }
-}
-
-impl RngCore for PaddingSource {
-    fn next_u32(&mut self) -> u32 {
-        let mut b = [0u8; 4];
-        self.fill_bytes(&mut b);
-        u32::from_le_bytes(b)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut b = [0u8; 8];
-        self.fill_bytes(&mut b);
-        u64::from_le_bytes(b)
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        for d in dest {
-            if self.used == 32 {
-                *self.block = Sha256::new()
-                    .chain_update(*self.seed)
-                    .chain_update(self.counter.to_be_bytes())
-                    .finalize()
-                    .into();
-                self.counter = self.counter.wrapping_add(1);
-                self.used = 0;
-            }
-            *d = self.block[self.used];
-            self.used += 1;
-        }
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.fill_bytes(dest);
-        Ok(())
-    }
-}
+pub use schedule::{KeyUsage, LifetimeQuota, RekeyPolicy, ScheduleError, ScheduledTransport};
+use service::Session;
+pub use service::{ServiceError, ServiceStep, ServiceTransport};
 
 /// Internal result of one processing attempt.
 enum Flow {
@@ -734,100 +152,75 @@ enum Flow {
     NeedMore,
 }
 
-enum ExchangeState {
-    Proposed(PendingEphemeral),
-    AwaitingReply(ClientEphemeral),
-}
-
-/// Replaced as a unit for each exchange. Neither active packet direction nor
-/// the first session identifier belongs to this temporary transcript.
-struct Exchange {
-    i_c: Vec<u8>,
-    i_s: Option<Vec<u8>>,
-    ephemeral: Option<ExchangeState>,
-    negotiated: Option<Negotiated>,
-    guess_discarded: bool,
-    keys: Option<KeySet>,
-}
-
-impl Exchange {
-    fn new(i_c: Vec<u8>, pending: PendingEphemeral) -> Self {
-        Self {
-            i_c,
-            i_s: None,
-            ephemeral: Some(ExchangeState::Proposed(pending)),
-            negotiated: None,
-            guess_discarded: false,
-            keys: None,
-        }
-    }
-
-    fn wrong_guess_pending(&self) -> bool {
-        !self.guess_discarded
-            && self
-                .negotiated
-                .as_ref()
-                .is_some_and(|n| n.server_guess_wrong)
-    }
-}
-
-/// The portable client handshake state machine.
-pub struct ClientHandshake {
-    config: HandshakeConfig,
-    phase: Phase,
-    client_line: Vec<u8>,
-    ident_reader: IdentificationReader,
-    buf: InputBuffer,
-    out: Vec<u8>,
-    /// Outcome to adopt once the queued output has been taken.
-    pending_outcome: Option<HandshakeOutcome>,
-    outcome: Option<HandshakeOutcome>,
-    padding: PaddingSource,
-
-    exchange: Exchange,
-    host_key_algorithms: HostKeyAlgorithms,
+/// What the diagnostic observed, kept only to build [`HandshakeReport`].
+/// The key exchange never reads it back. Two entries also serve the handoff:
+/// the accepted service name marks the point where it becomes possible, and
+/// the `EXT_INFO` summary is the one part that outlives the handshake.
+/// [`ClientHandshake::into_service`] drops the rest.
+struct Record {
     client_kexinit: OwnedKexInit,
-
     prelude: Vec<Vec<u8>>,
-    server_ident: Option<OwnedIdentification>,
     server_kexinit: Option<OwnedKexInit>,
-    strict: StrictKex,
     kexinit_was_first: Option<bool>,
-    pre_kex_packets: usize,
-    pre_kex_bytes: usize,
     skipped: Vec<SkippedMessage>,
-
     host_key: Option<HostKeySummary>,
-    identity: Option<HostIdentityOwned>,
     signature_valid: Option<bool>,
     signature_error: Option<String>,
-    provider: Option<Box<dyn SignatureProvider + Send>>,
     trust: Option<TrustDecision>,
-    key_schedule: KeySchedule,
-    send_aead: Option<AeadDirection>,
-    recv_aead: Option<AeadDirection>,
-    newkeys_sent: bool,
-    newkeys_received: bool,
-    send_seq: u32,
-    recv_seq: u32,
-    protected_sent: u64,
-    protected_received: u64,
-    // The bounded path preserves the historical u32 report and cap. Only
-    // explicit scheduling can replace the quota after service acceptance.
-    packet_quota: Option<u64>,
     ext_info: Option<ExtInfoSummary>,
     service_accepted: Option<String>,
     server_disconnect: Option<ServerDisconnect>,
 }
 
+impl Record {
+    fn new(client_kexinit: OwnedKexInit) -> Self {
+        Record {
+            client_kexinit,
+            prelude: Vec::new(),
+            server_kexinit: None,
+            kexinit_was_first: None,
+            skipped: Vec::new(),
+            host_key: None,
+            signature_valid: None,
+            signature_error: None,
+            trust: None,
+            ext_info: None,
+            service_accepted: None,
+            server_disconnect: None,
+        }
+    }
+
+    /// Files what the one key-exchange reply of the handshake showed.
+    fn note_reply(&mut self, facts: ReplyFacts) {
+        self.host_key = facts.host_key;
+        match facts.signature {
+            Some(Ok(())) => self.signature_valid = Some(true),
+            Some(Err(detail)) => {
+                self.signature_valid = Some(false);
+                self.signature_error = Some(detail);
+            }
+            None => {}
+        }
+    }
+}
+
+/// The portable client handshake state machine.
+pub struct ClientHandshake {
+    core: Core,
+    ident_reader: IdentificationReader,
+    record: Record,
+    /// The host identity whose signature verified. Set together with
+    /// [`Phase::TrustDecision`], shown to the trust policy and, once
+    /// trusted, pinned by the live service for every rekey.
+    identity: Option<HostIdentityOwned>,
+    /// Outcome to adopt once the queued output has been taken.
+    pending_outcome: Option<HandshakeOutcome>,
+    outcome: Option<HandshakeOutcome>,
+}
+
 impl fmt::Debug for ClientHandshake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClientHandshake")
-            .field("phase", &self.phase)
-            .field("pending_input", &self.buf.len())
-            .field("pending_output", &self.out.len())
-            .field("outcome", &self.outcome)
-            .finish_non_exhaustive()
+        self.core.debug(&self.outcome).fmt(f)
     }
 }
 
@@ -859,92 +252,17 @@ impl ClientHandshake {
         rng: &mut dyn CryptoRngCore,
         provider: Option<Box<dyn SignatureProvider + Send>>,
     ) -> Result<Self, HandshakeInitError> {
-        let can_verify = |s: SignatureScheme| {
-            s.is_enabled()
-                && (!s.needs_provider() || provider.as_ref().is_some_and(|p| p.supports(s)))
-        };
-        let host_key_algorithms = match config.host_key_algorithms {
-            Some(list) => {
-                if let Some(&s) = list.as_slice().iter().find(|&&s| !can_verify(s)) {
-                    return Err(HandshakeInitError::HostKeyAlgorithm(s));
-                }
-                list
-            }
-            None => HostKeyAlgorithms::preferred(can_verify).ok_or(
-                HandshakeInitError::HostKeyAlgorithm(SignatureScheme::Ed25519),
-            )?,
-        };
-        let client_line = build_identification(&config.software_version)
-            .map_err(HandshakeInitError::Identification)?;
-        let mut cookie = [0u8; 16];
-        rng.try_fill_bytes(&mut cookie)
-            .map_err(HandshakeInitError::Entropy)?;
-        let ephemeral =
-            PendingEphemeral::draw(config.kex_policy, rng).map_err(HandshakeInitError::Entropy)?;
-        let mut seed = [0u8; 32];
-        rng.try_fill_bytes(&mut seed)
-            .map_err(HandshakeInitError::Entropy)?;
-        let padding = PaddingSource::new(seed);
-        seed.zeroize();
-
-        let proposal = ClientProposal {
-            cookie,
-            kex_policy: config.kex_policy,
-            advertise_ext_info: config.advertise_ext_info,
-            offer_strict_kex: config.offer_strict_kex,
-            host_key_algorithms,
-        };
-        let i_c = proposal.encode().map_err(HandshakeInitError::Encode)?;
-        let client_kexinit = KexInit::decode(&i_c)
-            .expect("proposal encoder produces a decodable KEXINIT")
-            .to_owned();
-        let strict = StrictKex::offered(&KexInit::decode(&i_c).expect("decodable"));
-
+        let (core, client_kexinit) = Core::new(config, rng, provider)?;
         let mut hs = ClientHandshake {
-            ident_reader: IdentificationReader::new(config.ident),
-            buf: InputBuffer::new(config.buffer_capacity()),
-            packet_quota: Some(config.max_protected_packets.min(u32::MAX as usize) as u64),
-            config,
-            phase: Phase::ServerIdentification,
-            client_line,
-            out: Vec::new(),
+            ident_reader: IdentificationReader::new(core.config.ident),
+            core,
+            record: Record::new(client_kexinit),
+            identity: None,
             pending_outcome: None,
             outcome: None,
-            padding,
-            exchange: Exchange::new(i_c, ephemeral),
-            host_key_algorithms,
-            client_kexinit,
-            prelude: Vec::new(),
-            server_ident: None,
-            server_kexinit: None,
-            strict,
-            kexinit_was_first: None,
-            pre_kex_packets: 0,
-            pre_kex_bytes: 0,
-            skipped: Vec::new(),
-            host_key: None,
-            identity: None,
-            signature_valid: None,
-            signature_error: None,
-            provider,
-            trust: None,
-            key_schedule: KeySchedule::default(),
-            send_aead: None,
-            recv_aead: None,
-            newkeys_sent: false,
-            newkeys_received: false,
-            send_seq: 0,
-            recv_seq: 0,
-            protected_sent: 0,
-            protected_received: 0,
-            ext_info: None,
-            service_accepted: None,
-            server_disconnect: None,
         };
         // Identification first, then KEXINIT, in one output set.
-        hs.out.extend_from_slice(&hs.client_line);
-        let i_c = hs.exchange.i_c.clone();
-        if let Err(outcome) = hs.send_unprotected(&i_c) {
+        if let Err(outcome) = hs.core.open() {
             hs.finish(outcome);
         }
         Ok(hs)
@@ -953,31 +271,31 @@ impl ClientHandshake {
     /// Current phase.
     #[must_use]
     pub const fn phase(&self) -> Phase {
-        self.phase
+        self.core.phase
     }
 
     /// Our identification without `CR LF` (`V_C`).
     #[must_use]
     pub fn client_identification_line(&self) -> &[u8] {
-        &self.client_line[..self.client_line.len() - 2]
+        self.core.client_identification_line()
     }
 
     /// The session identifier, once the exchange hash has been computed.
     #[must_use]
     pub const fn session_id(&self) -> Option<&SessionId> {
-        self.key_schedule.session_id()
+        self.core.session_id()
     }
 
     /// Bytes fed but not yet consumed.
     #[must_use]
     pub fn pending_bytes(&self) -> usize {
-        self.buf.len()
+        self.core.link.pending_input()
     }
 
     /// Bytes that may still be fed without overflowing the buffer bound.
     #[must_use]
     pub fn room(&self) -> usize {
-        self.buf.room()
+        self.core.link.room()
     }
 
     /// Appends received bytes. Input exceeding [`ClientHandshake::room`] is
@@ -986,14 +304,14 @@ impl ClientHandshake {
         if self.outcome.is_some() {
             return;
         }
-        if let Err(e) = self.buf.push(data) {
+        if let Err(e) = self.core.link.feed(data) {
             self.finish(HandshakeOutcome::InputOverflow(e));
         }
     }
 
     /// Removes and returns every queued output byte, already serialized.
     pub fn take_output(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.out)
+        self.core.link.take_output()
     }
 
     /// Signals end of input.
@@ -1001,51 +319,30 @@ impl ClientHandshake {
         if let Some(o) = &self.outcome {
             return o.clone();
         }
-        let outcome = HandshakeOutcome::Eof { phase: self.phase };
+        let outcome = HandshakeOutcome::Eof {
+            phase: self.core.phase,
+        };
         self.finish(outcome.clone());
         outcome
     }
 
     /// Answers [`Step::TrustDecisionRequired`]. Ignored in any other phase.
     pub fn provide_trust(&mut self, decision: TrustDecision) {
-        if self.phase != Phase::TrustDecision {
+        if self.core.phase != Phase::TrustDecision {
             return;
         }
-        self.trust = Some(decision);
+        self.record.trust = Some(decision);
         match decision {
             TrustDecision::Untrusted { reason } => {
-                self.exchange.keys = None;
+                self.core.discard_pending_keys();
                 self.finish(HandshakeOutcome::HostNotTrusted { reason });
             }
             TrustDecision::Trusted { .. } => {
-                if let Err(outcome) = self.send_newkeys() {
+                if let Err(outcome) = self.core.send_newkeys() {
                     self.finish(outcome);
                 }
             }
         }
-    }
-
-    fn send_newkeys(&mut self) -> Result<(), HandshakeOutcome> {
-        let payload = [msg::NEWKEYS];
-        if self.initial_kex_done() {
-            self.send_protected(&payload)?;
-        } else {
-            self.send_unprotected(&payload)?;
-        }
-        self.newkeys_sent = true;
-        // Our sending direction is protected from now on; the
-        // receiving direction switches only on the server NEWKEYS.
-        let keys = self
-            .exchange
-            .keys
-            .as_ref()
-            .expect("keys derived before trust decision");
-        self.send_aead = Some(AeadDirection::new(&keys.client_to_server));
-        if self.strict_active() {
-            self.send_seq = 0;
-        }
-        self.phase = Phase::ServerNewKeys;
-        Ok(())
     }
 
     /// Advances the diagnostic, sending a protected `DISCONNECT` on success.
@@ -1053,7 +350,10 @@ impl ClientHandshake {
         if let Some(step) = self.step_until_service() {
             return step;
         }
-        match self.send_disconnect(disconnect_reason::BY_APPLICATION, COMPLETE_DESCRIPTION) {
+        match self
+            .core
+            .send_disconnect(disconnect_reason::BY_APPLICATION, COMPLETE_DESCRIPTION)
+        {
             Ok(()) => {
                 self.pending_outcome = Some(HandshakeOutcome::Completed);
                 Step::Send
@@ -1071,7 +371,7 @@ impl ClientHandshake {
     /// input is consumed until the caller takes the transport with [`Self::into_service`].
     pub fn step_until_service(&mut self) -> Option<Step> {
         loop {
-            if !self.out.is_empty() {
+            if self.core.link.has_output() {
                 return Some(Step::Send);
             }
             if let Some(o) = &self.outcome {
@@ -1081,17 +381,22 @@ impl ClientHandshake {
                 self.finish(o);
                 continue;
             }
-            let flow = match self.phase {
+            let flow = match self.core.phase {
                 Phase::ServerIdentification => self.step_identification(),
-                Phase::ServerKexInit | Phase::EcdhReply | Phase::ServerNewKeys => {
-                    self.step_unprotected()
+                Phase::ServerKexInit => self.step_message(Self::handle_before_kexinit),
+                Phase::EcdhReply | Phase::ServerNewKeys => {
+                    self.step_message(Self::handle_kex_message)
                 }
-                Phase::TrustDecision => {
-                    let identity = self.identity.clone().expect("identity set with phase");
-                    return Some(Step::TrustDecisionRequired(identity));
-                }
-                Phase::Service if self.service_accepted.is_some() => return None,
-                Phase::Service => self.step_protected(),
+                Phase::TrustDecision => match &self.identity {
+                    Some(identity) => {
+                        return Some(Step::TrustDecisionRequired(identity.clone()));
+                    }
+                    // Only a verified reply enters this phase, and it
+                    // supplies the identity in the same step.
+                    None => self.unexpected(msg::KEX_ECDH_REPLY),
+                },
+                Phase::Service if self.record.service_accepted.is_some() => return None,
+                Phase::Service => self.step_message(Self::handle_service_message),
                 Phase::Established => unreachable!("owned by the accepted service"),
                 Phase::Finished => unreachable!("finished without an outcome"),
             };
@@ -1105,56 +410,74 @@ impl ClientHandshake {
     /// Consumes the handshake at the live service boundary. Returns `None`
     /// before acceptance, after a failure, or if the diagnostic has already
     /// queued its disconnect. No keys or buffered bytes are copied or reset.
-    pub fn into_service(mut self) -> Option<ServiceTransport> {
-        if self.phase != Phase::Service
-            || self.service_accepted.is_none()
+    pub fn into_service(self) -> Option<ServiceTransport> {
+        if self.core.phase != Phase::Service
+            || self.record.service_accepted.is_none()
             || self.pending_outcome.is_some()
-            || !self.out.is_empty()
+            || self.core.link.has_output()
         {
             return None;
         }
-        self.phase = Phase::Established;
-        Some(ServiceTransport::new(self))
+        // An accepted service implies a verified exchange, a trusted host
+        // and the server's NEWKEYS. The service is built from those facts
+        // themselves and never has to assume them.
+        let (Some(id), Some(identity), Some(ext_info)) = (
+            self.core.session_id().copied(),
+            self.identity,
+            self.record.ext_info,
+        ) else {
+            return None;
+        };
+        let mut core = self.core;
+        core.phase = Phase::Established;
+        Some(ServiceTransport::new(
+            core,
+            Session {
+                id,
+                identity,
+                ext_info,
+            },
+        ))
     }
 
     /// A snapshot of everything observed so far.
     #[must_use]
     pub fn report(&self) -> HandshakeReport {
+        let core = &self.core;
+        let record = &self.record;
         HandshakeReport {
-            phase: self.phase,
-            client_identification: self.client_identification_line().to_vec(),
-            server_prelude_lines: self.prelude.clone(),
-            server_identification: self.server_ident.clone(),
-            server_identification_anomalies: self
-                .server_ident
-                .as_ref()
+            phase: core.phase,
+            client_identification: core.client_identification_line().to_vec(),
+            server_prelude_lines: record.prelude.clone(),
+            server_identification: core.server_identification().cloned(),
+            server_identification_anomalies: core
+                .server_identification()
                 .map(|i| i.anomalies().collect())
                 .unwrap_or_default(),
             advertised: Advertised {
-                client: self.client_kexinit.clone(),
-                server: self.server_kexinit.clone(),
+                client: record.client_kexinit.clone(),
+                server: record.server_kexinit.clone(),
             },
-            selected: self.exchange.negotiated.clone(),
-            strict_kex: self.strict,
-            kexinit_was_first_packet: self.kexinit_was_first,
-            skipped_messages: self.skipped.clone(),
-            server_guess_discarded: self.exchange.guess_discarded,
-            host_key: self.host_key.clone(),
-            signature_valid: self.signature_valid,
-            signature_error: self.signature_error.clone(),
-            trust: self.trust,
-            newkeys_sent: self.newkeys_sent,
-            newkeys_received: self.newkeys_received,
-            protected_packets_sent: self.protected_sent.try_into().expect("bounded handshake"),
-            protected_packets_received: self
-                .protected_received
-                .try_into()
-                .expect("bounded handshake"),
-            send_sequence: self.send_seq,
-            receive_sequence: self.recv_seq,
-            ext_info: self.ext_info.clone(),
-            service_accepted: self.service_accepted.clone(),
-            server_disconnect: self.server_disconnect.clone(),
+            selected: core.exchange.negotiated().cloned(),
+            strict_kex: core.strict(),
+            kexinit_was_first_packet: record.kexinit_was_first,
+            skipped_messages: record.skipped.clone(),
+            server_guess_discarded: core.exchange.guess_discarded(),
+            host_key: record.host_key.clone(),
+            signature_valid: record.signature_valid,
+            signature_error: record.signature_error.clone(),
+            trust: record.trust,
+            // A direction leaves `Clear` exactly when its NEWKEYS is
+            // exchanged and never returns, not even when retired.
+            newkeys_sent: !core.link.send.keys.is_clear(),
+            newkeys_received: !core.link.recv.keys.is_clear(),
+            protected_packets_sent: report_count(core.link.send.protected),
+            protected_packets_received: report_count(core.link.recv.protected),
+            send_sequence: core.link.send.seq,
+            receive_sequence: core.link.recv.seq,
+            ext_info: record.ext_info.clone(),
+            service_accepted: record.service_accepted.clone(),
+            server_disconnect: record.server_disconnect.clone(),
             outcome: self.outcome.clone(),
             user_authenticated: false,
         }
@@ -1162,28 +485,10 @@ impl ClientHandshake {
 
     // ----- internals -----------------------------------------------------
 
-    fn strict_active(&self) -> bool {
-        self.strict.negotiated
-    }
-
-    fn initial_kex_done(&self) -> bool {
-        self.newkeys_sent && self.newkeys_received
-    }
-
     fn finish(&mut self, outcome: HandshakeOutcome) {
-        self.retire();
-        self.outcome = Some(outcome);
-    }
-
-    fn retire(&mut self) {
-        self.phase = Phase::Finished;
-        // Discard any earlier output. Only an explicitly queued final notice may follow.
-        self.out.clear();
+        self.core.retire();
         self.pending_outcome = None;
-        self.exchange.ephemeral = None;
-        self.exchange.keys = None;
-        self.send_aead = None;
-        self.recv_aead = None;
+        self.outcome = Some(outcome);
     }
 
     fn fail(&mut self, outcome: HandshakeOutcome) -> Flow {
@@ -1196,156 +501,64 @@ impl ClientHandshake {
     }
 
     fn unexpected(&mut self, number: u8) -> Flow {
-        let phase = self.phase;
+        let phase = self.core.phase;
         self.fail(HandshakeOutcome::UnexpectedMessage { number, phase })
     }
 
-    /// Advances a sequence counter. Wrapping before the initial exchange
-    /// completes is a strict-KEX violation; otherwise it wraps as RFC 4253
-    /// §6.4 describes.
-    fn bump_sequence(&mut self, send: bool) -> Result<(), HandshakeOutcome> {
-        let seq = if send { self.send_seq } else { self.recv_seq };
-        let next = match seq.checked_add(1) {
-            Some(n) => n,
-            None if self.strict_active() && !self.initial_kex_done() => {
-                return Err(HandshakeOutcome::StrictKexViolation {
-                    detail: String::from(
-                        "packet sequence number wrapped before the initial key exchange completed",
-                    ),
-                });
-            }
-            None => 0,
-        };
-        if send {
-            self.send_seq = next;
-        } else {
-            self.recv_seq = next;
-        }
-        Ok(())
-    }
-
-    fn send_unprotected(&mut self, payload: &[u8]) -> Result<(), HandshakeOutcome> {
-        // Worst case: header, payload, and two blocks of padding.
-        let mut framed = alloc::vec![0u8; HEADER_LEN + payload.len() + 16];
-        let padding = &mut self.padding;
-        let n = encode_initial_packet_with(payload, &mut framed, |pad| padding.fill_bytes(pad))
-            .map_err(|_| {
-                ProtocolViolation::Encode(EncodeError::LengthOverflow { len: payload.len() })
-            })?;
-        self.out.extend_from_slice(&framed[..n]);
-        self.bump_sequence(true)
-    }
-
-    fn send_protected(&mut self, payload: &[u8]) -> Result<(), HandshakeOutcome> {
-        self.check_protected_budget(self.protected_sent)?;
-        // Include internal KEX sends in the same cap, before padding or sealing.
-        let block = crate::gcm::BLOCK_SIZE;
-        let cap = self.config.packet.max_packet_length as usize / block * block;
-        if payload.len() > cap.saturating_sub(1 + crate::gcm::MIN_PADDING) {
-            return Err(ProtocolViolation::Seal(SealError::PayloadTooLarge).into());
-        }
-        let aead = self
-            .send_aead
-            .as_mut()
-            .expect("protected send before NEWKEYS");
-        aead.seal(payload, &mut self.padding, &mut self.out)
-            .map_err(ProtocolViolation::Seal)?;
-        self.protected_sent += 1;
-        self.bump_sequence(true)
-    }
-
-    fn send_disconnect(
-        &mut self,
-        reason_code: u32,
-        description: &[u8],
-    ) -> Result<(), HandshakeOutcome> {
-        let mut buf = alloc::vec![0u8; 1 + 4 + 4 + description.len() + 4];
-        let n = Disconnect {
-            reason_code,
-            description,
-            language_tag: b"",
-        }
-        .encode(&mut buf)
-        .map_err(ProtocolViolation::Encode)?;
-        if self.newkeys_sent {
-            self.send_protected(&buf[..n])
-        } else {
-            self.send_unprotected(&buf[..n])
-        }
-    }
-
     fn step_identification(&mut self) -> Flow {
-        match self.ident_reader.feed(self.buf.as_slice()) {
+        match self.ident_reader.feed(self.core.link.input()) {
             Ok(IdentStep::NeedMore) => Flow::NeedMore,
             Ok(IdentStep::Prelude { line, consumed, .. }) => {
                 let line = line.to_vec();
-                self.prelude.push(line);
-                self.buf.consume(consumed);
+                self.record.prelude.push(line);
+                self.core.link.consume(consumed);
                 Flow::Continue
             }
             Ok(IdentStep::Identification { ident, consumed }) => {
-                self.server_ident = Some(OwnedIdentification::from(ident));
-                self.buf.consume(consumed);
-                self.phase = Phase::ServerKexInit;
+                let ident = OwnedIdentification::from(ident);
+                self.core.link.consume(consumed);
+                self.core.set_server_identification(ident);
                 Flow::Continue
             }
             Err(e) => self.fail(ProtocolViolation::Ident(e).into()),
         }
     }
 
-    fn step_unprotected(&mut self) -> Flow {
-        let packet = match decode_initial_packet(self.buf.as_slice(), &self.config.packet) {
-            Ok(PacketStep::NeedMore { .. }) => return Flow::NeedMore,
-            Ok(PacketStep::Complete(p)) => p,
-            Err(e) => return self.fail(ProtocolViolation::Packet(e).into()),
+    /// Takes one packet off the link and hands its message to the current
+    /// phase's handler.
+    fn step_message(&mut self, handle: fn(&mut Self, u8, &[u8]) -> Flow) -> Flow {
+        let payload = match self.core.receive() {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return Flow::NeedMore,
+            Err(o) => return self.fail(o),
         };
-        if self.pre_kex_packets >= self.config.max_pre_kex_packets {
-            return self.fail(HandshakeOutcome::Limit(LimitKind::PreKexPackets {
-                limit: self.config.max_pre_kex_packets,
-            }));
-        }
-        let bytes = self.pre_kex_bytes.saturating_add(packet.total_len);
-        if bytes > self.config.max_pre_kex_bytes {
-            return self.fail(HandshakeOutcome::Limit(LimitKind::PreKexBytes {
-                limit: self.config.max_pre_kex_bytes,
-            }));
-        }
-        self.pre_kex_packets += 1;
-        self.pre_kex_bytes = bytes;
-        let payload = packet.payload.to_vec();
-        self.buf.consume(packet.total_len);
-        if let Err(o) = self.bump_sequence(false) {
-            return self.fail(o);
-        }
-        self.handle_unprotected(&payload)
-    }
-
-    fn handle_unprotected(&mut self, payload: &[u8]) -> Flow {
         let Some(&number) = payload.first() else {
             return self.fail(ProtocolViolation::EmptyPayload.into());
         };
-        match self.phase {
-            Phase::ServerKexInit => match number {
-                msg::KEXINIT => self.on_server_kexinit(payload),
-                msg::IGNORE | msg::DEBUG | msg::UNIMPLEMENTED => self.skip(number, payload),
-                msg::DISCONNECT => self.on_disconnect(payload, false),
-                _ => self.unexpected(number),
-            },
-            Phase::EcdhReply | Phase::ServerNewKeys => self.handle_kex_message(number, payload),
-            _ => unreachable!("unprotected packets are only read in the KEX phases"),
+        handle(self, number, &payload)
+    }
+
+    /// Messages before the server `KEXINIT`. Strictness is not known yet, so
+    /// anything skippable is accepted provisionally.
+    fn handle_before_kexinit(&mut self, number: u8, payload: &[u8]) -> Flow {
+        match number {
+            msg::KEXINIT => self.on_server_kexinit(payload),
+            msg::IGNORE | msg::DEBUG | msg::UNIMPLEMENTED => self.skip(number, payload),
+            msg::DISCONNECT => self.on_disconnect(payload, false),
+            _ => self.unexpected(number),
         }
     }
 
     /// Messages after the server `KEXINIT` and before its `NEWKEYS`.
     fn handle_kex_message(&mut self, number: u8, payload: &[u8]) -> Flow {
-        let strict = self.strict_active();
-        let awaiting_reply = self.phase == Phase::EcdhReply;
+        let strict = self.core.strict().negotiated;
+        let awaiting_reply = self.core.phase == Phase::EcdhReply;
         match number {
             n if awaiting_reply
                 && msg::is_kex_method_specific(n)
-                && self.exchange.wrong_guess_pending() =>
+                && self.core.exchange.wrong_guess_pending() =>
             {
-                self.exchange.guess_discarded = true;
+                self.core.exchange.discard_guess();
                 Flow::Continue
             }
             msg::KEX_ECDH_REPLY if awaiting_reply => self.on_ecdh_reply(payload),
@@ -1394,9 +607,10 @@ impl ClientHandshake {
                 },
                 Err(e) => return self.fail(malformed(e).into()),
             },
-            _ => unreachable!("skip called for a non-skippable message"),
+            // Anything else is not skippable, in whatever phase it arrived.
+            _ => return self.unexpected(number),
         };
-        self.skipped.push(message);
+        self.record.skipped.push(message);
         Flow::Continue
     }
 
@@ -1417,7 +631,7 @@ impl ClientHandshake {
         };
         let reason_code = d.reason_code;
         let description = d.description.to_vec();
-        self.server_disconnect = Some(ServerDisconnect {
+        self.record.server_disconnect = Some(ServerDisconnect {
             reason_code,
             description: description.clone(),
         });
@@ -1433,64 +647,13 @@ impl ClientHandshake {
     }
 
     fn on_server_kexinit(&mut self, payload: &[u8]) -> Flow {
-        self.kexinit_was_first = Some(self.pre_kex_packets == 1);
-        let init = match self.accept_proposal(payload) {
-            Ok(init) => init,
-            Err(o) => return self.fail(o),
-        };
-        if let Err(o) = self.send_unprotected(&init) {
-            return self.fail(o);
+        self.record.kexinit_was_first = Some(self.core.link.pre_kex_packets() == 1);
+        let (server_kexinit, accepted) = self.core.accept_proposal(payload);
+        self.record.server_kexinit = server_kexinit;
+        match accepted {
+            Ok(()) => Flow::Continue,
+            Err(o) => self.fail(o),
         }
-        self.phase = Phase::EcdhReply;
-        Flow::Continue
-    }
-
-    fn accept_proposal(&mut self, payload: &[u8]) -> Result<Vec<u8>, HandshakeOutcome> {
-        let server = KexInit::decode(payload).map_err(|error| ProtocolViolation::Message {
-            number: msg::KEXINIT,
-            error,
-        })?;
-        let client = KexInit::decode(&self.exchange.i_c).expect("our own KEXINIT decodes");
-        let initial = !self.initial_kex_done();
-        if initial {
-            self.server_kexinit = Some(server.to_owned());
-            // Record the markers even when initial negotiation fails. Later
-            // proposals cannot renegotiate strictness (even if marked).
-            self.strict = StrictKex::evaluate(&client, &server);
-        }
-        self.exchange.i_s = Some(payload.to_vec());
-        let negotiated = negotiate(&client, &server)
-            .and_then(|n| {
-                n.check_profile()?;
-                Ok(n)
-            })
-            .map_err(HandshakeOutcome::NegotiationFailed)?;
-        let method = negotiated
-            .kex_method()
-            .expect("check_profile validated KEX");
-        self.exchange.negotiated = Some(negotiated);
-        if initial && self.strict_active() && self.kexinit_was_first != Some(true) {
-            return Err(HandshakeOutcome::StrictKexViolation {
-                detail: String::from("KEXINIT was not the first packet received"),
-            });
-        }
-        let Some(ExchangeState::Proposed(pending)) = self.exchange.ephemeral.take() else {
-            return Err(HandshakeOutcome::UnexpectedMessage {
-                number: msg::KEXINIT,
-                phase: self.phase,
-            });
-        };
-        // The negotiated method came from our own offer, never from a peer-chosen length.
-        let ephemeral = pending.select(method).expect("seeded every advertised KEX");
-        let mut buf = alloc::vec![0u8; 1 + 4 + ephemeral.public().len()];
-        let n = KexEcdhInit {
-            client_ephemeral: ephemeral.public(),
-        }
-        .encode(&mut buf)
-        .expect("buffer sized for the local public share");
-        self.exchange.ephemeral = Some(ExchangeState::AwaitingReply(ephemeral));
-        buf.truncate(n);
-        Ok(buf)
     }
 
     fn fail_kex_reply(&mut self, outcome: HandshakeOutcome) -> Flow {
@@ -1498,213 +661,67 @@ impl ClientHandshake {
         // deliver the notice. Don't expose which check failed or try another KEX.
         self.finish(outcome);
         if self
+            .core
             .send_disconnect(
                 disconnect_reason::KEY_EXCHANGE_FAILED,
                 b"key exchange failed",
             )
             .is_err()
         {
-            self.out.clear();
+            self.core.link.clear_output();
         }
         Flow::Continue
     }
 
+    // The engine vouches for the signature only. Whether this host may be
+    // talked to is the trust policy's call, asked for in the next step.
     fn on_ecdh_reply(&mut self, payload: &[u8]) -> Flow {
-        match self.verify_reply(payload) {
+        let (facts, verified) = self.core.verify_reply(payload);
+        self.record.note_reply(facts);
+        match verified {
             Ok(identity) => {
                 self.identity = Some(identity);
-                self.phase = Phase::TrustDecision;
+                self.core.phase = Phase::TrustDecision;
                 Flow::Continue
             }
             Err(o) => self.fail_kex_reply(o),
         }
     }
 
-    // The initial caller consults trust policy; the live caller instead
-    // compares this freshly verified blob to the original trusted identity.
-    fn verify_reply(&mut self, payload: &[u8]) -> Result<HostIdentityOwned, HandshakeOutcome> {
-        let reply = KexEcdhReply::decode(payload).map_err(|error| ProtocolViolation::Message {
-            number: msg::KEX_ECDH_REPLY,
-            error,
-        })?;
-        let blob = PublicKeyBlob::decode(reply.host_key_blob)
-            .map_err(|e| ProtocolViolation::HostKey(KeyError::Blob(e)))?;
-        let host_key = HostKey::from_blob(&blob).map_err(ProtocolViolation::HostKey)?;
-        let identity = HostIdentity::from_blob(&blob);
-        if !self.initial_kex_done() {
-            self.host_key = Some(HostKeySummary {
-                algorithm: String::from_utf8_lossy(identity.algorithm).into_owned(),
-                fingerprint: identity.sha256,
-                blob_len: identity.blob.len(),
-            });
-        }
-        let identity = HostIdentityOwned {
-            algorithm: String::from_utf8_lossy(identity.algorithm).into_owned(),
-            blob: identity.blob.to_vec(),
-            sha256: identity.sha256,
-        };
-        // `check_profile` accepted the selection, so it names a scheme.
-        let Some(scheme) = self
-            .exchange
-            .negotiated
-            .as_ref()
-            .and_then(Negotiated::host_key_scheme)
-        else {
-            return Err(HandshakeOutcome::UnexpectedMessage {
-                number: msg::KEX_ECDH_REPLY,
-                phase: self.phase,
-            });
-        };
-        if host_key.key_type() != scheme.key_type() {
-            return Err(ProtocolViolation::HostKey(KeyError::UnexpectedKeyType {
-                expected: scheme.key_type().name(),
-                found: blob.algorithm.to_vec(),
-            })
-            .into());
-        }
-
-        let Some(ExchangeState::AwaitingReply(ephemeral)) = self.exchange.ephemeral.take() else {
-            return Err(HandshakeOutcome::UnexpectedMessage {
-                number: msg::KEX_ECDH_REPLY,
-                phase: self.phase,
-            });
-        };
-        let q_c = ephemeral.public().to_vec();
-        let k = ephemeral
-            .agree(reply.server_ephemeral)
-            .map_err(ProtocolViolation::Kex)?;
-        let v_s = self
-            .server_ident
-            .as_ref()
-            .expect("identification precedes KEX");
-        let i_s = self
-            .exchange
-            .i_s
-            .as_ref()
-            .expect("server KEXINIT precedes the reply");
-        let h = exchange_hash(
-            &ExchangeHashInputs {
-                v_c: self.client_identification_line(),
-                v_s: &v_s.line,
-                i_c: &self.exchange.i_c,
-                i_s,
-                k_s: reply.host_key_blob,
-                q_c: &q_c,
-                q_s: reply.server_ephemeral,
-            },
-            &k,
-        );
-
-        let verified = SignatureBlob::decode(reply.signature_blob)
-            .map_err(|e| alloc::format!("signature blob: {e}"))
-            .and_then(|sig| {
-                let provider = self
-                    .provider
-                    .as_deref()
-                    .map(|p| p as &dyn SignatureProvider);
-                host_key
-                    .verify(scheme, h.as_bytes(), &sig, provider)
-                    .map_err(|e| alloc::format!("{e}"))
-            });
-        if let Err(detail) = verified {
-            self.signature_valid = Some(false);
-            self.signature_error = Some(detail);
-            return Err(HandshakeOutcome::SignatureInvalid);
-        }
-        self.signature_valid = Some(true);
-
-        // Derive now so `K` can be dropped (zeroized) immediately.
-        self.exchange.keys = Some(self.key_schedule.derive(&k, &h));
-        drop(k);
-        Ok(identity)
-    }
-
     fn on_server_newkeys(&mut self, payload: &[u8]) -> Flow {
-        if let Err(o) = self.receive_newkeys(payload) {
+        if let Err(o) = self.core.receive_newkeys(payload) {
             return self.fail(o);
         }
-        self.phase = Phase::Service;
-        self.ext_info = Some(ExtInfoSummary::default());
-        let mut buf = alloc::vec![0u8; 1 + 4 + self.config.service.len()];
-        let n = ServiceRequest {
-            service_name: &self.config.service,
-        }
+        self.core.phase = Phase::Service;
+        self.record.ext_info = Some(ExtInfoSummary::default());
+        let service = &self.core.config.service;
+        let mut buf = alloc::vec![0u8; 1 + 4 + service.len()];
+        let n = match (ServiceRequest {
+            service_name: service,
+        })
         .encode(&mut buf)
-        .expect("buffer sized for the service name");
-        if let Err(o) = self.send_protected(&buf[..n]) {
+        {
+            Ok(n) => n,
+            Err(e) => return self.fail(ProtocolViolation::Encode(e).into()),
+        };
+        if let Err(o) = self.core.send(&buf[..n]) {
             return self.fail(o);
         }
         Flow::Continue
     }
 
-    fn receive_newkeys(&mut self, payload: &[u8]) -> Result<(), HandshakeOutcome> {
-        NewKeys::decode(payload).map_err(|error| ProtocolViolation::Message {
-            number: msg::NEWKEYS,
-            error,
-        })?;
-        self.newkeys_received = true;
-        let keys = self
-            .exchange
-            .keys
-            .take()
-            .expect("keys derived before NEWKEYS");
-        self.recv_aead = Some(AeadDirection::new(&keys.server_to_client));
-        if self.strict_active() {
-            self.recv_seq = 0;
-        }
-        Ok(())
-    }
-
-    fn step_protected(&mut self) -> Flow {
-        match self.open_protected() {
-            Ok(Some(payload)) => self.handle_protected(&payload),
-            Ok(None) => Flow::NeedMore,
-            Err(o) => self.fail(o),
-        }
-    }
-
-    fn open_protected(&mut self) -> Result<Option<Vec<u8>>, HandshakeOutcome> {
-        self.check_protected_budget(self.protected_received)?;
-        let aead = self
-            .recv_aead
-            .as_mut()
-            .expect("protected receive after NEWKEYS");
-        let (payload, total_len) = match aead.open(self.buf.as_mut_slice(), &self.config.packet) {
-            Ok(OpenStep::NeedMore { .. }) => return Ok(None),
-            Ok(OpenStep::Packet(p)) => (p.payload.to_vec(), p.total_len),
-            Err(OpenError::TagMismatch) => return Err(HandshakeOutcome::TagMismatch),
-            Err(e) => return Err(ProtocolViolation::Protected(e).into()),
-        };
-        self.buf.consume(total_len);
-        self.protected_received += 1;
-        self.bump_sequence(false)?;
-        Ok(Some(payload))
-    }
-
-    fn check_protected_budget(&self, used: u64) -> Result<(), HandshakeOutcome> {
-        // Even without a policy quota, never wrap a connection total.
-        let limit = self.packet_quota.unwrap_or(u64::MAX);
-        if used >= limit {
-            return Err(HandshakeOutcome::Limit(LimitKind::ProtectedPackets {
-                limit: usize::try_from(limit).unwrap_or(usize::MAX),
-            }));
-        }
-        Ok(())
-    }
-
-    fn handle_protected(&mut self, payload: &[u8]) -> Flow {
-        let Some(&number) = payload.first() else {
-            return self.fail(ProtocolViolation::EmptyPayload.into());
-        };
+    /// Protected messages between `NEWKEYS` and `SERVICE_ACCEPT`.
+    fn handle_service_message(&mut self, number: u8, payload: &[u8]) -> Flow {
         match number {
             // RFC 8308 §2.4: only as the first packet after NEWKEYS here.
-            msg::EXT_INFO if self.protected_received == 1 => self.on_ext_info(payload),
+            msg::EXT_INFO if self.core.link.recv.protected == 1 => self.on_ext_info(payload),
             msg::IGNORE | msg::DEBUG => self.skip(number, payload),
             msg::SERVICE_ACCEPT => self.on_service_accept(payload),
             msg::DISCONNECT => self.on_disconnect(payload, false),
             msg::KEXINIT => {
-                if let Err(o) =
-                    self.send_disconnect(disconnect_reason::BY_APPLICATION, REKEY_DESCRIPTION)
+                if let Err(o) = self
+                    .core
+                    .send_disconnect(disconnect_reason::BY_APPLICATION, REKEY_DESCRIPTION)
                 {
                     return self.fail(o);
                 }
@@ -1728,7 +745,7 @@ impl ClientHandshake {
                 );
             }
         };
-        if let Err(e) = ext.validate(self.config.max_ext_info_extensions) {
+        if let Err(e) = ext.validate(self.core.config.max_ext_info_extensions) {
             return self.fail(ProtocolViolation::ExtInfo(e).into());
         }
         let extension_names = ext
@@ -1745,7 +762,7 @@ impl ClientHandshake {
             ),
             Some(Err(e)) => return self.fail(ProtocolViolation::ExtInfo(e).into()),
         };
-        self.ext_info = Some(ExtInfoSummary {
+        self.record.ext_info = Some(ExtInfoSummary {
             received: true,
             server_sig_algs,
             extension_names,
@@ -1766,22 +783,26 @@ impl ClientHandshake {
                 );
             }
         };
-        if accept.service_name != self.config.service.as_slice() {
+        let requested = &self.core.config.service;
+        if accept.service_name != requested.as_slice() {
             let violation = ProtocolViolation::ServiceMismatch {
-                requested: self.config.service.clone(),
+                requested: requested.clone(),
                 accepted: accept.service_name.to_vec(),
             };
             return self.fail(violation.into());
         }
-        self.service_accepted = Some(String::from_utf8_lossy(accept.service_name).into_owned());
+        self.record.service_accepted =
+            Some(String::from_utf8_lossy(accept.service_name).into_owned());
         Flow::Continue
     }
 }
 
-mod schedule;
-mod service;
-pub use schedule::{KeyUsage, LifetimeQuota, RekeyPolicy, ScheduleError, ScheduledTransport};
-pub use service::{ServiceError, ServiceStep, ServiceTransport};
+/// A lifetime packet count as the report's `u32`. The handshake's quota is
+/// capped at `u32::MAX` packets, so the count fits; saturating keeps the
+/// report total if that cap is ever lifted.
+fn report_count(packets: u64) -> u32 {
+    u32::try_from(packets).unwrap_or(u32::MAX)
+}
 
 #[cfg(test)]
 mod hybrid_rekey_tests;

@@ -1,8 +1,31 @@
+use super::padding::PaddingSource;
 use super::scripted::*;
 use super::*;
 use crate::transcript::fixtures::*;
 use crate::transcript::testing::QueueRng;
 use tatami_ssh_keys::trust::{HostTrustPolicy, PinnedSha256, TrustSource};
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use rand_core::RngCore;
+use tatami_ssh_keys::algorithm::SignatureScheme;
+use tatami_ssh_keys::blob::{PublicKeyBlob, SignatureBlob};
+use tatami_ssh_keys::error::KeyError;
+use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
+use tatami_ssh_keys::host_key::HostKey;
+use tatami_ssh_keys::trust::{TrustDecision, UntrustedReason};
+use tatami_ssh_wire::ext_info::ExtInfoError;
+use tatami_ssh_wire::kex::KexEcdhInit;
+use tatami_ssh_wire::msg;
+use tatami_ssh_wire::transport::{Disconnect, disconnect_reason};
+
+use crate::ident::IdentError;
+use crate::initial::InputOverflow;
+use crate::negotiate::{KexPolicy, NegotiationError};
+use crate::packet::PacketError;
+use crate::transcript::KexError;
 
 fn config() -> HandshakeConfig {
     HandshakeConfig {
@@ -269,7 +292,7 @@ fn handoff_preserves_pipelined_bytes_and_both_packet_directions() {
             service.step(&mut client_rng()).unwrap(),
             ServiceStep::Payload(alloc::vec![192, 2])
         );
-        assert_eq!(service.state.recv_seq, before.receive_sequence + 3);
+        assert_eq!(service.core.link.recv.seq, before.receive_sequence + 3);
 
         // The independently keyed peer opens SERVICE_REQUEST, then the
         // caller's packet: no extra disconnect or reset nonce in between.
@@ -283,8 +306,39 @@ fn handoff_preserves_pipelined_bytes_and_both_packet_directions() {
         assert_eq!(request[0], msg::SERVICE_REQUEST);
         assert_eq!(n, tail.len());
         assert_eq!(opener.open(&service.send(&[192, 3]).unwrap()).0, [192, 3]);
-        assert_eq!(service.state.send_seq, before.send_sequence + 1);
+        assert_eq!(service.core.link.send.seq, before.send_sequence + 1);
     }
+}
+
+// The verified identity always accompanies the trust-decision phase and an
+// accepted service. Neither state below can be produced through the public
+// API; they are forced to pin what replaced the former panics.
+#[test]
+fn a_missing_identity_fails_closed_instead_of_panicking() {
+    let script = strict();
+    let mut hs = handshake(config());
+    hs.feed(&server_to_newkeys(&script));
+    loop {
+        match hs.step() {
+            Step::Send => drop(hs.take_output()),
+            Step::TrustDecisionRequired(_) => break,
+            other => panic!("expected a trust question, got {other:?}"),
+        }
+    }
+    hs.identity = None;
+    assert_eq!(
+        hs.step(),
+        Step::Finished(Box::new(HandshakeOutcome::UnexpectedMessage {
+            number: msg::KEX_ECDH_REPLY,
+            phase: Phase::TrustDecision,
+        }))
+    );
+    assert!(hs.take_output().is_empty());
+
+    let mut hs = handshake(config());
+    drive_to_service(&mut hs, &script, &[]);
+    hs.identity = None;
+    assert!(hs.into_service().is_none());
 }
 
 #[test]
@@ -1161,6 +1215,24 @@ fn pre_kex_budgets_and_framing_errors() {
     );
     assert_eq!(client_payloads(&written).len(), 1);
     assert!(hs.report().advertised.server.is_some());
+}
+
+#[test]
+fn buffer_capacity_saturates_instead_of_overflowing() {
+    let mut cfg = config();
+    cfg.packet.max_packet_length = u32::MAX;
+    cfg.ident.max_prelude_line = usize::MAX;
+    assert_eq!(cfg.buffer_capacity(), usize::MAX);
+    // Unchanged wherever the sum fits: the larger framing plus one more
+    // identification-phase line.
+    let cfg = config();
+    assert_eq!(
+        cfg.buffer_capacity(),
+        cfg.packet.max_packet_length as usize
+            + crate::gcm::LENGTH_LEN
+            + crate::gcm::TAG_LEN
+            + cfg.ident.max_prelude_line
+    );
 }
 
 #[test]

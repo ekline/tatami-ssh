@@ -3,7 +3,7 @@
 //!
 //! [`run`] prepares the trust policy ([`TrustConfig`]: an SSH `SHA256:`
 //! pin or an explicit `known_hosts` file bound to the lookup name),
-//! connects, drives `tatami_ssh_tcp::io::handshake::run_handshake` with it
+//! connects, drives `tatami_ssh::tcp::io::handshake::run_handshake` with it
 //! and returns a [`Report`]; it prints nothing. [`Report::write_text`] renders the
 //! human-readable form used by `tatami handshake` and
 //! [`Report::to_json`] the machine-readable one (`--json`). Every
@@ -65,16 +65,16 @@ use alloc::vec::Vec;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tatami_ssh_keys::trust::UntrustedReason;
-use tatami_ssh_tcp::handshake::{
+use tatami_ssh::keys::trust::UntrustedReason;
+use tatami_ssh::tcp::handshake::{
     HandshakeConfig, HandshakeOutcome, HandshakeReport, LimitKind, Phase, ProtocolViolation,
 };
-use tatami_ssh_tcp::initial::InputOverflow;
-use tatami_ssh_tcp::io::ConnectError;
-use tatami_ssh_tcp::io::handshake::{HandshakeEnd, HandshakeIo, HandshakeRun, run_handshake};
-use tatami_ssh_tcp::negotiate::NegotiationError;
+use tatami_ssh::tcp::initial::InputOverflow;
+use tatami_ssh::tcp::io::ConnectError;
+use tatami_ssh::tcp::io::handshake::{HandshakeEnd, HandshakeIo, HandshakeRun, run_handshake};
+use tatami_ssh::tcp::negotiate::NegotiationError;
 
-pub use crate::trust::{TrustConfig, TrustConfigError, trust_text};
+pub use tatami_ssh::trust::{TrustConfig, TrustConfigError, trust_text};
 
 /// Options for one handshake.
 #[derive(Clone, Debug)]
@@ -292,7 +292,7 @@ impl Report {
 }
 
 /// Runs the handshake. Blocks for at most the connect deadline plus the
-/// overall deadline plus name resolution (see `tatami_ssh_tcp::io` for the
+/// overall deadline plus name resolution (see `tatami_ssh::tcp::io` for the
 /// resolution caveat). Never prints.
 #[must_use]
 pub fn run(options: &Options) -> Report {
@@ -317,7 +317,7 @@ pub fn run(options: &Options) -> Report {
     // RSA / ECDSA P-256 host keys are verified by the host provider
     // when this build has them; otherwise only ssh-ed25519 is offered.
     #[cfg(any(feature = "rsa", feature = "ecdsa-p256"))]
-    let provider = crate::host::signature::provider();
+    let provider = tatami_ssh::host::signature::provider();
     #[cfg(not(any(feature = "rsa", feature = "ecdsa-p256")))]
     let provider = None;
     match run_handshake(

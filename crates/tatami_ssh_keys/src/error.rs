@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use tatami_ssh_wire::DecodeError;
+use tatami_ssh_wire::text::Escaped;
 
 /// A public-key or signature blob is malformed at the encoding level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +102,7 @@ impl fmt::Display for KeyError {
         match self {
             KeyError::Blob(e) => write!(f, "malformed blob: {e}"),
             KeyError::UnsupportedAlgorithm(name) => {
-                write!(f, "unsupported algorithm {}", Escaped(name))
+                write!(f, "unsupported algorithm {}", quoted(name))
             }
             KeyError::WrongLength {
                 field,
@@ -131,8 +132,8 @@ impl fmt::Display for KeyError {
             KeyError::UnexpectedKeyType { expected, found } => write!(
                 f,
                 "host key is {}, but the negotiated algorithm needs {}",
-                Escaped(found),
-                Escaped(expected)
+                quoted(found),
+                quoted(expected)
             ),
         }
     }
@@ -191,20 +192,20 @@ impl fmt::Display for VerifyError {
             } => write!(
                 f,
                 "signature algorithm {} does not match key algorithm {}",
-                Escaped(signature_algorithm),
-                Escaped(key_algorithm)
+                quoted(signature_algorithm),
+                quoted(key_algorithm)
             ),
             VerifyError::UnexpectedSignatureAlgorithm { expected, found } => write!(
                 f,
                 "signature is labelled {}, but {} was negotiated",
-                Escaped(found),
-                Escaped(expected)
+                quoted(found),
+                quoted(expected)
             ),
             VerifyError::MalformedSignature(e) => write!(f, "malformed signature: {e}"),
             VerifyError::ProviderUnavailable { scheme } => write!(
                 f,
                 "no signature provider for {} in this build",
-                Escaped(scheme)
+                quoted(scheme)
             ),
             VerifyError::Invalid => f.write_str("signature does not verify"),
         }
@@ -213,23 +214,10 @@ impl fmt::Display for VerifyError {
 
 impl core::error::Error for VerifyError {}
 
-/// Renders peer-supplied name bytes for messages: printable ASCII verbatim,
-/// everything else as `\xNN`, so a hostile name cannot inject control
-/// characters into a log line.
-struct Escaped<'a>(&'a [u8]);
-
-impl fmt::Display for Escaped<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("`")?;
-        for &b in self.0 {
-            if (0x20..0x7f).contains(&b) && b != b'`' && b != b'\\' {
-                write!(f, "{}", b as char)?;
-            } else {
-                write!(f, "\\x{b:02x}")?;
-            }
-        }
-        f.write_str("`")
-    }
+/// Renders peer-supplied name bytes for messages, between backticks, so a
+/// hostile name cannot inject control characters into a log line.
+fn quoted(bytes: &[u8]) -> Escaped<'_> {
+    Escaped::quoted(bytes, b'`')
 }
 
 #[cfg(test)]
@@ -242,7 +230,7 @@ mod tests {
         let e = KeyError::UnsupportedAlgorithm(b"ssh-rsa\n\x00`".to_vec());
         assert_eq!(
             format!("{e}"),
-            "unsupported algorithm `ssh-rsa\\x0a\\x00\\x60`"
+            "unsupported algorithm `ssh-rsa\\x0a\\x00\\``"
         );
     }
 

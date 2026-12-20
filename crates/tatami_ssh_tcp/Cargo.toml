@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 default = []
 # Exposes the `io` module: OS socket and runtime adapters, plus OS entropy.
@@ -20,6 +23,9 @@ kex = [
     "dep:fips203",
     "dep:sha2",
     "dep:aes-gcm",
+    "dep:aes",
+    "dep:ghash",
+    "dep:polyval",
     "dep:rand_core",
     "dep:zeroize",
     "dep:subtle",
@@ -36,7 +42,12 @@ fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-768
 # The combiner and KDF hash secrets. 0.11 adds hash-state zeroization;
 # 0.11.0 is the last release supporting the workspace's Rust 1.85.
 sha2 = { version = "=0.11.0", default-features = false, features = ["zeroize"], optional = true }
-aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"], optional = true }
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "zeroize"], optional = true }
+# Named only for their `zeroize` features, which `aes-gcm` does not forward:
+# AES round keys and the software GHASH key are wiped when a direction drops.
+aes = { version = "0.8.4", default-features = false, features = ["zeroize"], optional = true }
+ghash = { version = "0.5.1", default-features = false, features = ["zeroize"], optional = true }
+polyval = { version = "0.6.2", default-features = false, features = ["zeroize"], optional = true }
 rand_core = { version = "0.6.4", default-features = false, optional = true }
 zeroize = { version = "1.9.0", default-features = false, features = ["zeroize_derive"], optional = true }
 subtle = { version = "2.6.1", default-features = false, optional = true }

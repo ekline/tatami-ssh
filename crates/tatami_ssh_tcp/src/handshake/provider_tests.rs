@@ -5,6 +5,18 @@ use base64ct::{Base64, Encoding as _};
 use ring::signature as rs;
 use tatami_ssh_keys::provider::{ProviderRejected, ProviderRequest, RsaHash};
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use sha2::{Digest, Sha256};
+use tatami_ssh_keys::algorithm::SignatureScheme;
+use tatami_ssh_keys::error::KeyError;
+use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
+use tatami_ssh_keys::provider::SignatureProvider;
+
+use crate::negotiate::{HostKeyAlgorithms, KexPolicy, NegotiationError};
+
 /// `ssh-keygen -t rsa -b 2048 -C tatami-rsa` `.pub` blob (see
 /// `tatami_ssh_keys` test vectors for provenance).
 const RSA_PUB: &str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQC/pUSpK/bpDncU75uYgJ+xQtxuqITHzTd9IUzFgNNlp1atsMgG+plKggA93jMaPuSc/PKrn0ShISco1UWZajKeNXyO2jdcsWtwiRXLQRLWFgT308pyunpMmewS03xJg7nBhneWSPbLjvr3PxALsDZSplTTCl15Iyuwvcoq14Jp+oPJ27Jz73sRRYqcwXoyrMqfgOOb5kTeS+EG206df1zfwVkLNmzTh+N3c5krdc49eQjg3JKGszQjpIotfyJSOwtDTHrexFcrYJgXNPjaytgO3OJ5UnAvXuQCl2YeDu3pwJUuil5rGFfLNloa5pmSD0a34c/8IxUl7LZVCbSWGGtd";

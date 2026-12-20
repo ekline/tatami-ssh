@@ -1,4 +1,4 @@
-//! `tatamid`: thin command-line entry point over `tatami_ssh::server`.
+//! `tatamid`: thin command-line entry point over `tatami_ssh_cli::server`.
 //!
 //! The only command is `observe`. With `--transport tcp` (the default) it is
 //! a TCP diagnostic listener that records what connecting clients send up
@@ -26,10 +26,10 @@ use std::time::Duration;
 
 #[cfg(feature = "quic-diag")]
 use tatami_ssh::quic::diag::server::StopReason as QuicStopReason;
-#[cfg(feature = "quic-diag")]
-use tatami_ssh::quic_diag::server as quic_server;
-use tatami_ssh::server::observe::{Options, prepare};
 use tatami_ssh::tcp::io::StopReason;
+#[cfg(feature = "quic-diag")]
+use tatami_ssh_cli::quic_diag::server as quic_server;
+use tatami_ssh_cli::server::observe::{Options, prepare};
 
 const NAME: &str = env!("CARGO_BIN_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -459,7 +459,7 @@ fn observe_quic(options: quic_server::Options) -> ExitCode {
         options
             .alpn
             .iter()
-            .map(|a| tatami_ssh::text::escape_bytes(a))
+            .map(|a| tatami_ssh_cli::text::escape_bytes(a))
             .collect::<Vec<_>>()
             .join(","),
         options.handshake_timeout,

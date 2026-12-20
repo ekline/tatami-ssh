@@ -12,6 +12,9 @@ publish = false
 # implementation; its only allowed dependent is `tatami_ssh_keys` (feature
 # `openssh-hashed-hosts`). Enforced by scripts/check-sha1-boundary.py; see
 # docs/crypto-provider-audit.md before changing versions or features.
+[lints]
+workspace = true
+
 [dependencies]
 hmac = { version = "0.12.1", default-features = false }
 sha1 = { version = "0.10.7", default-features = false }

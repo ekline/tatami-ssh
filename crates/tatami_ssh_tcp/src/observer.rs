@@ -40,7 +40,7 @@ use core::fmt;
 
 pub use crate::ident::OwnedIdentification;
 use crate::ident::{
-    IdentLimits, IdentStep, IdentificationReader, InvalidLocalIdentification,
+    IdentError, IdentLimits, IdentStep, IdentificationReader, InvalidLocalIdentification,
     MAX_IDENTIFICATION_LINE, build_identification, starts_identification,
 };
 pub use crate::initial::{InitialError, SkippedMessage};
@@ -84,8 +84,13 @@ impl ObserverConfig {
     /// Largest amount of unconsumed input the observer will hold.
     #[must_use]
     pub fn buffer_capacity(&self) -> usize {
-        let packet = self.initial.packet.max_packet_length as usize + HEADER_LEN;
-        packet.max(self.max_identification_line) + self.max_identification_line
+        // Every term is caller-chosen and `max_packet_length` alone can be
+        // `usize::MAX` on a 32-bit target: saturate instead of wrapping to a
+        // small buffer.
+        let packet = (self.initial.packet.max_packet_length as usize).saturating_add(HEADER_LEN);
+        packet
+            .max(self.max_identification_line)
+            .saturating_add(self.max_identification_line)
     }
 }
 
@@ -192,17 +197,40 @@ pub enum ObserverStep {
     Finished(ObservationOutcome),
 }
 
+/// Where the observer is. The final state carries its outcome, so
+/// "finished" and "has an outcome" cannot disagree.
+enum State {
+    ClientIdentification,
+    InitialPackets,
+    Finished(ObservationOutcome),
+}
+
 /// The portable observer state machine.
-#[derive(Debug)]
 pub struct Observer {
     server_line: Vec<u8>,
     banner_only: bool,
     unexpected_sample: usize,
-    stage: ObserverStage,
+    state: State,
     ident: IdentificationReader,
     packets: InitialPackets,
     buf: InputBuffer,
-    end: Option<ObservationOutcome>,
+}
+
+// Field for field what was printed while the stage and the outcome were
+// stored side by side: this output is public.
+impl fmt::Debug for Observer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Observer")
+            .field("server_line", &self.server_line)
+            .field("banner_only", &self.banner_only)
+            .field("unexpected_sample", &self.unexpected_sample)
+            .field("stage", &self.stage())
+            .field("ident", &self.ident)
+            .field("packets", &self.packets)
+            .field("buf", &self.buf)
+            .field("end", &self.end())
+            .finish()
+    }
 }
 
 impl Observer {
@@ -221,11 +249,10 @@ impl Observer {
             server_line,
             banner_only: config.banner_only,
             unexpected_sample: config.unexpected_sample,
-            stage: ObserverStage::ClientIdentification,
+            state: State::ClientIdentification,
             ident: IdentificationReader::new(limits),
             packets: InitialPackets::new(config.initial),
             buf: InputBuffer::new(config.buffer_capacity()),
-            end: None,
         })
     }
 
@@ -245,7 +272,18 @@ impl Observer {
     /// Current stage.
     #[must_use]
     pub const fn stage(&self) -> ObserverStage {
-        self.stage
+        match self.state {
+            State::ClientIdentification => ObserverStage::ClientIdentification,
+            State::InitialPackets => ObserverStage::InitialPackets,
+            State::Finished(_) => ObserverStage::Finished,
+        }
+    }
+
+    const fn end(&self) -> Option<&ObservationOutcome> {
+        match &self.state {
+            State::Finished(end) => Some(end),
+            State::ClientIdentification | State::InitialPackets => None,
+        }
     }
 
     /// Bytes fed but not yet consumed.
@@ -264,7 +302,7 @@ impl Observer {
     /// rejected before copying and ends the observation with
     /// [`InitialError::InputOverflow`].
     pub fn feed(&mut self, data: &[u8]) {
-        if self.stage == ObserverStage::Finished {
+        if self.end().is_some() {
             return;
         }
         if let Err(e) = self.buf.push(data) {
@@ -274,30 +312,26 @@ impl Observer {
 
     /// Signals end of input.
     pub fn input_ended(&mut self) -> ObservationOutcome {
-        if let Some(end) = &self.end {
+        if let Some(end) = self.end() {
             return end.clone();
         }
         self.finish(ObservationOutcome::Eof {
-            stage: self.stage,
+            stage: self.stage(),
             pending_bytes: self.buf.len(),
         })
     }
 
     /// Advances by at most one observation.
     pub fn step(&mut self) -> ObserverStep {
-        if let Some(end) = &self.end {
-            return ObserverStep::Finished(end.clone());
-        }
-        match self.stage {
-            ObserverStage::ClientIdentification => self.step_identification(),
-            ObserverStage::InitialPackets => self.step_packet(),
-            ObserverStage::Finished => unreachable!("finished without outcome"),
+        match &self.state {
+            State::Finished(end) => ObserverStep::Finished(end.clone()),
+            State::ClientIdentification => self.step_identification(),
+            State::InitialPackets => self.step_packet(),
         }
     }
 
     fn finish(&mut self, end: ObservationOutcome) -> ObservationOutcome {
-        self.stage = ObserverStage::Finished;
-        self.end = Some(end.clone());
+        self.state = State::Finished(end.clone());
         end
     }
 
@@ -314,9 +348,12 @@ impl Observer {
         }
         match self.ident.feed(buf) {
             Ok(IdentStep::NeedMore) => ObserverStep::NeedMore,
-            Ok(IdentStep::Prelude { .. }) => {
-                unreachable!("non-SSH lines are intercepted before the reader")
-            }
+            // Non-SSH lines are intercepted above and the reader is
+            // configured to allow no prelude line, so it rejects one itself.
+            // Should it ever hand one over, the verdict is the same.
+            Ok(IdentStep::Prelude { .. }) => ObserverStep::Finished(self.finish(
+                ObservationOutcome::Error(InitialError::Ident(IdentError::TooManyPreludeLines)),
+            )),
             Ok(IdentStep::Identification { ident, consumed }) => {
                 let owned = OwnedIdentification::from(ident);
                 self.buf.consume(consumed);
@@ -325,7 +362,7 @@ impl Observer {
                     // the recorded outcome.
                     self.finish(ObservationOutcome::BannerOnly);
                 } else {
-                    self.stage = ObserverStage::InitialPackets;
+                    self.state = State::InitialPackets;
                 }
                 ObserverStep::Event(ObserverEvent::ClientIdentification(owned))
             }
@@ -682,6 +719,59 @@ mod tests {
             Some(ObservationOutcome::Error(
                 InitialError::PacketBudgetExceeded { limit: 16 }
             ))
+        );
+    }
+
+    // `Debug` output is public surface. It shows the stage and the recorded
+    // outcome as two fields, whatever the internal representation.
+    #[test]
+    fn debug_rendering_shows_stage_and_end() {
+        fn expected(o: &Observer, end: Option<&ObservationOutcome>) -> alloc::string::String {
+            alloc::format!(
+                "Observer {{ server_line: {:?}, banner_only: {:?}, unexpected_sample: {:?}, \
+                 stage: {:?}, ident: {:?}, packets: {:?}, buf: {:?}, end: {:?} }}",
+                o.server_line,
+                o.banner_only,
+                o.unexpected_sample,
+                o.stage(),
+                o.ident,
+                o.packets,
+                o.buf,
+                end
+            )
+        }
+        let mut o = observer();
+        assert_eq!(alloc::format!("{o:?}"), expected(&o, None));
+        o.feed(b"SSH-2.0-x\r\n\x00");
+        assert!(matches!(o.step(), ObserverStep::Event(_)));
+        assert_eq!(o.stage(), ObserverStage::InitialPackets);
+        assert_eq!(alloc::format!("{o:?}"), expected(&o, None));
+        let end = o.input_ended();
+        assert_eq!(o.stage(), ObserverStage::Finished);
+        let rendered = alloc::format!("{o:?}");
+        assert_eq!(rendered, expected(&o, Some(&end)));
+        assert!(rendered.contains("stage: Finished, "));
+        assert!(rendered.ends_with("end: Some(Eof { stage: InitialPackets, pending_bytes: 1 }) }"));
+        assert!(
+            alloc::format!("{o:#?}").starts_with("Observer {\n    server_line: [\n        83,\n")
+        );
+        assert!(alloc::format!("{o:#?}").ends_with("    end: Some(\n        Eof {\n            stage: InitialPackets,\n            pending_bytes: 1,\n        },\n    ),\n}"));
+    }
+
+    #[test]
+    fn buffer_capacity_saturates_instead_of_overflowing() {
+        let mut config = ObserverConfig {
+            max_identification_line: usize::MAX,
+            ..ObserverConfig::default()
+        };
+        config.initial.packet.max_packet_length = u32::MAX;
+        assert_eq!(config.buffer_capacity(), usize::MAX);
+        let defaults = ObserverConfig::default();
+        assert_eq!(
+            defaults.buffer_capacity(),
+            defaults.initial.packet.max_packet_length as usize
+                + HEADER_LEN
+                + MAX_IDENTIFICATION_LINE
         );
     }
 

@@ -13,6 +13,12 @@ license = "Apache-2.0"
 repository = "https://github.com/ekline/tatami-ssh"
 publish = false
 
+# Applies to every target of every member, including binaries and tests.
+# Libraries add `#![warn(missing_docs)]`; Clippy runs with `-D warnings` in
+# scripts/check-workspace.sh (W-24).
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 # Every in-tree dependency is a path dependency with default features disabled.
 # Consumers opt into `tatami_ssh_wire/alloc` and the binding/facade `std` features
 # explicitly; see docs/architecture.md.
@@ -24,3 +30,4 @@ tatami_ssh_connection = { path = "crates/tatami_ssh_connection", default-feature
 tatami_ssh_tcp = { path = "crates/tatami_ssh_tcp", default-features = false }
 tatami_ssh_quic = { path = "crates/tatami_ssh_quic", default-features = false }
 tatami_ssh_openssh_compat = { path = "crates/tatami_ssh_openssh_compat", default-features = false }
+tatami_ssh = { path = "crates/tatami_ssh", default-features = false }

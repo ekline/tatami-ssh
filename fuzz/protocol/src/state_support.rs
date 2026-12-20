@@ -7,9 +7,9 @@
 //!   keys state by protocol identities (local numbers, peer numbers, handles
 //!   as opaque tokens) rather than mirroring the engine's slot/generation
 //!   bookkeeping, and predicts every result, event and outgoing message.
-//! - [`json_ref`]: an independent RFC 8259 reference for `tatami_ssh::json`: a
+//! - [`json_ref`]: an independent RFC 8259 reference for `tatami_ssh_cli::json`: a
 //!   shadow tree, a compact serializer, a string tokenizer/unescaper and an
-//!   inverse of the `tatami_ssh::text` terminal escaping.
+//!   inverse of the `tatami_ssh_cli::text` terminal escaping.
 //! - [`record_ref`]: independent RFC 3339 formatting (Fliegel–Van Flandern),
 //!   the closed sets of stable codes an observer record may contain, and the
 //!   size bound of a truncated observation record.
@@ -729,9 +729,9 @@ pub mod opening_model {
     }
 }
 
-/// Independent RFC 8259 reference for `tatami_ssh::json` and `tatami_ssh::text`.
+/// Independent RFC 8259 reference for `tatami_ssh_cli::json` and `tatami_ssh_cli::text`.
 pub mod json_ref {
-    /// Shadow of a `tatami_ssh::json::Value`, built by the harness alongside the
+    /// Shadow of a `tatami_ssh_cli::json::Value`, built by the harness alongside the
     /// production value.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Node {
@@ -990,8 +990,8 @@ pub mod json_ref {
         out
     }
 
-    /// Inverse of `tatami_ssh::text::escape_bytes` (`quotes_escaped == false`)
-    /// and of the inside of `tatami_ssh::text::quoted` (`quotes_escaped == true`).
+    /// Inverse of `tatami_ssh_cli::text::escape_bytes` (`quotes_escaped == false`)
+    /// and of the inside of `tatami_ssh_cli::text::quoted` (`quotes_escaped == true`).
     /// Panics if the text is not printable ASCII or an escape is malformed.
     #[must_use]
     pub fn unescape_terminal(s: &str, quotes_escaped: bool) -> Vec<u8> {
@@ -1408,7 +1408,7 @@ pub mod record_ref {
         /// the longest registered name and `f`-byte description and tag.
         fn worst_truncated_record(f: usize, line_len: usize) -> (usize, usize) {
             use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
-            use tatami_ssh::server::observe::observation_record;
+            use tatami_ssh_cli::server::observe::observation_record;
             use tatami_ssh_tcp::ident::{LineTerminator, OwnedIdentification, VersionSupport};
             use tatami_ssh_tcp::initial::SkippedMessage;
             use tatami_ssh_tcp::io::{Observation, ObservationEnd};

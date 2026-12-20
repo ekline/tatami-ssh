@@ -1,0 +1,75 @@
+[package]
+name = "tatami_ssh_cli"
+description = "Command-line client and server programs for Tatami"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Every feature mirrors the `tatami_ssh` feature of the same name by
+# forwarding to it; the facade is the only in-workspace dependency, and the
+# bindings and key crates are reached through its re-exports.
+[features]
+# The complete programs: a plain `cargo build -p tatami_ssh_cli` gives one
+# `tatami` and one `tatamid` with every transport and host-key type (W-49).
+# Only `openssh-hashed-hosts` stays opt-in, so SHA-1 is never linked by
+# default (W-42). Reduced builds use `--no-default-features`, for example
+# `--features std,tcp,kex` for TCP only, without the QUIC/TLS backend.
+default = ["std", "tcp", "kex", "quic-diag", "rsa", "ecdsa-p256"]
+# Exposes `client::probe` and `server::observe` (with `tcp`). Forwards `std`
+# to the facade, which forwards it to whichever bindings are enabled without
+# itself selecting a transport.
+std = ["tatami_ssh/std"]
+tcp = ["tatami_ssh/tcp"]
+quic = ["tatami_ssh/quic"]
+# Portable TCP key exchange, host-key verification and packet protection
+# (first interoperability profile; see docs/crypto-provider-audit.md).
+# Also enables read-only known_hosts parsing (portable), used by
+# `tatami handshake --known-hosts` with `std`.
+kex = ["tcp", "tatami_ssh/kex"]
+# Host-only QUIC/TLS diagnostic handshake backend (quinn-proto + rustls).
+# Requires std; pulls ring (C/asm). Adds `--transport quic` to the
+# tatami and tatamid binaries (which also need `tcp`), with
+# SSH host keys as RFC 7250 raw public keys (OpenSSH key files, known_hosts).
+quic-diag = ["std", "quic", "tatami_ssh/quic-diag"]
+# RSA host keys (`ssh-rsa` blob, rsa-sha2-512 / rsa-sha2-256 signatures,
+# 2048-8192 bits) on both transports: TCP host-signature verification
+# through the facade's `ring` provider in `tatami_ssh::host::signature`
+# (verification only), and with `quic-diag` RSA SSH host keys as raw public
+# keys (`--host-key` on the server: 2048/3072/4096 bits, what `ring` can
+# sign with). Host-only: requires std and pulls ring (C/asm). The `rsa`
+# crate is never used.
+rsa = ["std", "kex", "tatami_ssh/rsa"]
+# ECDSA P-256 host keys (`ecdsa-sha2-nistp256`), same shape as `rsa`.
+ecdsa-p256 = ["std", "kex", "tatami_ssh/ecdsa-p256"]
+# Legacy OpenSSH hashed host names (`|1|salt|hash`, HMAC-SHA1) in
+# `--known-hosts` files. Off by default and deliberately not part of `kex` or
+# `quic-diag`: without it a hashed entry is an explicit
+# `unsupported_configuration` error. SHA-1 is reachable only through
+# `tatami_ssh_openssh_compat` (checked by scripts/check-sha1-boundary.py).
+openssh-hashed-hosts = ["tatami_ssh/openssh-hashed-hosts"]
+
+[dependencies]
+tatami_ssh = { workspace = true }
+
+[dev-dependencies]
+# Test-only: an independent JSON parser to validate JSON Lines output.
+# MSRV 1.56; never a dependency of any library target.
+serde_json = "1"
+# Test-only: decoding fixture public keys.
+base64ct = { version = "1.6", features = ["alloc"] }
+
+[[bin]]
+name = "tatami"
+path = "src/bin/tatami.rs"
+required-features = ["std", "tcp"]
+
+[[bin]]
+name = "tatamid"
+path = "src/bin/tatamid.rs"
+required-features = ["std", "tcp"]

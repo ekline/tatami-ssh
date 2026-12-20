@@ -1,9 +1,19 @@
 //! Optional scheduling for the live client. Times are absolute offsets from
 //! one caller-selected monotonic origin, never wall clock timestamps.
 
-use super::*;
-use crate::gcm::{MAX_KEY_BYTES, MAX_KEY_PACKETS};
+use alloc::vec::Vec;
+use core::fmt;
 use core::time::Duration;
+
+use rand_core::CryptoRngCore;
+use tatami_ssh_keys::trust::HostIdentity;
+
+use super::engine::Core;
+use super::outcome::Phase;
+use super::report::ExtInfoSummary;
+use super::service::{ServiceError, ServiceStep, ServiceTransport};
+use crate::gcm::{LENGTH_LEN, MAX_KEY_BYTES, MAX_KEY_PACKETS, TAG_LEN};
+use crate::transcript::SessionId;
 
 /// Soft thresholds per directional key. The first one reached starts rekey.
 /// None of these can raise the underlying cipher's hard usage limits.
@@ -147,19 +157,20 @@ impl ServiceTransport {
         initial_at: Duration,
         now: Duration,
     ) -> Result<ScheduledTransport, ScheduleError> {
-        policy.validate(self.state.config.packet.max_packet_length)?;
-        if self.is_rekeying() || self.state.phase != Phase::Established {
+        policy.validate(self.core.config.packet.max_packet_length)?;
+        if self.is_rekeying() || self.core.phase != Phase::Established {
             return Err(ScheduleError::InvalidPolicy);
         }
         match quota {
             LifetimeQuota::Keep => {}
             LifetimeQuota::Packets(n) => {
-                if n == 0 || n < self.state.protected_sent.max(self.state.protected_received) {
+                let link = &self.core.link;
+                if n == 0 || n < link.send.protected.max(link.recv.protected) {
                     return Err(ScheduleError::InvalidPolicy);
                 }
-                self.state.packet_quota = Some(n);
+                self.core.link.set_quota(Some(n));
             }
-            LifetimeQuota::Unlimited => self.state.packet_quota = None,
+            LifetimeQuota::Unlimited => self.core.link.set_quota(None),
         }
         let initial = KeyUsage {
             installed_at: initial_at,
@@ -265,11 +276,11 @@ impl ScheduledTransport {
     ) -> Result<Option<ServiceStep>, ScheduleError> {
         self.run(now, |s| {
             let was_active = s.inner.is_rekeying();
-            let before = s.inner.state.phase;
+            let before = s.inner.core.phase;
             let action = s.inner.step_one(rng)?;
             // Phase transitions bracket the exact NEWKEYS installation points,
             // including when the next packet is already buffered.
-            if before == Phase::EcdhReply && s.inner.state.phase == Phase::ServerNewKeys {
+            if before == Phase::EcdhReply && s.inner.core.phase == Phase::ServerNewKeys {
                 s.sent.installed_at = now;
             }
             if matches!(action, Some(ServiceStep::Rekeyed)) {
@@ -311,7 +322,7 @@ impl ScheduledTransport {
         };
         if let Err(e) = &result {
             if !matches!(e, ScheduleError::Service(ServiceError::Busy)) {
-                self.inner.state.retire();
+                self.inner.core.retire();
                 self.failure = Some(e.clone());
             }
         }
@@ -327,9 +338,13 @@ impl ScheduledTransport {
     }
 
     fn evaluate(&mut self, now: Duration) -> Result<(), ScheduleError> {
-        let state = &self.inner.state;
-        let tx = state.send_aead.as_ref().expect("established sending key");
-        let rx = state.recv_aead.as_ref().expect("established receiving key");
+        let core = &self.inner.core;
+        // Both directions are keyed for as long as the service lives. A
+        // direction without a key was retired and has no capacity left.
+        let (Some(tx), Some(rx)) = (core.link.send.keys.sealed(), core.link.recv.keys.sealed())
+        else {
+            return Err(ScheduleError::UsageLimit);
+        };
         self.sent.bytes = tx.bytes();
         self.sent.packets = tx.packets();
         self.received.bytes = rx.bytes();
@@ -340,11 +355,8 @@ impl ScheduledTransport {
             }
             // In-flight peer packets can consume any nominal reserve. Refuse
             // to progress once even the mandatory remaining packets cannot fit.
-            let needed = match state.phase {
-                Phase::Established | Phase::ServerKexInit => 3,
-                Phase::EcdhReply => 2 + u64::from(state.exchange.wrong_guess_pending()),
-                Phase::ServerNewKeys => 1,
-                _ => unreachable!("active rekey"),
+            let Some(needed) = inbound_packets_needed(core) else {
+                return Err(ScheduleError::UsageLimit);
             };
             let minimum = (LENGTH_LEN + TAG_LEN + crate::gcm::BLOCK_SIZE) as u64;
             if rx.remaining_invocations() < needed
@@ -375,6 +387,21 @@ impl ScheduledTransport {
             self.arm(now)?;
         }
         Ok(())
+    }
+}
+
+/// Packets the peer must still send before a requested or active exchange
+/// completes: its proposal, the method reply (after one wrongly guessed
+/// packet, if announced) and `NEWKEYS`. `None` outside a live service, whose
+/// keys are gone and can carry nothing.
+fn inbound_packets_needed(core: &Core) -> Option<u64> {
+    match core.phase {
+        Phase::Established | Phase::ServerKexInit => Some(3),
+        Phase::EcdhReply => Some(2 + u64::from(core.exchange.wrong_guess_pending())),
+        Phase::ServerNewKeys => Some(1),
+        Phase::ServerIdentification | Phase::TrustDecision | Phase::Service | Phase::Finished => {
+            None
+        }
     }
 }
 

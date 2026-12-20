@@ -5,44 +5,21 @@
 //! terminal unescaped. These helpers keep printable ASCII and escape
 //! everything else, so the original bytes stay recoverable from the output.
 
-use alloc::string::String;
-use core::fmt::Write as _;
+use alloc::string::{String, ToString as _};
+
+use tatami_ssh::keys::wire::text::Escaped;
 
 /// Escapes `bytes` for display: printable ASCII other than `\` is kept;
 /// `\` becomes `\\`; everything else becomes `\xNN`.
 #[must_use]
 pub fn escape_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        match b {
-            b'\\' => out.push_str("\\\\"),
-            0x20..=0x7e => out.push(char::from(b)),
-            _ => {
-                // Writing to a String cannot fail.
-                let _ = write!(out, "\\x{b:02x}");
-            }
-        }
-    }
-    out
+    Escaped::new(bytes).to_string()
 }
 
 /// Renders `bytes` as a quoted, escaped string literal.
 #[must_use]
 pub fn quoted(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() + 2);
-    out.push('"');
-    for &b in bytes {
-        match b {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            0x20..=0x7e => out.push(char::from(b)),
-            _ => {
-                let _ = write!(out, "\\x{b:02x}");
-            }
-        }
-    }
-    out.push('"');
-    out
+    Escaped::quoted(bytes, b'"').to_string()
 }
 
 #[cfg(test)]

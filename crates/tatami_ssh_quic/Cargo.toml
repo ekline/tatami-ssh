@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 default = []
 # Exposes the `io` module: OS socket and runtime adapters. Portable binding
@@ -38,6 +41,10 @@ quinn-backend = [
 # TLS 1.3, not the SSH PKCS#1 v1.5 / mpint encodings).
 rsa = ["tatami_ssh_keys/rsa"]
 ecdsa-p256 = ["tatami_ssh_keys/ecdsa-p256"]
+# Test-only: exposes `diag::inmem`, the in-memory handshake harness used by
+# this crate's tests. Does not imply `quinn-backend` and has no effect
+# without it.
+test-util = []
 
 [dependencies]
 tatami_ssh_wire = { workspace = true, features = ["alloc"] }
@@ -55,3 +62,6 @@ base64ct = { version = "1.6", default-features = false, features = ["alloc"], op
 [dev-dependencies]
 # Test-only: the known_hosts policy the facade shares with this backend.
 tatami_ssh_keys = { workspace = true, features = ["known-hosts"] }
+# Test-only: integration tests get the `diag::inmem` harness under any
+# feature selection, without it being part of normal builds.
+tatami_ssh_quic = { workspace = true, features = ["test-util"] }

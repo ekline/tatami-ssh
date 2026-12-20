@@ -6,6 +6,16 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use tatami_ssh_keys::trust::{HostTrustPolicy, PinnedSha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use sha2::{Digest, Sha256};
+use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
+use tatami_ssh_wire::msg;
+
+use crate::gcm::{AeadDirection, OpenError, SealError};
+use crate::negotiate::KexPolicy;
+
 // RFC 8032 TEST 1, the signer of the initial scripted exchanges.
 const HOST: [u8; 32] = [
     0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
@@ -160,11 +170,11 @@ impl Live {
 
     fn busy(&mut self) {
         assert!(self.client.is_rekeying());
-        let seq = self.client.state.send_seq;
-        let sent = self.client.state.protected_sent;
+        let seq = self.client.core.link.send.seq;
+        let sent = self.client.core.link.send.protected;
         assert_eq!(self.client.send(RETRY), Err(ServiceError::Busy));
-        assert_eq!(self.client.state.send_seq, seq);
-        assert_eq!(self.client.state.protected_sent, sent);
+        assert_eq!(self.client.core.link.send.seq, seq);
+        assert_eq!(self.client.core.link.send.protected, sent);
     }
 
     fn start(&mut self, start: Start, i_s: &[u8], round: u8, seed: &[u8; 32]) -> (Vec<u8>, Keys) {
@@ -230,8 +240,8 @@ fn repeated_rekeys_keep_the_first_session_and_switch_each_direction_once() {
         live.feed(&[193, 0]);
         live.payload(&[193, 0]);
         for (round, start) in [(1, Start::Local), (2, Start::Peer), (3, Start::Crossed)] {
-            let send = live.client.state.send_seq;
-            let recv = live.client.state.recv_seq;
+            let send = live.client.core.link.send.seq;
+            let recv = live.client.core.link.recv.seq;
             // Later offers deliberately contradict the initial strict decision.
             let methods: &[u8] = if strict_kex {
                 METHOD
@@ -246,14 +256,14 @@ fn repeated_rekeys_keep_the_first_session_and_switch_each_direction_once() {
             live.client.request_rekey().unwrap(); // coalesce even after local NEWKEYS
             let before_newkeys = recv + if matches!(start, Start::Local) { 4 } else { 2 };
             let after_send = if strict_kex { 0 } else { send + 3 };
-            assert_eq!(live.client.state.send_seq, after_send);
-            assert_eq!(live.client.state.recv_seq, before_newkeys);
+            assert_eq!(live.client.core.link.send.seq, after_send);
+            assert_eq!(live.client.core.link.recv.seq, before_newkeys);
 
             let newkeys = live.keys.s2c.seal(&[21]);
             let (last, prefix) = newkeys.split_last().unwrap();
             live.client.feed(prefix).unwrap();
             assert!(matches!(live.step(), ServiceStep::NeedInput));
-            assert_eq!(live.client.state.recv_seq, before_newkeys);
+            assert_eq!(live.client.core.link.recv.seq, before_newkeys);
             live.keys = next;
             let mut tail = alloc::vec![*last];
             tail.extend(live.keys.s2c.seal(&[193, round]));
@@ -261,12 +271,12 @@ fn repeated_rekeys_keep_the_first_session_and_switch_each_direction_once() {
             assert!(matches!(live.step(), ServiceStep::Rekeyed));
             assert!(!live.client.is_rekeying());
             let after_recv = if strict_kex { 0 } else { before_newkeys + 1 };
-            assert_eq!(live.client.state.recv_seq, after_recv);
-            assert_eq!(live.client.state.send_seq, after_send);
+            assert_eq!(live.client.core.link.recv.seq, after_recv);
+            assert_eq!(live.client.core.link.send.seq, after_send);
             live.payload(&[193, round]);
             live.send(RETRY);
-            assert_eq!(live.client.state.recv_seq, after_recv + 1);
-            assert_eq!(live.client.state.send_seq, after_send + 1);
+            assert_eq!(live.client.core.link.recv.seq, after_recv + 1);
+            assert_eq!(live.client.core.link.send.seq, after_send + 1);
             assert!(matches!(live.step(), ServiceStep::NeedInput));
             assert_eq!(live.client.session_id().as_bytes(), &live.sid);
             assert_eq!(live.client.host_identity().blob, k_s());
@@ -563,7 +573,7 @@ fn packet_caps_cover_internal_writes_and_survive_strict_resets() {
             live.keys = next;
             // SERVICE_REQUEST plus three KEX packets leave one outbound slot.
             live.send(RETRY);
-            assert_eq!(live.client.state.send_seq, 1);
+            assert_eq!(live.client.core.link.send.seq, 1);
             // Invalid tag: the exhausted receive budget must win before AEAD.
             let mut bad = live.keys.s2c.seal(RETRY);
             *bad.last_mut().unwrap() ^= 1;
@@ -576,6 +586,35 @@ fn packet_caps_cover_internal_writes_and_survive_strict_resets() {
             }))
         ));
     }
+}
+
+// Likewise unreachable through the public API, where the failure latch
+// answers first: a retired direction neither seals nor opens, and never
+// falls back to plaintext.
+#[test]
+fn a_retired_service_refuses_packets_without_panicking() {
+    let mut live = Live::new(plain(), 64);
+    live.client.core.retire();
+    assert_eq!(
+        live.client.send(RETRY),
+        Err(ServiceError::Transport(HandshakeOutcome::ProtocolError(
+            ProtocolViolation::Seal(SealError::CounterExhausted)
+        )))
+    );
+
+    let mut live = Live::new(plain(), 64);
+    live.feed(RETRY);
+    live.client.core.retire();
+    assert_eq!(
+        live.client.step(&mut live.rng),
+        Err(ServiceError::Transport(HandshakeOutcome::ProtocolError(
+            ProtocolViolation::Protected(OpenError::CounterExhausted)
+        )))
+    );
+
+    let mut live = Live::new(plain(), 64);
+    live.client.core.retire();
+    assert!(live.client.disconnect().is_err());
 }
 
 mod scheduled {
@@ -647,13 +686,13 @@ mod scheduled {
                 }
 
                 let round = rekeys + 1;
-                let before = (c.sent().packets, c.sent().bytes, c.inner.state.send_seq);
+                let before = (c.sent().packets, c.sent().bytes, c.inner.core.link.send.seq);
                 assert_eq!(
                     c.send(now, &[192, i + 1]),
                     Err(ScheduleError::Service(ServiceError::Busy))
                 );
                 assert_eq!(
-                    (c.sent().packets, c.sent().bytes, c.inner.state.send_seq),
+                    (c.sent().packets, c.sent().bytes, c.inner.core.link.send.seq),
                     before
                 );
                 let i_s = kexinit(80 + round, METHOD, false);
@@ -665,8 +704,8 @@ mod scheduled {
                 assert_eq!(init[0], 30);
                 let (reply, mut next) =
                     reply(&i_c, &i_s, init[5..].try_into().unwrap(), &sid, &HOST);
-                let send = c.inner.state.send_seq;
-                let recv = c.inner.state.recv_seq;
+                let send = c.inner.core.link.send.seq;
+                let recv = c.inner.core.link.recv.seq;
                 let old_bytes = c.received().bytes;
                 let wire = keys.s2c.seal(&reply);
                 now += SECOND;
@@ -677,10 +716,10 @@ mod scheduled {
                     (0, 0, now)
                 );
                 assert_eq!(
-                    c.inner.state.send_seq,
+                    c.inner.core.link.send.seq,
                     if strict_kex { 0 } else { send + 1 }
                 );
-                assert_eq!(c.inner.state.recv_seq, recv + 1);
+                assert_eq!(c.inner.core.link.recv.seq, recv + 1);
                 assert_eq!(c.received().packets, 18);
                 assert_eq!(c.received().bytes, old_bytes + wire.len() as u64);
 
@@ -708,7 +747,7 @@ mod scheduled {
                     (0, 0, now)
                 );
                 assert_eq!(
-                    c.inner.state.recv_seq,
+                    c.inner.core.link.recv.seq,
                     if strict_kex { 0 } else { recv + 2 }
                 );
                 assert_eq!(c.session_id().as_bytes(), &sid);
@@ -903,27 +942,118 @@ mod scheduled {
             assert_eq!(c.send(SECOND, RETRY), Err(ScheduleError::InvalidTime));
         }
         let mut c = fresh();
-        c.inner.state.protected_sent = u64::MAX;
+        c.inner.core.link.send.protected = u64::MAX;
         assert!(matches!(
             c.send(SECOND, RETRY),
             Err(ScheduleError::Service(ServiceError::Transport(
                 HandshakeOutcome::Limit(_)
             )))
         ));
-        assert_eq!(c.inner.state.protected_sent, u64::MAX);
+        assert_eq!(c.inner.core.link.send.protected, u64::MAX);
         assert!(c.tick(SECOND).is_err());
 
         let mut c = fresh();
         c.request_rekey(SECOND).unwrap();
         let mut iv = [0; 12];
         iv[4..].copy_from_slice(&(u64::MAX - 2).to_be_bytes());
-        c.inner.state.recv_aead = Some(AeadDirection::from_parts(&[0; 16], &iv));
+        c.inner.core.link.recv.keys =
+            link::Keys::Sealed(Box::new(AeadDirection::from_parts(&[0; 16], &iv)));
         assert_eq!(
             c.step(SECOND, &mut entropy(1)),
             Err(ScheduleError::UsageLimit)
         );
-        assert!(c.inner.state.send_aead.is_none());
+        assert!(c.inner.core.link.send.keys.sealed().is_none());
         assert_eq!(c.feed(SECOND, &[0]), Err(ScheduleError::UsageLimit));
+    }
+
+    // `Debug` output is public surface: it names the phase and buffer sizes,
+    // never a key, payload or host datum, and survives internal restructuring.
+    #[test]
+    fn debug_renderings_are_stable() {
+        let config = HandshakeConfig {
+            software_version: String::from("tatami_0.1.0"),
+            kex_policy: KexPolicy::ClassicalOnly,
+            ..HandshakeConfig::default()
+        };
+        let mut hs = ClientHandshake::new(config, &mut client_rng()).unwrap();
+        assert_eq!(
+            alloc::format!("{hs:?}"),
+            "ClientHandshake { phase: ServerIdentification, pending_input: 0, \
+             pending_output: 254, outcome: None, .. }"
+        );
+        hs.feed(b"SSH-2.0-x");
+        hs.input_ended();
+        assert_eq!(
+            alloc::format!("{hs:?}"),
+            "ClientHandshake { phase: Finished, pending_input: 9, pending_output: 0, \
+             outcome: Some(Eof { phase: ServerIdentification }), .. }"
+        );
+
+        let mut service = Live::new(plain(), 64).client;
+        assert_eq!(
+            alloc::format!("{service:?}"),
+            "ServiceTransport { state: ClientHandshake { phase: Established, \
+             pending_input: 0, pending_output: 0, outcome: None, .. }, \
+             requested: false, failure: None }"
+        );
+        assert_eq!(
+            alloc::format!("{service:#?}"),
+            "ServiceTransport {\n    state: ClientHandshake {\n        phase: Established,\n        \
+             pending_input: 0,\n        pending_output: 0,\n        outcome: None,\n        ..\n    \
+             },\n    requested: false,\n    failure: None,\n}"
+        );
+        service.feed(&[1, 2, 3]).unwrap();
+        service.request_rekey().unwrap();
+        assert_eq!(
+            alloc::format!("{service:?}"),
+            "ServiceTransport { state: ClientHandshake { phase: Established, \
+             pending_input: 3, pending_output: 0, outcome: None, .. }, \
+             requested: true, failure: None }"
+        );
+
+        let mut failed = Live::new(plain(), 64).client;
+        failed.feed(&[0xff; 64]).unwrap();
+        assert!(failed.step(&mut entropy(1)).is_err());
+        assert_eq!(
+            alloc::format!("{failed:?}"),
+            "ServiceTransport { state: ClientHandshake { phase: Finished, \
+             pending_input: 64, pending_output: 0, outcome: None, .. }, \
+             requested: false, failure: Some(Transport(ProtocolError(Protected(\
+             TooLarge { packet_length: 4294967295, limit: 65536 })))) }"
+        );
+
+        let scheduled = Live::new(plain(), 64)
+            .client
+            .schedule(RekeyPolicy::default(), LifetimeQuota::Keep, ZERO, SECOND)
+            .unwrap();
+        assert_eq!(
+            alloc::format!("{scheduled:?}"),
+            "ScheduledTransport { inner: ServiceTransport { state: ClientHandshake { \
+             phase: Established, pending_input: 0, pending_output: 0, outcome: None, .. }, \
+             requested: false, failure: None }, policy: RekeyPolicy { \
+             max_bytes: 1000000000, max_packets: 8388608, max_age: 3600s, \
+             completion_timeout: 30s }, last: 1s, wakeup: 3600s, \
+             sent: KeyUsage { bytes: 52, packets: 1, installed_at: 0ns }, \
+             received: KeyUsage { bytes: 52, packets: 1, installed_at: 0ns }, failure: None }"
+        );
+    }
+
+    // No public call sequence leaves a scheduler without keys: every error
+    // latches first. Forced here to pin what replaced the former panic.
+    #[test]
+    fn retired_keys_have_no_capacity() {
+        for rekeying in [false, true] {
+            let mut c = Live::new(plain(), 64)
+                .client
+                .schedule(RekeyPolicy::default(), LifetimeQuota::Keep, ZERO, ZERO)
+                .unwrap();
+            if rekeying {
+                c.request_rekey(ZERO).unwrap();
+            }
+            c.inner.core.retire();
+            assert_eq!(c.tick(ZERO), Err(ScheduleError::UsageLimit));
+            assert_eq!(c.send(ZERO, RETRY), Err(ScheduleError::UsageLimit));
+        }
     }
 
     #[test]

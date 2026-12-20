@@ -1,5 +1,5 @@
 //! `tatami handshake --transport quic`: options, name resolution, report and
-//! text/JSON rendering over [`tatami_ssh_quic::diag::client`].
+//! text/JSON rendering over [`tatami_ssh::quic::diag::client`].
 //!
 //! [`run`] returns data and prints nothing. The report never contains
 //! exporter output, key material or the peer's certificate.
@@ -21,19 +21,19 @@ use core::fmt;
 use std::net::{SocketAddr, ToSocketAddrs as _};
 use std::time::Duration;
 
-use tatami_ssh_keys::sshfp::Sshfp;
-use tatami_ssh_keys::trust::TrustDecision;
-use tatami_ssh_quic::diag::DEFAULT_HANDSHAKE_TIMEOUT;
-use tatami_ssh_quic::diag::client::{
+use tatami_ssh::keys::sshfp::Sshfp;
+use tatami_ssh::keys::trust::TrustDecision;
+use tatami_ssh::quic::diag::DEFAULT_HANDSHAKE_TIMEOUT;
+use tatami_ssh::quic::diag::client::{
     ClientOutcome, DiagClientConfig, ExporterProbe, HandshakeResult, run as run_client,
 };
-use tatami_ssh_quic::diag::tls::{ClientTrust, SshHostTrust, SshIdentityCheck};
+use tatami_ssh::quic::diag::tls::{ClientTrust, SshHostTrust, SshIdentityCheck};
 
 use super::time::millis;
 use super::{bytes_list, bytes_value};
 use crate::json::Value;
 use crate::text::escape_bytes;
-use crate::trust::TrustConfig;
+use tatami_ssh::trust::TrustConfig;
 
 /// How the server's identity is judged.
 #[derive(Clone, Debug)]
@@ -359,7 +359,7 @@ impl Report {
                 writeln!(
                     w,
                     "Host trust: {}",
-                    crate::trust::trust_text(Some(*decision))
+                    tatami_ssh::trust::trust_text(Some(*decision))
                 )?;
             }
             Some(SshIdentityCheck::NotConvertible { reason }) => {

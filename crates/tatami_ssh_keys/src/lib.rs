@@ -76,7 +76,6 @@
 //! used for peer-supplied names in errors and for RSA key material.
 
 #![no_std]
-#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 extern crate alloc;
@@ -85,6 +84,10 @@ pub use tatami_ssh_wire as wire;
 
 pub mod algorithm;
 pub mod blob;
+// Used by `spki` and, with `rsa`, by `openssh_key` (whose feature implies
+// `ed25519`).
+#[cfg(any(feature = "ed25519", feature = "rsa", feature = "ecdsa-p256"))]
+mod der;
 #[cfg(feature = "ecdsa-p256")]
 pub mod ecdsa;
 #[cfg(feature = "ed25519")]

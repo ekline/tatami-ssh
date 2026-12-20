@@ -41,6 +41,7 @@
 //! | [`channel`] | Channel-opening codecs (RFC 4254 §5.1) |
 //! | [`algorithms`] | Name constants for the first interoperability profile |
 //! | [`msg`] | Message numbers |
+//! | [`text`] | `Escaped`: terminal-safe display of untrusted bytes |
 //!
 //! # Not implemented
 //!
@@ -51,7 +52,6 @@
 //! only ever sends positive ones.
 
 #![no_std]
-#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 #[cfg(feature = "alloc")]
@@ -68,6 +68,7 @@ mod message;
 pub mod msg;
 pub mod namelist;
 pub mod primitives;
+pub mod text;
 pub mod transport;
 
 pub use error::{DecodeError, EncodeError, InvalidEncoding, MessageError};

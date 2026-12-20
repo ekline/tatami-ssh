@@ -62,6 +62,8 @@ pub use zeroize::Zeroizing;
 
 use crate::algorithm::KeyType;
 use crate::blob::ED25519_BLOB_LEN;
+#[cfg(feature = "rsa")]
+use crate::der;
 use crate::ed25519::Ed25519PublicKey;
 use crate::error::KeyError;
 use crate::fingerprint::Sha256Fingerprint;
@@ -354,52 +356,6 @@ impl HostPrivateKey {
     }
 }
 
-/// DER writing into a pre-sized buffer, so secret bytes are never copied
-/// by a reallocation.
-#[cfg(feature = "rsa")]
-mod der {
-    use alloc::vec::Vec;
-
-    pub(super) const INTEGER: u8 = 0x02;
-    pub(super) const SEQUENCE: u8 = 0x30;
-
-    pub(super) fn header_len(len: usize) -> usize {
-        1 + match len {
-            0..0x80 => 1,
-            0x80..0x100 => 2,
-            _ => 3,
-        }
-    }
-
-    pub(super) fn push_header(out: &mut Vec<u8>, tag: u8, len: usize) {
-        out.push(tag);
-        match len {
-            0..0x80 => out.push(len as u8),
-            0x80..0x100 => out.extend_from_slice(&[0x81, len as u8]),
-            _ => out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]),
-        }
-    }
-
-    /// Content length of the minimal positive INTEGER for `magnitude`
-    /// (no leading zero bytes; empty is zero).
-    pub(super) fn integer_content_len(magnitude: &[u8]) -> usize {
-        magnitude.len() + usize::from(magnitude.first().is_none_or(|b| b & 0x80 != 0))
-    }
-
-    pub(super) fn integer_len(magnitude: &[u8]) -> usize {
-        let c = integer_content_len(magnitude);
-        header_len(c) + c
-    }
-
-    pub(super) fn push_integer(out: &mut Vec<u8>, magnitude: &[u8]) {
-        push_header(out, INTEGER, integer_content_len(magnitude));
-        if magnitude.first().is_none_or(|b| b & 0x80 != 0) {
-            out.push(0);
-        }
-        out.extend_from_slice(magnitude);
-    }
-}
-
 /// A validated RSA host private key (feature `rsa`).
 #[cfg(feature = "rsa")]
 pub struct RsaHostPrivateKey {
@@ -500,6 +456,7 @@ impl RsaHostPrivateKey {
     /// PKCS#1 `RSAPrivateKey` (RFC 8017 A.1.2), version 0.
     #[must_use]
     pub fn to_pkcs1_der(&self) -> Zeroizing<Vec<u8>> {
+        // The version is the empty magnitude: `der` writes it as zero.
         let parts: [&[u8]; 9] = [
             &[],
             self.public.modulus(),
@@ -511,12 +468,14 @@ impl RsaHostPrivateKey {
             &self.dq,
             &self.iqmp,
         ];
+        // Sized exactly before any secret byte is written, so the buffer is
+        // never reallocated.
         let body: usize = parts.iter().map(|m| der::integer_len(m)).sum();
         let total = der::header_len(body) + body;
         let mut out = Zeroizing::new(Vec::with_capacity(total));
-        der::push_header(&mut out, der::SEQUENCE, body);
+        der::push_header(der::TAG_SEQUENCE, body, &mut out);
         for m in parts {
-            der::push_integer(&mut out, m);
+            der::push_integer(m, &mut out);
         }
         debug_assert_eq!(out.len(), total);
         out

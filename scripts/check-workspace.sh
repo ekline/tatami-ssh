@@ -3,7 +3,9 @@
 #
 # Usage: scripts/check-workspace.sh [--no-embedded]
 #
-# Runs formatting, clippy, the facade feature matrix, tests, docs, and a
+# Runs formatting, clippy, the feature matrix of the `tatami_ssh` library
+# facade and of `tatami_ssh_cli` (the command-line crate, whose features
+# mirror the facade's by name), tests, docs, and a
 # core/alloc-only check against a target with no standard library. The
 # embedded check is skipped with a notice if that target's `rust-std` is not
 # installed (install it with `rustup target add thumbv7em-none-eabi`); pass
@@ -43,12 +45,15 @@ step cargo clippy --workspace --all-targets --all-features -- -D warnings
 # ordinary build (hashed entries unsupported) too.
 step cargo clippy -p tatami_ssh_keys --all-targets --no-default-features --features known-hosts,openssh-key -- -D warnings
 step cargo clippy -p tatami_ssh --all-targets --no-default-features --features std,tcp,kex,quic-diag -- -D warnings
-# Round 6 key types, one at a time (Ed25519-only is the line above).
+step cargo clippy -p tatami_ssh_cli --all-targets --no-default-features --features std,tcp,kex,quic-diag -- -D warnings
+# Round 6 key types, one at a time (Ed25519-only is the two lines above).
 step cargo clippy -p tatami_ssh_keys --all-targets --no-default-features --features rsa -- -D warnings
 step cargo clippy -p tatami_ssh_keys --all-targets --no-default-features --features ecdsa-p256 -- -D warnings
 step cargo clippy -p tatami_ssh_keys --all-targets --no-default-features --features known-hosts,openssh-key,ecdsa-p256 -- -D warnings
 step cargo clippy -p tatami_ssh --all-targets --no-default-features --features std,tcp,kex,quic-diag,rsa -- -D warnings
+step cargo clippy -p tatami_ssh_cli --all-targets --no-default-features --features std,tcp,kex,quic-diag,rsa -- -D warnings
 step cargo clippy -p tatami_ssh --all-targets --no-default-features --features std,tcp,kex,quic-diag,ecdsa-p256 -- -D warnings
+step cargo clippy -p tatami_ssh_cli --all-targets --no-default-features --features std,tcp,kex,quic-diag,ecdsa-p256 -- -D warnings
 
 # tatami_ssh_wire is the only shared package with a feature; check both states.
 # The allocation-free path is checked in isolation: when other workspace
@@ -110,11 +115,14 @@ if cargo tree -p tatami_ssh_keys --no-default-features --features known-hosts,op
     echo "error: a std feature is enabled in the portable RSA/P-256 graph" >&2
     exit 1
 fi
-if cargo tree -p tatami_ssh --no-default-features --features std,tcp,kex,quic-diag,rsa,ecdsa-p256 -e normal \
-    | grep -qE '(^|[^_-])rsa v[0-9]'; then
-    echo "error: the rsa crate (RUSTSEC-2023-0071) is in the facade graph" >&2
-    exit 1
-fi
+# Both application roots: the library facade and the command-line crate.
+for root in tatami_ssh tatami_ssh_cli; do
+    if cargo tree -p "$root" --no-default-features --features std,tcp,kex,quic-diag,rsa,ecdsa-p256 -e normal \
+        | grep -qE '(^|[^_-])rsa v[0-9]'; then
+        echo "error: the rsa crate (RUSTSEC-2023-0071) is in the $root graph" >&2
+        exit 1
+    fi
+done
 printf '\n==> verify the host-identity feature graph enables no std feature\n'
 if cargo tree -p tatami_ssh_keys --no-default-features --features known-hosts,openssh-key,openssh-hashed-hosts \
     -e normal,build -e features -f '{p} {f}' | grep -E 'feature "std"' | grep -v semver; then
@@ -137,16 +145,19 @@ if cargo tree -p tatami_ssh_keys --no-default-features --features known-hosts,op
     exit 1
 fi
 
-# SHA-1 boundary (round 6): resolved facade graphs with compatibility on and
+# SHA-1 boundary (round 6): resolved application graphs (roots tatami_ssh and
+# tatami_ssh_cli) with compatibility on and
 # off, allowed dependents and call sites, the compat crate's public API; the
 # self-test proves each rule reports a representative violation. See the
 # rule list at the top of the script and docs/crypto-provider-audit.md.
 step python3 scripts/check-sha1-boundary.py --self-test
 step python3 scripts/check-sha1-boundary.py
-if cargo tree -p tatami_ssh --no-default-features --features kex -e normal | grep -qE 'ssh-key|rustls|ring'; then
-    echo "error: private-key or TLS crates present in the portable kex facade" >&2
-    exit 1
-fi
+for root in tatami_ssh tatami_ssh_cli; do
+    if cargo tree -p "$root" --no-default-features --features kex -e normal | grep -qE 'ssh-key|rustls|ring'; then
+        echo "error: private-key or TLS crates present in the portable kex graph of $root" >&2
+        exit 1
+    fi
+done
 
 # Host-only QUIC diagnostic backend (needs a C compiler for ring).
 step cargo check -p tatami_ssh_quic --no-default-features --features quinn-backend
@@ -156,31 +167,54 @@ if cargo tree -p tatami_ssh_quic --no-default-features --features std -e normal 
     exit 1
 fi
 
-# Facade feature matrix from docs/architecture.md.
+# Facade feature matrix from docs/architecture.md, for the library facade
+# and for the command-line crate that mirrors its feature names.
 for features in "" std tcp quic tcp,quic std,tcp std,quic std,tcp,quic kex std,tcp,kex quic-diag quic-diag,tcp std,tcp,kex,quic-diag \
     openssh-hashed-hosts kex,openssh-hashed-hosts std,tcp,kex,quic-diag,openssh-hashed-hosts \
     rsa ecdsa-p256 rsa,ecdsa-p256 std,tcp,kex,rsa std,tcp,kex,quic-diag,rsa,ecdsa-p256 quic-diag,rsa; do
-    if [ -z "$features" ]; then
-        step cargo check -p tatami_ssh --no-default-features
-    else
-        step cargo check -p tatami_ssh --no-default-features --features "$features"
-    fi
+    for crate in tatami_ssh tatami_ssh_cli; do
+        if [ -z "$features" ]; then
+            step cargo check -p "$crate" --no-default-features
+        else
+            step cargo check -p "$crate" --no-default-features --features "$features"
+        fi
+    done
 done
 
-# Binaries exist only with std,tcp; cargo skips them otherwise. Build them
-# explicitly so a broken bin cannot hide behind required-features.
-step cargo build -p tatami_ssh --no-default-features --features std,tcp --bins
-step cargo build -p tatami_ssh --no-default-features --features std,tcp,kex --bins
-step cargo build -p tatami_ssh --no-default-features --features std,tcp,quic-diag --bins
-step cargo build -p tatami_ssh --no-default-features --features std,tcp,kex,quic-diag --bins
-step cargo build -p tatami_ssh --no-default-features --features std,tcp,kex,quic-diag,rsa,ecdsa-p256 --bins
+# Binaries (in tatami_ssh_cli) exist only with std,tcp; cargo skips them
+# otherwise. Build them explicitly so a broken bin cannot hide behind
+# required-features.
+step cargo build -p tatami_ssh_cli --no-default-features --features std,tcp --bins
+step cargo build -p tatami_ssh_cli --no-default-features --features std,tcp,kex --bins
+step cargo build -p tatami_ssh_cli --no-default-features --features std,tcp,quic-diag --bins
+step cargo build -p tatami_ssh_cli --no-default-features --features std,tcp,kex,quic-diag --bins
+step cargo build -p tatami_ssh_cli --no-default-features --features std,tcp,kex,quic-diag,rsa,ecdsa-p256 --bins
+
+# Default features (W-49): one complete client and server. The default set
+# must be exactly the full feature list checked above, and must not link
+# SHA-1; hashed known_hosts names stay opt-in (W-42).
+step cargo build -p tatami_ssh_cli --bins
+printf '\n==> verify the default command-line features are complete and SHA-1 free\n'
+default_features=$(cargo tree -p tatami_ssh_cli -e normal -e features --depth 0 -f '{f}')
+if [ "$default_features" != "default,ecdsa-p256,kex,quic,quic-diag,rsa,std,tcp" ]; then
+    echo "error: unexpected default features for tatami_ssh_cli: $default_features" >&2
+    exit 1
+fi
+if cargo tree -p tatami_ssh_cli -e normal | grep -qE 'sha1|sha-1|tatami_ssh_openssh_compat'; then
+    echo "error: SHA-1 or the compatibility crate is in the default command-line graph" >&2
+    exit 1
+fi
 
 step cargo test --workspace --all-features
 # `--all-features` enables openssh-hashed-hosts; also test the ordinary
 # configuration where a hashed known_hosts entry is an unsupported-format
-# error (unit tests, facade trust and the OpenSSH identity tests).
+# error (unit tests, facade trust and, in tatami_ssh_cli, the OpenSSH
+# identity tests).
 step cargo test -p tatami_ssh_keys --no-default-features --features known-hosts,openssh-key
 step cargo test -p tatami_ssh --no-default-features --features std,tcp,kex,quic-diag
+step cargo test -p tatami_ssh_cli --no-default-features --features std,tcp,kex,quic-diag
+# The programs as built by default.
+step cargo test -p tatami_ssh_cli
 # Each key type on its own, and the portable key crate without a provider.
 step cargo test -p tatami_ssh_keys --no-default-features --features known-hosts,openssh-key,rsa
 step cargo test -p tatami_ssh_keys --no-default-features --features known-hosts,openssh-key,ecdsa-p256
@@ -200,10 +234,13 @@ if [ "$run_embedded" -eq 1 ]; then
         step cargo check -p tatami_ssh_wire --no-default-features --target "$EMBEDDED_TARGET"
         step cargo check -p tatami_ssh_wire --no-default-features --features alloc --target "$EMBEDDED_TARGET"
         step cargo check -p tatami_ssh --no-default-features --features tcp,quic --target "$EMBEDDED_TARGET"
+        # The command-line crate's library (json, text) must stay no_std-clean.
+        step cargo check -p tatami_ssh_cli --no-default-features --target "$EMBEDDED_TARGET"
         # Portable crypto profile on a target with no std at all.
         step cargo check -p tatami_ssh_keys --no-default-features --features ed25519 --target "$EMBEDDED_TARGET"
         step cargo check -p tatami_ssh_tcp --no-default-features --features kex --target "$EMBEDDED_TARGET"
         step cargo check -p tatami_ssh --no-default-features --features kex --target "$EMBEDDED_TARGET"
+        step cargo check -p tatami_ssh_cli --no-default-features --features kex --target "$EMBEDDED_TARGET"
         # Portable host-identity features (round 5) with no std at all.
         step cargo check -p tatami_ssh_keys --no-default-features --features known-hosts,openssh-key --target "$EMBEDDED_TARGET"
         # Legacy hashed-hostname compatibility (round 6) with no std at all.

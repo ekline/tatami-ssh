@@ -474,13 +474,12 @@ impl Listener {
                         drop(stream);
                         continue;
                     }
-                    shared.active.fetch_add(1, Ordering::SeqCst);
-                    observed += 1;
-                    let id = observed;
-                    let shared = shared.clone();
+                    let slot = Slot::acquire(shared.clone());
+                    let id = observed + 1;
                     let config = self.config.clone();
                     let local = self.bound;
-                    thread::spawn(move || {
+                    let worker = thread::Builder::new().spawn(move || {
+                        let shared = &slot.0;
                         let obs = observe_connection(
                             stream,
                             id,
@@ -490,9 +489,14 @@ impl Listener {
                             &config,
                             &shared.stop,
                         );
-                        let _ = try_emit(&shared, ListenerEvent::Observation(Box::new(obs)));
-                        shared.active.fetch_sub(1, Ordering::SeqCst);
+                        let _ = try_emit(shared, ListenerEvent::Observation(Box::new(obs)));
                     });
+                    // A failed spawn drops the closure, which closes the
+                    // stream and releases the slot: a capacity drop.
+                    match worker {
+                        Ok(_) => observed = id,
+                        Err(_) => dropped += 1,
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(self.config.poll_interval);
@@ -607,6 +611,23 @@ impl std::fmt::Display for BindError {
 
 impl std::error::Error for BindError {}
 
+/// One worker's share of `max_concurrent`. Released on drop, so a worker
+/// that panics or never starts cannot leak capacity or stall wind-down.
+struct Slot(Arc<Shared>);
+
+impl Slot {
+    fn acquire(shared: Arc<Shared>) -> Self {
+        shared.active.fetch_add(1, Ordering::SeqCst);
+        Slot(shared)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn try_emit(shared: &Shared, event: ListenerEvent) -> bool {
     match shared.tx.try_send(event) {
         Ok(()) => true,
@@ -663,15 +684,21 @@ fn observe_connection(
     };
 
     let _ = stream.set_nodelay(true);
-    let end = drive(
-        &mut stream,
-        &SystemClock,
-        &mut observer,
-        &mut obs,
-        deadline,
-        config,
-        stop,
-    );
+    // On some platforms an accepted socket inherits the listener's
+    // non-blocking mode. The driver needs blocking reads with timeouts;
+    // otherwise every read would return at once and spin until the deadline.
+    let end = match stream.set_nonblocking(false) {
+        Ok(()) => drive(
+            &mut stream,
+            &SystemClock,
+            &mut observer,
+            &mut obs,
+            deadline,
+            config,
+            stop,
+        ),
+        Err(e) => ObservationEnd::Io(e),
+    };
     let _ = stream.shutdown(Shutdown::Both);
     drop(stream);
 

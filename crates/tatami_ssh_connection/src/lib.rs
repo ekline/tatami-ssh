@@ -32,7 +32,6 @@
 //! Always `no_std` with `alloc`. There is no `std` feature.
 
 #![no_std]
-#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 extern crate alloc;

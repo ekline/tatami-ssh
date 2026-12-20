@@ -10,8 +10,8 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Output};
 use std::thread;
 
-use tatami_ssh_tcp::packet::encode_initial_packet;
-use tatami_ssh_tcp::wire::Writer;
+use tatami_ssh::tcp::packet::encode_initial_packet;
+use tatami_ssh::tcp::wire::Writer;
 
 const CLIENT: &str = env!("CARGO_BIN_EXE_tatami");
 const SERVER: &str = env!("CARGO_BIN_EXE_tatamid");

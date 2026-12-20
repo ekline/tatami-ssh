@@ -3,7 +3,7 @@ name = "tatami_ssh_fuzz_protocol"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "libFuzzer harnesses for tatami_ssh_tcp, tatami_ssh_connection and the tatami_ssh facade"
+description = "libFuzzer harnesses for tatami_ssh_tcp, tatami_ssh_connection, the tatami_ssh facade and tatami_ssh_cli"
 
 [package.metadata]
 cargo-fuzz = true
@@ -21,12 +21,15 @@ tatami_ssh_wire = { path = "../../crates/tatami_ssh_wire", default-features = fa
 # `known_hosts` target (through `tatami_ssh_openssh_compat`). `rsa` and
 # `ecdsa-p256` add the round-6 host-key types (parsing, policy, scheme
 # binding; the final check goes to a harness mock `SignatureProvider`). They
-# are enabled here only, not on the facade, whose `rsa`/`ecdsa-p256`
-# features pull `ring`.
+# are enabled here only, not on the facade or `tatami_ssh_cli`, whose
+# `rsa`/`ecdsa-p256` features pull `ring`.
 tatami_ssh_keys = { path = "../../crates/tatami_ssh_keys", default-features = false, features = ["ed25519", "rsa", "ecdsa-p256", "known-hosts", "openssh-key", "openssh-hashed-hosts"] }
 tatami_ssh_tcp = { path = "../../crates/tatami_ssh_tcp", default-features = false, features = ["std", "kex"] }
 tatami_ssh_connection = { path = "../../crates/tatami_ssh_connection", default-features = false }
 tatami_ssh = { path = "../../crates/tatami_ssh", default-features = false, features = ["std", "tcp", "kex"] }
+# The JSON/text renderers and the report/record encoders under test
+# (`json`, `text`, `server::observe`, `client::handshake`).
+tatami_ssh_cli = { path = "../../crates/tatami_ssh_cli", default-features = false, features = ["std", "tcp", "kex"] }
 # Harness-only cryptographic providers, used as INDEPENDENT oracles: the
 # harness plays the server (ML-KEM encapsulation, X25519 agreement, Ed25519 signing over its own
 # exchange-hash computation, AES-GCM sealing, RFC 4253 §7.2 derivation with

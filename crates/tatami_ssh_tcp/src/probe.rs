@@ -102,12 +102,15 @@ impl ProbeConfig {
     /// Largest amount of unconsumed input the probe will hold.
     #[must_use]
     pub fn buffer_capacity(&self) -> usize {
-        let packet = self.packet.max_packet_length as usize + HEADER_LEN;
+        // Every term is caller-chosen and `max_packet_length` alone can be
+        // `usize::MAX` on a 32-bit target: saturate instead of wrapping to a
+        // small buffer.
+        let packet = (self.packet.max_packet_length as usize).saturating_add(HEADER_LEN);
         let ident = self
             .ident
             .max_prelude_line
             .max(self.ident.max_identification_line);
-        packet.max(ident) + ident
+        packet.max(ident).saturating_add(ident)
     }
 }
 
@@ -297,15 +300,36 @@ pub enum Step {
 /// Error from [`Probe::new`].
 pub type InvalidSoftwareVersion = InvalidLocalIdentification;
 
+/// Where the probe is. The final state carries its result, so "finished"
+/// and "has an end" cannot disagree.
+enum State {
+    Identification,
+    InitialPackets,
+    Finished(ProbeEnd),
+}
+
 /// The portable probe state machine.
-#[derive(Debug)]
 pub struct Probe {
     client_line: Vec<u8>,
-    stage: Stage,
+    state: State,
     ident: IdentificationReader,
     packets: InitialPackets,
     buf: InputBuffer,
-    end: Option<ProbeEnd>,
+}
+
+// Field for field what was printed while the stage and the end were stored
+// side by side: this output is public.
+impl fmt::Debug for Probe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Probe")
+            .field("client_line", &self.client_line)
+            .field("stage", &self.stage())
+            .field("ident", &self.ident)
+            .field("packets", &self.packets)
+            .field("buf", &self.buf)
+            .field("end", &self.end())
+            .finish()
+    }
 }
 
 impl Probe {
@@ -315,11 +339,10 @@ impl Probe {
         let client_line = build_identification(&config.software_version)?;
         Ok(Probe {
             client_line,
-            stage: Stage::Identification,
+            state: State::Identification,
             ident: IdentificationReader::new(config.ident),
             packets: InitialPackets::new(config.initial_limits()),
             buf: InputBuffer::new(config.buffer_capacity()),
-            end: None,
         })
     }
 
@@ -339,7 +362,18 @@ impl Probe {
     /// Current stage.
     #[must_use]
     pub const fn stage(&self) -> Stage {
-        self.stage
+        match self.state {
+            State::Identification => Stage::Identification,
+            State::InitialPackets => Stage::InitialPackets,
+            State::Finished(_) => Stage::Finished,
+        }
+    }
+
+    const fn end(&self) -> Option<&ProbeEnd> {
+        match &self.state {
+            State::Finished(end) => Some(end),
+            State::Identification | State::InitialPackets => None,
+        }
     }
 
     /// Bytes fed but not yet consumed.
@@ -358,7 +392,7 @@ impl Probe {
     /// before copying and ends the probe with [`ProbeError::InputOverflow`].
     /// Ignored once finished.
     pub fn feed(&mut self, data: &[u8]) {
-        if self.stage == Stage::Finished {
+        if self.end().is_some() {
             return;
         }
         if let Err(e) = self.buf.push(data) {
@@ -369,30 +403,26 @@ impl Probe {
     /// Signals end of input. Produces [`ProbeEnd::Eof`] unless already
     /// finished.
     pub fn input_ended(&mut self) -> ProbeEnd {
-        if let Some(end) = &self.end {
+        if let Some(end) = self.end() {
             return end.clone();
         }
         self.finish(ProbeEnd::Eof {
-            stage: self.stage,
+            stage: self.stage(),
             pending_bytes: self.buf.len(),
         })
     }
 
     /// Advances the state machine by at most one observation.
     pub fn step(&mut self) -> Step {
-        if let Some(end) = &self.end {
-            return Step::Finished(end.clone());
-        }
-        match self.stage {
-            Stage::Identification => self.step_identification(),
-            Stage::InitialPackets => self.step_packet(),
-            Stage::Finished => unreachable!("finished without end"),
+        match &self.state {
+            State::Finished(end) => Step::Finished(end.clone()),
+            State::Identification => self.step_identification(),
+            State::InitialPackets => self.step_packet(),
         }
     }
 
     fn finish(&mut self, end: ProbeEnd) -> ProbeEnd {
-        self.stage = Stage::Finished;
-        self.end = Some(end.clone());
+        self.state = State::Finished(end.clone());
         end
     }
 
@@ -414,7 +444,7 @@ impl Probe {
             Ok(IdentStep::Identification { ident, consumed }) => {
                 let owned = OwnedIdentification::from(ident);
                 self.buf.consume(consumed);
-                self.stage = Stage::InitialPackets;
+                self.state = State::InitialPackets;
                 Step::Event(ProbeEvent::ServerIdentification(owned))
             }
             Err(e) => Step::Finished(self.finish(ProbeEnd::Error(ProbeError::Ident(e)))),
@@ -423,7 +453,7 @@ impl Probe {
 
     fn step_packet(&mut self) -> Step {
         let step = self.packets.step(self.buf.as_slice());
-        let (end, consumed): (Option<ProbeEnd>, usize) = match step {
+        let (end, consumed) = match step {
             InitialStep::NeedMore => return Step::NeedMore,
             InitialStep::Skipped { message, consumed } => {
                 self.buf.consume(consumed);
@@ -435,26 +465,23 @@ impl Probe {
                 consumed,
             } => {
                 let proposal = Proposal::from_kexinit(&kexinit, payload, self.buf.len() - consumed);
-                (Some(ProbeEnd::Proposal(Box::new(proposal))), consumed)
+                (ProbeEnd::Proposal(Box::new(proposal)), consumed)
             }
             InitialStep::Disconnect {
                 disconnect,
                 consumed,
             } => (
-                Some(ProbeEnd::Disconnected {
+                ProbeEnd::Disconnected {
                     reason_code: disconnect.reason_code,
                     description: disconnect.description.to_vec(),
                     language_tag: disconnect.language_tag.to_vec(),
-                }),
+                },
                 consumed,
             ),
-            InitialStep::Error(e) => (Some(ProbeEnd::Error(e)), 0),
+            InitialStep::Error(e) => (ProbeEnd::Error(e), 0),
         };
         self.buf.consume(consumed);
-        match end {
-            Some(end) => Step::Finished(self.finish(end)),
-            None => unreachable!(),
-        }
+        Step::Finished(self.finish(end))
     }
 }
 
@@ -757,6 +784,58 @@ mod tests {
                 PacketError::TooLarge { .. }
             )))
         ));
+    }
+
+    // `Debug` output is public surface. It shows the stage and the recorded
+    // end as two fields, whatever the internal representation.
+    #[test]
+    fn debug_rendering_shows_stage_and_end() {
+        fn expected(p: &Probe, end: Option<&ProbeEnd>) -> alloc::string::String {
+            alloc::format!(
+                "Probe {{ client_line: {:?}, stage: {:?}, ident: {:?}, packets: {:?}, \
+                 buf: {:?}, end: {:?} }}",
+                p.client_line,
+                p.stage(),
+                p.ident,
+                p.packets,
+                p.buf,
+                end
+            )
+        }
+        let mut p = probe();
+        assert_eq!(alloc::format!("{p:?}"), expected(&p, None));
+        p.feed(b"SSH-2.0-x\r\n\x00");
+        assert!(matches!(p.step(), Step::Event(_)));
+        assert_eq!(p.stage(), Stage::InitialPackets);
+        assert_eq!(alloc::format!("{p:?}"), expected(&p, None));
+        let end = p.input_ended();
+        assert_eq!(p.stage(), Stage::Finished);
+        let rendered = alloc::format!("{p:?}");
+        assert_eq!(rendered, expected(&p, Some(&end)));
+        assert!(rendered.contains("stage: Finished, "));
+        assert!(rendered.ends_with("end: Some(Eof { stage: InitialPackets, pending_bytes: 1 }) }"));
+        assert!(alloc::format!("{p:#?}").starts_with("Probe {\n    client_line: [\n        83,\n"));
+        assert!(alloc::format!("{p:#?}").ends_with("    end: Some(\n        Eof {\n            stage: InitialPackets,\n            pending_bytes: 1,\n        },\n    ),\n}"));
+    }
+
+    #[test]
+    fn buffer_capacity_saturates_instead_of_overflowing() {
+        let config = ProbeConfig {
+            packet: PacketLimits {
+                max_packet_length: u32::MAX,
+            },
+            ident: IdentLimits {
+                max_prelude_line: usize::MAX,
+                ..IdentLimits::default()
+            },
+            ..ProbeConfig::default()
+        };
+        assert_eq!(config.buffer_capacity(), usize::MAX);
+        let defaults = ProbeConfig::default();
+        assert_eq!(
+            defaults.buffer_capacity(),
+            defaults.packet.max_packet_length as usize + HEADER_LEN + 1024
+        );
     }
 
     #[test]

@@ -481,8 +481,13 @@ impl KnownHosts {
     /// Binds the file to an already-formed lookup name. A name longer than
     /// [`MAX_LOOKUP_NAME_BYTES`] matches no entry (so it is never trusted,
     /// and no hashed revocation can be missed on the way to a match).
+    ///
+    /// The name is ASCII-lowercased, as [`lookup_name`] does. Patterns are
+    /// stored lowercased, so a mixed-case name would otherwise miss an
+    /// `@revoked host` line while a `*` line still trusted the key.
     #[must_use]
-    pub fn policy_for_name(&self, name: String) -> KnownHostsPolicy {
+    pub fn policy_for_name(&self, mut name: String) -> KnownHostsPolicy {
+        name.make_ascii_lowercase();
         let too_long = name.len() > MAX_LOOKUP_NAME_BYTES;
         let applicable = self
             .entries
@@ -910,6 +915,30 @@ mod tests {
         let long = "a".repeat(MAX_LOOKUP_NAME_BYTES + 1);
         assert_eq!(kh.policy_for_name(long).applicable_entries(), 0);
         assert_eq!(kh.policy_for_name(host).applicable_entries(), 1);
+    }
+
+    #[test]
+    fn mixed_case_lookup_names_cannot_skip_a_revocation() {
+        let kh = parse(&format!(
+            "{}@revoked host ssh-ed25519 {}\n",
+            line("*", &TEST1_PUBLIC_KEY),
+            b64(&TEST1_PUBLIC_KEY)
+        ));
+        let policy = kh.policy_for_name(String::from("Host"));
+        assert_eq!(policy.lookup_name(), "host");
+        assert_eq!(policy.applicable_entries(), 2);
+        let blob = blob(&TEST1_PUBLIC_KEY);
+        let identity = HostIdentity {
+            algorithm: SSH_ED25519,
+            blob: &blob,
+            sha256: Sha256Fingerprint::of_blob(&blob),
+        };
+        assert_eq!(
+            policy.decide(&identity),
+            TrustDecision::Untrusted {
+                reason: UntrustedReason::Revoked { line: 2 }
+            }
+        );
     }
 
     #[cfg(feature = "openssh-hashed-hosts")]

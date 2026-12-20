@@ -1,4 +1,20 @@
-use super::*;
+//! The live service after `SERVICE_ACCEPT`: protected upper-layer packets
+//! and repeated key exchanges on the same connection.
+
+use alloc::vec::Vec;
+use core::fmt;
+
+use rand_core::CryptoRngCore;
+use tatami_ssh_keys::trust::HostIdentity;
+use tatami_ssh_wire::msg;
+use tatami_ssh_wire::transport::{
+    Debug as DebugMsg, Disconnect, Ignore, Unimplemented, disconnect_reason,
+};
+
+use super::engine::Core;
+use super::outcome::{HandshakeOutcome, Phase, ProtocolViolation};
+use super::report::{ExtInfoSummary, HostIdentityOwned};
+use crate::transcript::SessionId;
 
 /// One action for the owner of an established service. After handling any
 /// action, step again before reading the socket.
@@ -75,17 +91,45 @@ impl core::error::Error for ServiceError {
 ///
 /// Tatami requires a fresh signature with the exact original trusted host key
 /// on every rekey. Use a new connection to accept a rotated key.
-#[derive(Debug)]
 pub struct ServiceTransport {
-    pub(super) state: ClientHandshake,
+    pub(super) core: Core,
+    session: Session,
     requested: bool,
     failure: Option<ServiceError>,
 }
 
+/// What the initial exchange fixed for the lifetime of the connection. The
+/// handshake holds each of these as an `Option` while it runs; a transport
+/// is only ever built from all three, so nothing after the handoff has to
+/// ask whether they exist.
+pub(super) struct Session {
+    /// `H` of the first exchange. A rekey never replaces it.
+    pub(super) id: SessionId,
+    /// The host key the caller's trust policy accepted. Every rekey must
+    /// present exactly this blob again.
+    pub(super) identity: HostIdentityOwned,
+    /// The server's `EXT_INFO` as observed before `SERVICE_ACCEPT`.
+    pub(super) ext_info: ExtInfoSummary,
+}
+
+// The transport used to wrap the whole handshake state and printed it as
+// `state`. That rendering is public output; the session facts were never
+// part of it.
+impl fmt::Debug for ServiceTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceTransport")
+            .field("state", &self.core.debug(&None))
+            .field("requested", &self.requested)
+            .field("failure", &self.failure)
+            .finish()
+    }
+}
+
 impl ServiceTransport {
-    pub(super) fn new(state: ClientHandshake) -> Self {
+    pub(super) fn new(core: Core, session: Session) -> Self {
         Self {
-            state,
+            core,
+            session,
             requested: false,
             failure: None,
         }
@@ -93,44 +137,35 @@ impl ServiceTransport {
 
     /// Identifier from the initial key exchange, for the upper-layer protocol.
     pub fn session_id(&self) -> &SessionId {
-        self.state
-            .session_id()
-            .expect("service follows verified KEX")
+        &self.session.id
     }
 
     /// The host key accepted by the caller's trust policy.
     pub fn host_identity(&self) -> HostIdentity<'_> {
-        self.state
-            .identity
-            .as_ref()
-            .expect("host verified")
-            .as_identity()
+        self.session.identity.as_identity()
     }
 
     /// Initial extension information, including any `server-sig-algs` list.
     pub fn ext_info(&self) -> &ExtInfoSummary {
-        self.state
-            .ext_info
-            .as_ref()
-            .expect("service follows NEWKEYS")
+        &self.session.ext_info
     }
 
     /// Exact service name accepted by the peer.
     pub fn service(&self) -> &[u8] {
-        &self.state.config.service
+        &self.core.config.service
     }
 
     /// Number of additional socket bytes that can be buffered.
     pub fn room(&self) -> usize {
-        self.state.room()
+        self.core.link.room()
     }
 
     /// Buffer socket bytes after [`ServiceStep::NeedInput`].
     pub fn feed(&mut self, bytes: &[u8]) -> Result<(), ServiceError> {
         self.live(|s| {
-            s.state
-                .buf
-                .push(bytes)
+            s.core
+                .link
+                .feed(bytes)
                 .map_err(HandshakeOutcome::InputOverflow)?;
             Ok(())
         })
@@ -140,7 +175,7 @@ impl ServiceTransport {
     /// the same exchange coalesce, including a simultaneous peer request.
     pub fn request_rekey(&mut self) -> Result<(), ServiceError> {
         self.live(|s| {
-            if s.state.phase == Phase::Established {
+            if s.core.phase == Phase::Established {
                 s.requested = true;
             }
             Ok(())
@@ -151,7 +186,7 @@ impl ServiceTransport {
     pub fn is_rekeying(&self) -> bool {
         self.requested
             || matches!(
-                self.state.phase,
+                self.core.phase,
                 Phase::ServerKexInit | Phase::EcdhReply | Phase::ServerNewKeys
             )
     }
@@ -176,9 +211,9 @@ impl ServiceTransport {
         self.live(|s| {
             if s.requested {
                 s.requested = false;
-                s.state.start_rekey(rng)?;
+                s.core.start_rekey(rng)?;
             }
-            s.state.drive_service(rng)
+            s.drive(rng)
         })
     }
 
@@ -198,19 +233,19 @@ impl ServiceTransport {
                 }
                 .into());
             }
-            s.state.send_protected(payload)?;
-            Ok(s.state.take_output())
+            s.core.send(payload)?;
+            Ok(s.core.link.take_output())
         })
     }
 
     /// Consume the transport and return a final protected `DISCONNECT` to write.
     pub fn disconnect(mut self) -> Result<Vec<u8>, ServiceError> {
         self.live(|s| {
-            s.state.send_disconnect(
+            s.core.send_disconnect(
                 disconnect_reason::BY_APPLICATION,
                 b"service closed by application",
             )?;
-            Ok(s.state.take_output())
+            Ok(s.core.link.take_output())
         })
     }
 
@@ -224,52 +259,21 @@ impl ServiceTransport {
         let result = op(self);
         if let Err(error) = &result {
             if *error != ServiceError::Busy {
-                self.state.retire();
+                self.core.retire();
                 self.failure = Some(error.clone());
             }
         }
         result
     }
-}
 
-fn message_number(payload: &[u8]) -> Result<u8, HandshakeOutcome> {
-    payload
-        .first()
-        .copied()
-        .ok_or(ProtocolViolation::EmptyPayload.into())
-}
-
-impl ClientHandshake {
-    fn start_rekey(&mut self, rng: &mut dyn CryptoRngCore) -> Result<(), ServiceError> {
-        self.check_protected_budget(self.protected_sent)?;
-        let mut cookie = [0; 16];
-        rng.try_fill_bytes(&mut cookie)
-            .map_err(|_| ServiceError::Entropy)?;
-        let pending = PendingEphemeral::draw(self.config.kex_policy, rng)
-            .map_err(|_| ServiceError::Entropy)?;
-        let proposal = ClientProposal {
-            cookie,
-            kex_policy: self.config.kex_policy,
-            advertise_ext_info: false,
-            offer_strict_kex: false,
-            host_key_algorithms: self.host_key_algorithms,
+    /// Handles queued output or one buffered packet. `None`: transport
+    /// traffic was consumed and there may be more to do.
+    fn drive(&mut self, rng: &mut dyn CryptoRngCore) -> Result<Option<ServiceStep>, ServiceError> {
+        let core = &mut self.core;
+        if core.link.has_output() {
+            return Ok(Some(ServiceStep::Write(core.link.take_output())));
         }
-        .encode()
-        .map_err(|e| HandshakeOutcome::from(ProtocolViolation::Encode(e)))?;
-        self.send_protected(&proposal)?;
-        self.exchange = Exchange::new(proposal, pending);
-        self.phase = Phase::ServerKexInit;
-        Ok(())
-    }
-
-    fn drive_service(
-        &mut self,
-        rng: &mut dyn CryptoRngCore,
-    ) -> Result<Option<ServiceStep>, ServiceError> {
-        if !self.out.is_empty() {
-            return Ok(Some(ServiceStep::Write(self.take_output())));
-        }
-        let Some(p) = self.open_protected()? else {
+        let Some(p) = core.receive()? else {
             return Ok(Some(ServiceStep::NeedInput));
         };
         let number = message_number(&p)?;
@@ -277,18 +281,18 @@ impl ClientHandshake {
             |error| HandshakeOutcome::from(ProtocolViolation::Message { number, error });
         // A wrong guess occupies the very next packet (RFC 4253 §7.1).
         // Never defer the discard to a later, legitimate method reply.
-        if self.phase == Phase::EcdhReply
-            && self.exchange.wrong_guess_pending()
+        if core.phase == Phase::EcdhReply
+            && core.exchange.wrong_guess_pending()
             && number != msg::DISCONNECT
         {
             if !msg::is_kex_method_specific(number) {
                 return Err(HandshakeOutcome::UnexpectedMessage {
                     number,
-                    phase: self.phase,
+                    phase: core.phase,
                 }
                 .into());
             }
-            self.exchange.guess_discarded = true;
+            core.exchange.discard_guess();
             return Ok(None);
         }
         match number {
@@ -312,38 +316,47 @@ impl ClientHandshake {
             }
             // Before the peer proposal, messages sent before it saw our
             // KEXINIT may still arrive. Deliver one at a time, never queue.
-            50..=255 if matches!(self.phase, Phase::Established | Phase::ServerKexInit) => {
+            50..=255 if matches!(core.phase, Phase::Established | Phase::ServerKexInit) => {
                 return Ok(Some(ServiceStep::Payload(p)));
             }
-            msg::KEXINIT if matches!(self.phase, Phase::Established | Phase::ServerKexInit) => {
-                if self.phase == Phase::Established {
-                    self.start_rekey(rng)?;
+            msg::KEXINIT if matches!(core.phase, Phase::Established | Phase::ServerKexInit) => {
+                if core.phase == Phase::Established {
+                    core.start_rekey(rng)?;
                 }
-                let init = self.accept_proposal(&p)?;
-                self.send_protected(&init)?;
-                self.phase = Phase::EcdhReply;
+                // Nothing is reported after the handoff; only the result counts.
+                let (_, accepted) = core.accept_proposal(&p);
+                accepted?;
             }
 
-            msg::KEX_ECDH_REPLY if self.phase == Phase::EcdhReply => {
-                let verified = self.verify_reply(&p)?;
-                if verified.blob != self.identity.as_ref().expect("trusted at handoff").blob {
+            msg::KEX_ECDH_REPLY if core.phase == Phase::EcdhReply => {
+                // The trust policy accepted one host key for this
+                // connection; a fresh signature must come from the same one.
+                let (_, verified) = core.verify_reply(&p);
+                if verified?.blob != self.session.identity.blob {
                     return Err(ServiceError::HostKeyChanged);
                 }
-                self.send_newkeys()?;
+                core.send_newkeys()?;
             }
-            msg::NEWKEYS if self.phase == Phase::ServerNewKeys => {
-                self.receive_newkeys(&p)?;
-                self.phase = Phase::Established;
+            msg::NEWKEYS if core.phase == Phase::ServerNewKeys => {
+                core.receive_newkeys(&p)?;
+                core.phase = Phase::Established;
                 return Ok(Some(ServiceStep::Rekeyed));
             }
             _ => {
                 return Err(HandshakeOutcome::UnexpectedMessage {
                     number,
-                    phase: self.phase,
+                    phase: core.phase,
                 }
                 .into());
             }
         }
         Ok(None)
     }
+}
+
+fn message_number(payload: &[u8]) -> Result<u8, HandshakeOutcome> {
+    payload
+        .first()
+        .copied()
+        .ok_or(ProtocolViolation::EmptyPayload.into())
 }

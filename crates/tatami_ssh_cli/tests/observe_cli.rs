@@ -12,11 +12,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tatami_ssh::server::observe::{Encoder, SCHEMA_VERSION};
-use tatami_ssh_tcp::io::{ListenerEvent, Observation, ObservationEnd};
-use tatami_ssh_tcp::observer::{ObservationOutcome, ObserverStage};
-use tatami_ssh_tcp::packet::encode_initial_packet;
-use tatami_ssh_tcp::wire::Writer;
+use tatami_ssh::tcp::io::{ListenerEvent, Observation, ObservationEnd};
+use tatami_ssh::tcp::observer::{ObservationOutcome, ObserverStage};
+use tatami_ssh::tcp::packet::encode_initial_packet;
+use tatami_ssh::tcp::wire::Writer;
+use tatami_ssh_cli::server::observe::{Encoder, SCHEMA_VERSION};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_tatamid");
 
@@ -350,8 +350,8 @@ fn oversized_record_is_truncated_not_dropped() {
     let names: Vec<String> = (0..3000).map(|i| format!("alg{i}")).collect();
     let packet = kexinit_packet(&names.join(","));
     let payload = &packet[5..packet.len() - packet[4] as usize];
-    let kexinit = tatami_ssh_tcp::wire::kexinit::KexInit::decode(payload).unwrap();
-    let proposal = tatami_ssh_tcp::probe::Proposal::from_kexinit(&kexinit, payload, 0);
+    let kexinit = tatami_ssh::tcp::wire::kexinit::KexInit::decode(payload).unwrap();
+    let proposal = tatami_ssh::tcp::probe::Proposal::from_kexinit(&kexinit, payload, 0);
     let obs = Observation {
         id: 7,
         local: "127.0.0.1:2222".parse().unwrap(),

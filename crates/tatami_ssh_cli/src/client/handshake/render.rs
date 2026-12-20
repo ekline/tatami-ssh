@@ -3,12 +3,12 @@ use crate::json::Value;
 use crate::text::{escape_bytes, quoted};
 use alloc::string::ToString;
 use core::fmt;
-use tatami_ssh_keys::trust::TrustDecision;
-use tatami_ssh_tcp::handshake::{OwnedIdentification, SkippedMessage};
-use tatami_ssh_tcp::negotiate::{Direction, Negotiated, StrictKex, is_aead};
-use tatami_ssh_tcp::wire::kexinit::{KexName, OwnedKexInit, classify_kex_name};
-use tatami_ssh_tcp::wire::msg;
-use tatami_ssh_tcp::wire::transport::disconnect_reason;
+use tatami_ssh::keys::trust::TrustDecision;
+use tatami_ssh::tcp::handshake::{OwnedIdentification, SkippedMessage};
+use tatami_ssh::tcp::negotiate::{Direction, Negotiated, StrictKex, is_aead};
+use tatami_ssh::tcp::wire::kexinit::{KexName, OwnedKexInit, classify_kex_name};
+use tatami_ssh::tcp::wire::msg;
+use tatami_ssh::tcp::wire::transport::disconnect_reason;
 
 impl Report {
     /// Writes the human-readable report. All peer-supplied text is
@@ -881,7 +881,7 @@ fn strict_kex_record(s: &StrictKex) -> Value {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
+    use tatami_ssh::keys::fingerprint::Sha256Fingerprint;
 
     fn pin() -> Sha256Fingerprint {
         "SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8"

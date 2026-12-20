@@ -67,7 +67,7 @@
 //!
 //!    Exact semantics (OpenSSH `ssh-keygen -F` agreement, limits, bounded
 //!    glob) are unit/integration tests in `tatami_ssh_keys` and
-//!    `crates/tatami_ssh/tests/host_identity.rs`.
+//!    `crates/tatami_ssh_cli/tests/host_identity.rs`.
 //! 4. Not covered: `Limits` errors (unit tests), arbitrary bytes beyond the
 //!    malformed kinds above, file I/O (host layer).
 

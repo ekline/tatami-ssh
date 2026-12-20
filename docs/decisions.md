@@ -126,6 +126,59 @@ completion deadline so a stalled peer cannot retain old keys indefinitely
 by trickling data. The application must drive timers even when idle; timeout
 retires the connection. Test blocking deadlines through W-28's private seam.
 
+## W-48 — Structure review follow-ups (2026-12-20)
+
+A code-quality review led to these workspace changes. None changes a wire
+format, a negotiated algorithm or a public TCP library API.
+
+- **Command-line crate.** `tatami_ssh_cli` now holds the `tatami` and
+  `tatamid` binaries, the diagnostic commands with their reports, JSON and
+  text rendering, and the CLI tests. `tatami_ssh` keeps the re-exports,
+  `trust` and `host`; its `client` and `server` modules are scaffolds until
+  user authentication exists. This narrows W-05 and W-35: one binary per role
+  still stands, in a separate package. Feature names are mirrored, so a
+  command changes only `-p tatami_ssh` to `-p tatami_ssh_cli`. The workspace
+  gate and the SHA-1 boundary script check both packages as roots.
+- **TCP handshake state.** `ClientHandshake` was one object for packet
+  framing, key exchange and report facts. It is now a `Link` (per-direction
+  `Clear`, `Sealed` or `Retired` keys), a `Core` shared with the live service,
+  and a `Record` kept only for the report. `ServiceTransport` owns a `Session`
+  whose identifier, host identity and extension summary are not optional. A
+  retired direction returns an error; it cannot fall back to plaintext.
+- **Shared mechanisms.** `tatami_ssh_wire::text::Escaped` is the single
+  escaping rule for untrusted bytes; what to show stays the caller's choice.
+  `tatami_ssh_keys` has one private DER reader and writer.
+- **Lints.** `unsafe_code = "forbid"` moves to `[workspace.lints]`, which
+  also covers binaries and tests. Libraries keep `#![warn(missing_docs)]`
+  (W-24).
+- **Test harness.** `tatami_ssh_quic::diag::inmem` needs the `test-util`
+  feature. The crate enables it for its own tests.
+- **Hardening found on the way.** AES round keys are wiped on drop (`aes`,
+  `ghash` and `polyval` are named only for their `zeroize` features);
+  `known_hosts` lookup names are lowercased in `policy_for_name`; observer
+  worker slots are released on drop and accepted sockets are set blocking.
+
+Reviewed and deliberately unchanged: the scaffold dependency edges of W-01,
+the private `Conn`/`Clock` seam of W-28, the `TestIdentity` name of W-31, and
+`sha2` 0.11 in the TCP crate (W-45).
+
+## W-49 — Complete programs by default (2026-12-20)
+
+`tatami_ssh_cli` defaults to `std`, `tcp`, `kex`, `quic-diag`, `rsa` and
+`ecdsa-p256`. A plain build gives one client and one server with every
+transport and host-key type. Before this, the default build produced no
+binaries and each capability was a separate opt-in.
+
+- **Libraries are unchanged.** `tatami_ssh` and the lower packages keep empty
+  defaults (W-04), so portable and bare-metal builds select exactly what they
+  name.
+- **SHA-1 stays opt-in.** `openssh-hashed-hosts` is not in the default set
+  (W-42). The workspace gate checks that the default graph has neither a
+  SHA-1 package nor the compatibility crate.
+- **Reduced builds remain.** `--no-default-features --features std,tcp,kex`
+  is TCP only, without `ring`, `rustls` or `quinn-proto` (W-31, W-35). A
+  reduced binary still reports a missing capability as a usage error.
+
 ## Package naming (2026-09-27)
 
 All Cargo packages and Rust crate identifiers use the `tatami_ssh` prefix.

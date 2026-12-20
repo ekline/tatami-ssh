@@ -5,12 +5,16 @@ Usage: scripts/check-sha1-boundary.py [--self-test]
 
 Run by scripts/check-workspace.sh (python3 standard library only). Rules:
 
-Resolved application graphs (`cargo tree -p tatami_ssh --no-default-features
+Resolved application graphs (`cargo tree -p ROOT --no-default-features
 --features F -e normal --target all --no-dedupe`, package names as resolved,
-never dependency alias text):
+never dependency alias text). G1 and G2 are evaluated for every application
+root in APPLICATION_ROOTS: the library facade `tatami_ssh` and the
+command-line crate `tatami_ssh_cli` (which depends on the facade only and
+mirrors its feature names, so every COMPAT_ON / COMPAT_OFF entry is a valid
+feature list for both). Messages name the root:
 
   G1  Compatibility builds (COMPAT_ON): every normal-dependency path from the
-      facade to a dedicated SHA-1 package (SHA1_PACKAGES) passes through
+      root to a dedicated SHA-1 package (SHA1_PACKAGES) passes through
       tatami_ssh_openssh_compat; the compatibility crate is reached, and only
       from tatami_ssh_keys; at least one SHA-1 package is reached through it
       (so the rule is not vacuous).
@@ -24,6 +28,7 @@ edges by package id, plus declared dependencies by package name, so a
   A1  Only tatami_ssh_keys may depend (any kind) on tatami_ssh_openssh_compat.
   A2  No workspace package other than tatami_ssh_openssh_compat may depend
       (any kind) directly on `hmac` or a dedicated SHA-1 package.
+      (A1 and A2 iterate all workspace packages, tatami_ssh_cli included.)
   A3  The compatibility crate is the single file src/lib.rs whose public
       items are exactly `pub fn matches_hashed_hostname` and
       `pub enum HashedHostnameError`: no other `pub` item (restricted
@@ -33,9 +38,9 @@ edges by package id, plus declared dependencies by package name, so a
       manifest (comments and string literals are ignored), and it does not
       re-export it.
 
---self-test feeds synthetic graphs, metadata and sources containing each
-forbidden construct and asserts that it is reported, and that a clean
-fixture passes.
+--self-test feeds synthetic graphs (rooted at each application root),
+metadata and sources containing each forbidden construct and asserts that it
+is reported, and that a clean fixture passes.
 """
 
 import json
@@ -47,6 +52,9 @@ import sys
 COMPAT = "tatami_ssh_openssh_compat"
 KEYS = "tatami_ssh_keys"
 FACADE = "tatami_ssh"
+CLI = "tatami_ssh_cli"
+# Roots of the resolved application graphs that G1 and G2 are evaluated for.
+APPLICATION_ROOTS = [FACADE, CLI]
 SHA1_PACKAGES = {"sha1", "sha-1", "sha1_smol", "sha1-asm", "sha1-checked"}
 HMAC_PACKAGES = {"hmac"}
 COMPAT_API = [("enum", "HashedHostnameError"), ("fn", "matches_hashed_hostname")]
@@ -86,7 +94,10 @@ def parse_tree(text):
 
 
 def check_graph(nodes, compat_enabled, label):
-    """Returns violation messages for one resolved facade graph."""
+    """Returns violation messages for one resolved application graph.
+
+    `label` names the root and the feature list (see `graph_label`).
+    """
     out = []
     stack = []
     saw_compat = saw_sha1_via_compat = False
@@ -114,8 +125,12 @@ def check_graph(nodes, compat_enabled, label):
     return out
 
 
-def cargo_tree(features):
-    cmd = ["cargo", "tree", "-p", FACADE, "--no-default-features"]
+def graph_label(root, features):
+    return f"{root}: {features or 'no features'}"
+
+
+def cargo_tree(root, features):
+    cmd = ["cargo", "tree", "-p", root, "--no-default-features"]
     if features:
         cmd += ["--features", features]
     cmd += ["-e", "normal", "--target", "all", "--no-dedupe", "--prefix", "depth",
@@ -291,7 +306,7 @@ def run_checks():
         ["cargo", "metadata", "--format-version", "1", "--all-features"],
         cwd=ROOT, check=True, capture_output=True, text=True).stdout)
     names = {p["name"]: p for p in meta["packages"] if p["id"] in set(meta["workspace_members"])}
-    for required in (COMPAT, KEYS, FACADE):
+    for required in (COMPAT, KEYS, *APPLICATION_ROOTS):
         if required not in names:
             violations.append(f"workspace package {required} not found")
     if violations:
@@ -307,16 +322,17 @@ def run_checks():
     violations += check_keys_call_sites(read_tree(keys_dir), idents)
     print("check-sha1-boundary: A3 compat public API, A4 call sites checked")
 
-    for features, enabled in [(f, True) for f in COMPAT_ON] + [(f, False) for f in COMPAT_OFF]:
-        label = features or "no features"
-        nodes = parse_tree(cargo_tree(features))
-        if not nodes or nodes[0] != (0, FACADE):
-            violations.append(f"[{label}] unexpected cargo tree output")
-            continue
-        v = check_graph(nodes, enabled, label)
-        violations += v
-        print(f"check-sha1-boundary: {'G1' if enabled else 'G2'} [{label}]: "
-              f"{len(nodes)} graph nodes, {'ok' if not v else 'VIOLATION'}")
+    for root in APPLICATION_ROOTS:
+        for features, enabled in [(f, True) for f in COMPAT_ON] + [(f, False) for f in COMPAT_OFF]:
+            label = graph_label(root, features)
+            nodes = parse_tree(cargo_tree(root, features))
+            if not nodes or nodes[0] != (0, root):
+                violations.append(f"[{label}] unexpected cargo tree output")
+                continue
+            v = check_graph(nodes, enabled, label)
+            violations += v
+            print(f"check-sha1-boundary: {'G1' if enabled else 'G2'} [{label}]: "
+                  f"{len(nodes)} graph nodes, {'ok' if not v else 'VIOLATION'}")
     return violations
 
 
@@ -361,6 +377,55 @@ def self_test():
     expect("G2 sha-1 present", check_graph(parse_tree(good_off + "2sha-1 v0.10.1\n"), False, "t"),
            "sha-1 reachable")
 
+    # The same rules over graphs rooted at the command-line crate, which
+    # reaches everything through the facade. Labels name the root.
+    cli_on = """0tatami_ssh_cli v0.1.0 (/w/crates/tatami_ssh_cli)
+1tatami_ssh v0.1.0 (/w/crates/tatami_ssh)
+2tatami_ssh_keys v0.1.0 (/w/crates/tatami_ssh_keys)
+3tatami_ssh_openssh_compat v0.1.0 (/w/crates/tatami_ssh_openssh_compat)
+4hmac v0.12.1
+5digest v0.10.7
+4sha1 v0.10.7
+5cpufeatures v0.2.17
+2tatami_ssh_tcp v0.1.0 (/w/crates/tatami_ssh_tcp)
+3sha2 v0.10.9
+"""
+    cli_off = """0tatami_ssh_cli v0.1.0 (/w/crates/tatami_ssh_cli)
+1tatami_ssh v0.1.0 (/w/crates/tatami_ssh)
+2tatami_ssh_keys v0.1.0 (/w/crates/tatami_ssh_keys)
+3sha2 v0.10.9
+2tatami_ssh_tcp v0.1.0 (/w/crates/tatami_ssh_tcp)
+"""
+    for text in (cli_on, cli_off):
+        if parse_tree(text)[0] != (0, CLI):
+            failures.append("CLI fixture is not rooted at the command-line crate")
+    on_label = graph_label(CLI, "kex,openssh-hashed-hosts")
+    off_label = graph_label(CLI, "")
+    if on_label != "tatami_ssh_cli: kex,openssh-hashed-hosts" or off_label != "tatami_ssh_cli: no features":
+        failures.append(f"graph labels do not name the root: {on_label!r}, {off_label!r}")
+    clean("G1 clean (CLI root)", check_graph(parse_tree(cli_on), True, on_label))
+    clean("G2 clean (CLI root)", check_graph(parse_tree(cli_off), False, off_label))
+    cli_direct = cli_on + "1sha1 v0.10.7\n"  # tatami_ssh_cli -> sha1
+    expect("G1 forbidden edge from the CLI crate", check_graph(parse_tree(cli_direct), True, on_label),
+           "G1 [tatami_ssh_cli: kex,openssh-hashed-hosts] SHA-1 package sha1 reachable outside "
+           "tatami_ssh_openssh_compat: tatami_ssh_cli -> sha1")
+    cli_bypass = cli_on + "3sha1 v0.10.7\n"  # tatami_ssh_cli -> tatami_ssh -> tatami_ssh_tcp -> sha1
+    expect("G1 forbidden edge below the CLI crate", check_graph(parse_tree(cli_bypass), True, on_label),
+           "reachable outside tatami_ssh_openssh_compat: tatami_ssh_cli -> tatami_ssh -> tatami_ssh_tcp -> sha1")
+    cli_compat = cli_on + "1tatami_ssh_openssh_compat v0.1.0 (/w)\n2sha1 v0.10.7\n"
+    expect("G1 compat from the CLI crate", check_graph(parse_tree(cli_compat), True, on_label),
+           "G1 [tatami_ssh_cli: kex,openssh-hashed-hosts] tatami_ssh_openssh_compat reached from "
+           "tatami_ssh_cli, not tatami_ssh_keys")
+    facade_compat = cli_on.replace("2tatami_ssh_tcp", "2tatami_ssh_openssh_compat v0.1.0 (/w)\n3sha1 v0.10.7\n2tatami_ssh_tcp")
+    expect("G1 compat from the facade (CLI root)", check_graph(parse_tree(facade_compat), True, on_label),
+           "tatami_ssh_openssh_compat reached from tatami_ssh, not tatami_ssh_keys")
+    expect("G1 vacuous (CLI root)", check_graph(parse_tree(cli_off), True, on_label),
+           "G1 [tatami_ssh_cli: kex,openssh-hashed-hosts] tatami_ssh_openssh_compat not reachable")
+    expect("G2 compat present (CLI root)", check_graph(parse_tree(cli_on), False, off_label),
+           "G2 [tatami_ssh_cli: no features] tatami_ssh_openssh_compat reachable with compatibility disabled")
+    expect("G2 sha-1 present (CLI root)", check_graph(parse_tree(cli_off + "1sha1 v0.10.7\n"), False, off_label),
+           "G2 [tatami_ssh_cli: no features] sha1 reachable with compatibility disabled: tatami_ssh_cli -> sha1")
+
     # A1/A2 over synthetic metadata, with resolved ids and renames.
     def pkg(name, deps=()):
         return {"id": f"path+file:///w/{name}#0.1.0", "name": name,
@@ -382,9 +447,10 @@ def self_test():
                 "resolve": {"nodes": [{"id": ids[o], "deps": d} for o, d in nodes.items()]}}
 
     clean_pkgs = [pkg(KEYS, [(COMPAT, None)]), pkg(COMPAT, [("hmac", None), ("sha1", None)]),
-                  pkg(FACADE, [(KEYS, None)]), pkg("tatami_ssh_tcp", [(KEYS, None)])]
+                  pkg(FACADE, [(KEYS, None)]), pkg("tatami_ssh_tcp", [(KEYS, None)]),
+                  pkg(CLI, [(FACADE, None)])]
     clean_edges = [(KEYS, COMPAT, COMPAT), (COMPAT, "hmac", "hmac"), (COMPAT, "sha1", "sha1"),
-                   (FACADE, KEYS, KEYS)]
+                   (FACADE, KEYS, KEYS), (CLI, FACADE, FACADE)]
     v, idents = check_metadata(meta_of([dict(p) for p in clean_pkgs], clean_edges))
     clean("A1/A2 clean", v)
     if idents != {COMPAT}:
@@ -405,6 +471,18 @@ def self_test():
     renamed_compat[3] = pkg("tatami_ssh_tcp", [(KEYS, None), (COMPAT, "legacy")])
     v, _ = check_metadata(meta_of(renamed_compat, clean_edges + [("tatami_ssh_tcp", COMPAT, "legacy")]))
     expect("A1 renamed compat", v, "A1 tatami_ssh_tcp depends on tatami_ssh_openssh_compat")
+    # The command-line crate is a workspace package like any other.
+    cli_sha1 = [dict(p) for p in clean_pkgs]
+    cli_sha1[4] = pkg(CLI, [(FACADE, None), ("sha1", None)])
+    v, _ = check_metadata(meta_of(cli_sha1, clean_edges + [(CLI, "sha1", "sha1")]))
+    expect("A2 CLI sha1 (declared)", v, "A2 tatami_ssh_cli depends directly on sha1 (declared")
+    expect("A2 CLI sha1 (resolved)", v, "A2 tatami_ssh_cli depends directly on sha1 (resolved as extern `sha1`")
+    v, _ = check_metadata(meta_of([dict(p) for p in clean_pkgs], clean_edges + [(CLI, "hmac", "hmac")]))
+    expect("A2 CLI hmac", v, "A2 tatami_ssh_cli depends directly on hmac")
+    cli_compat_dep = [dict(p) for p in clean_pkgs]
+    cli_compat_dep[4] = pkg(CLI, [(FACADE, None), (COMPAT, None)])
+    v, _ = check_metadata(meta_of(cli_compat_dep, clean_edges + [(CLI, COMPAT, COMPAT)]))
+    expect("A1 CLI compat", v, "A1 tatami_ssh_cli depends on tatami_ssh_openssh_compat")
     keys_rename = [dict(p) for p in clean_pkgs]
     keys_rename[0] = pkg(KEYS, [(COMPAT, "legacy-compat")])
     _, idents_renamed = check_metadata(meta_of(keys_rename, [(KEYS, COMPAT, "legacy_compat")]))

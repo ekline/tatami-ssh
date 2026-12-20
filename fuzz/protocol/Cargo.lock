@@ -21,6 +21,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -35,6 +36,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -307,6 +309,7 @@ checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
  "opaque-debug",
  "polyval",
+ "zeroize",
 ]
 
 [[package]]
@@ -408,6 +411,7 @@ dependencies = [
  "cpufeatures 0.2.17",
  "opaque-debug",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -647,6 +651,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tatami_ssh_cli"
+version = "0.1.0"
+dependencies = [
+ "tatami_ssh",
+]
+
+[[package]]
 name = "tatami_ssh_connection"
 version = "0.1.0"
 dependencies = [
@@ -667,6 +678,7 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "tatami_ssh",
+ "tatami_ssh_cli",
  "tatami_ssh_connection",
  "tatami_ssh_keys",
  "tatami_ssh_tcp",
@@ -711,9 +723,12 @@ dependencies = [
 name = "tatami_ssh_tcp"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "fips203",
  "getrandom 0.2.17",
+ "ghash",
+ "polyval",
  "rand_core",
  "sha2 0.11.0",
  "subtle",

@@ -92,7 +92,7 @@ probing) and never part of the compiled library.
 | `x25519-dalek` | 2.0.1 | `zeroize`, `static_secrets` (defaults off) | 1.60 | `curve25519-dalek` 4.1.3 (MSRV 1.60.0; `digest`, `zeroize`), `curve25519-dalek-derive` (proc-macro), `rand_core` 0.6.4 | Ephemeral secret built from 32 caller-supplied random bytes via `StaticSecret::from`; `zeroize` on drop; `Debug` on secrets is not derived | Maintained dalek-cryptography implementation of RFC 7748 X25519 with constant-time field arithmetic; `static_secrets` is needed only because the ephemeral secret is constructed from injected bytes rather than an RNG |
 | `ed25519-dalek` | 2.2.0 | `zeroize` (defaults off) | **1.81** | `ed25519` 2.2.3, `signature` 2.2.0, `sha2` | Verification only; no signing keys are created (round 5: `SigningKey::from_bytes` derives the public key of a loaded host seed for a consistency check; Tatami never signs with it) | RFC 8032 verification with the strict validation the SSH ecosystem expects; same maintained family as above |
 | `sha2` | 0.10.9 | none (defaults off) | unset in manifest; RustCrypto documents 1.41 for 0.10 | `digest` 0.10.7, `block-buffer`, `crypto-common`, `cpufeatures` (no-op on `thumbv7em`) | none | SHA-256 for the exchange hash, key derivation and fingerprints |
-| `aes-gcm` | 0.10.3 | `aes` (defaults off; no `alloc`, no `getrandom`) | 1.56 | `aes` 0.8.4 (1.56), `ghash` 0.5.1 (1.56), `polyval`, `ctr`, `aead` 0.5.2, `universal-hash`, `subtle` | Keys and nonces are supplied by the caller; the in-place detached API is used so no plaintext copy is made by the provider | RFC 5116/5647 AES-128-GCM with constant-time GHASH; RustCrypto AEAD API allows detached tags and in-place operation, which the SSH packet layout needs |
+| `aes-gcm` | 0.10.3 | `aes`, `zeroize` (defaults off; no `alloc`, no `getrandom`). `aes` 0.8.4, `ghash` 0.5.1 and `polyval` 0.6.2 are also named directly, only to enable their `zeroize` features, which `aes-gcm` does not forward | 1.56 | `aes` 0.8.4 (1.56), `ghash` 0.5.1 (1.56), `polyval`, `ctr`, `aead` 0.5.2, `universal-hash`, `subtle` | Keys and nonces are supplied by the caller; the in-place detached API is used so no plaintext copy is made by the provider. AES round keys are wiped on drop (a build-time assertion in `gcm.rs` checks this) | RFC 5116/5647 AES-128-GCM with constant-time GHASH; RustCrypto AEAD API allows detached tags and in-place operation, which the SSH packet layout needs |
 | `rand_core` | 0.6.4 | none | unset (crate documents 1.56 for 0.6) | none | Defines the `RngCore`/`CryptoRng` contract that portable code accepts by injection | Version the dalek 2.x crates expect; the host adapter supplies an implementation |
 | `getrandom` | 0.2.17 | none; **only in `tatami_ssh_tcp/std`** | unset (crate documents 1.36) | OS syscalls | Host entropy for the `std` adapter only | Never present in portable builds; fallible API is surfaced rather than panicking |
 | `zeroize` | 1.9.0 | `zeroize_derive` (defaults off) | **1.85** (equals the workspace MSRV) | proc-macro | Wipes shared secrets, derived keys and ephemeral scalars on drop | Standard secret-hygiene crate |
@@ -196,7 +196,8 @@ KDF can run), `std`, `ecdsa`, `rsa`, `dsa`. `getrandom` is not in the graph of
 `tatami_ssh_keys --features known-hosts,openssh-key`; `check-workspace.sh`
 enforces that together with the absence of `rustls`/`ring`/`quinn`, of any
 `std` feature, of `hmac`/`sha1`/`ssh-key` without their features, and of
-`ssh-key`/`rustls`/`ring` in the portable `kex` facade. MSRV stays 1.85.
+`ssh-key`/`rustls`/`ring` in the portable `kex` graph of `tatami_ssh` and
+`tatami_ssh_cli`. MSRV stays 1.85.
 
 ## SHA-1 boundary (round 6)
 
@@ -224,7 +225,8 @@ exporter/signature operation uses it.
   without it.
 - **Dependency enforcement** (`scripts/check-sha1-boundary.py`, run by
   `check-workspace.sh`, with a `--self-test` of every rule): the resolved
-  facade graphs (`cargo tree -e normal --target all`) for
+  graphs of both `tatami_ssh` and `tatami_ssh_cli`
+  (`cargo tree -e normal --target all`) for
   `std,tcp,kex,quic-diag,openssh-hashed-hosts` and `kex,openssh-hashed-hosts`
   reach `sha1`/`sha-1`/`sha1_smol`/`sha1-asm`/`sha1-checked` only through
   the compat crate, which only `tatami_ssh_keys` reaches; for
@@ -345,6 +347,10 @@ an off-curve P-256 key parses but can never verify.
   that zeroize on drop, including the decapsulation key and X25519 scalar.
   Encoded `K` and derived keys/IVs are also zeroized. This is not a guarantee
   that every transient compiler or provider copy is wiped.
+- AES-GCM traffic keys: the AES round keys are wiped when a direction is
+  replaced, retired or dropped. The GHASH key is wiped by `polyval`'s
+  portable backends only; its CLMUL/PMULL backends (x86, AArch64 hosts) keep
+  no wipe in 0.6.2.
 - Handshake reports contain public metadata and outcomes, not seeds, private
   keys or shared secrets. Use only synthetic key material in fuzz fixtures.
 - Signature verification uses `ed25519_dalek::VerifyingKey::verify_strict`.

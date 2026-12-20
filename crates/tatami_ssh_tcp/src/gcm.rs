@@ -43,7 +43,9 @@
 //! caller's RNG.
 //!
 //! Keys are copied once into the provider's key schedule; the fixed nonce
-//! field and counter are public values.
+//! field and counter are public values. The AES round keys are wiped when a
+//! direction is dropped, and the GHASH key is wiped by the provider's
+//! portable backends. Its CPU-intrinsics GHASH backends do not wipe theirs.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -187,6 +189,13 @@ pub enum OpenStep<'a> {
     /// A verified packet. The caller should consume `total_len` bytes.
     Packet(ProtectedPacket<'a>),
 }
+
+// `aes-gcm` does not forward `zeroize` to its cipher. Fail the build if the
+// round keys would no longer be wiped on drop.
+const _: fn() = || {
+    fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    wiped_on_drop::<aes::Aes128>();
+};
 
 /// One direction of protected traffic: key schedule plus nonce state.
 pub struct AeadDirection {

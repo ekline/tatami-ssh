@@ -1,6 +1,6 @@
 //! QUIC/TLS diagnostic handshake facade (feature `quic-diag`).
 //!
-//! Thin composition over [`tatami_ssh_quic::diag`] for the `--transport quic`
+//! Thin composition over [`tatami_ssh::quic::diag`] for the `--transport quic`
 //! mode of `tatamid observe` and `tatami handshake`: option
 //! types, identity loading, JSON Lines encoding and text rendering. It adds
 //! no protocol behaviour.

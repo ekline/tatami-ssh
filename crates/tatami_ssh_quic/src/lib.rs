@@ -42,9 +42,12 @@
 //! identity and reports what was offered and negotiated. It carries no SSH
 //! bytes, decides no trust beyond an explicit pin, and settles none of the
 //! SSH-over-QUIC mapping questions.
+//!
+//! The `test-util` feature additionally exposes `diag::inmem`, the in-memory
+//! handshake harness used by this crate's own tests. It is not part of normal
+//! builds and has no effect without `quinn-backend`.
 
 #![no_std]
-#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 extern crate alloc;

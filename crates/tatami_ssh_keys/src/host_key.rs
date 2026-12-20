@@ -157,7 +157,15 @@ impl HostKey {
             HostKey::Rsa(key) => {
                 let hash = match scheme {
                     SignatureScheme::RsaSha2_512 => crate::provider::RsaHash::Sha512,
-                    _ => crate::provider::RsaHash::Sha256,
+                    SignatureScheme::RsaSha2_256 => crate::provider::RsaHash::Sha256,
+                    // Excluded by the key-type check above. Listed so that a
+                    // new scheme can never select a hash by default.
+                    SignatureScheme::Ed25519 | SignatureScheme::EcdsaP256Sha256 => {
+                        return Err(VerifyError::AlgorithmMismatch {
+                            key_algorithm: self.algorithm().to_vec(),
+                            signature_algorithm: sig.algorithm.to_vec(),
+                        });
+                    }
                 };
                 key.verify(hash, message, sig.signature, provider()?)
             }

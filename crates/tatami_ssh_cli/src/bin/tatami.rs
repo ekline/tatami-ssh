@@ -1,4 +1,4 @@
-//! `tatami`: thin command-line entry point over `tatami_ssh::client`.
+//! `tatami`: thin command-line entry point over `tatami_ssh_cli::client`.
 //!
 //! Exit status: 0 for a complete requested observation or handshake, 1 for
 //! an incomplete observation, an incomplete or failed handshake (including
@@ -21,14 +21,14 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use tatami_ssh::client::probe::{Options, run};
+use tatami_ssh_cli::client::probe::{Options, run};
 
 #[cfg(feature = "kex")]
-use tatami_ssh::client::handshake;
-#[cfg(feature = "quic-diag")]
-use tatami_ssh::quic_diag::client as quic_client;
-#[cfg(feature = "kex")]
 use tatami_ssh::tcp::negotiate::KexPolicy;
+#[cfg(feature = "kex")]
+use tatami_ssh_cli::client::handshake;
+#[cfg(feature = "quic-diag")]
+use tatami_ssh_cli::quic_diag::client as quic_client;
 
 const NAME: &str = env!("CARGO_BIN_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -426,8 +426,8 @@ fn parse_quic_handshake(mut it: std::slice::Iter<'_, String>) -> Result<Command,
     use tatami_ssh::keys::fingerprint::Sha256Fingerprint;
     use tatami_ssh::quic::diag::identity::CertificateSha256;
     use tatami_ssh::quic::diag::tls::ClientTrust;
-    use tatami_ssh::quic_diag::client::Trust;
     use tatami_ssh::trust::TrustConfig;
+    use tatami_ssh_cli::quic_diag::client::Trust;
 
     const ONE_TRUST: &str = "give exactly one trust option (--host-key-sha256, --known-hosts, --cert-sha256 or --root-cert)";
 
@@ -571,7 +571,7 @@ fn run_quic_handshake(options: &quic_client::Options, json: bool) -> ExitCode {
         options
             .alpn
             .iter()
-            .map(|a| tatami_ssh::text::escape_bytes(a))
+            .map(|a| tatami_ssh_cli::text::escape_bytes(a))
             .collect::<Vec<_>>()
             .join(","),
         options.handshake_timeout
@@ -943,7 +943,7 @@ mod tests {
         assert_eq!(o.alpn, vec![b"tatami-diag/0".to_vec()]);
         assert!(matches!(
             o.trust,
-            tatami_ssh::quic_diag::client::Trust::Tls(ClientTrust::PinnedCertificateSha256(_))
+            tatami_ssh_cli::quic_diag::client::Trust::Tls(ClientTrust::PinnedCertificateSha256(_))
         ));
         assert!(o.exporter_probe);
         assert_eq!(o.handshake_timeout, Duration::from_secs(2));
@@ -1038,8 +1038,8 @@ mod tests {
     #[cfg(feature = "quic-diag")]
     #[test]
     fn parses_quic_ssh_host_key_trust() {
-        use tatami_ssh::quic_diag::client::Trust;
         use tatami_ssh::trust::TrustConfig;
+        use tatami_ssh_cli::quic_diag::client::Trust;
 
         let parse = |extra: &[&str]| {
             let mut a = vec!["handshake", "h", "--transport", "quic", "--alpn", "x"];
