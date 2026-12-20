@@ -497,9 +497,11 @@ Ordinary `cargo test` never depends on nightly, cargo-fuzz or the corpora.
    A/AAAA racing, caching, search domains, split DNS; explicit DNSSEC and
    SSHFP policy. The logical trust name stays separate (W-38).
 4. **First authenticated command:** Round 9 targets `publickey` login with
-   [the operator's existing SSH agent](docs/agent-and-key-policy.md). Then test
-   channel data and windows, stdout/stderr, `EOF`/`CLOSE` and exit status
-   against OpenSSH, then over QUIC; specify server privilege/process boundaries first.
+   [the operator's existing SSH agent](docs/agent-and-key-policy.md). The
+   [proposed server session policy](docs/server-session-security.md) starts
+   with one non-PTY `exec` under a dedicated test account. Test channel data
+   and windows, stdout/stderr, `EOF`/`CLOSE` and exit status against OpenSSH,
+   then over QUIC.
 5. **[Git server and SSHFS interoperability](docs/architecture.md#git-server-and-sshfs-interoperability):**
    test clone, fetch and push via non-PTY `exec`, and real SSHFS mounts via
    SFTP v3 (W-25). Test OpenSSH as both client and server over TCP, and

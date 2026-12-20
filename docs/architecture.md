@@ -452,11 +452,11 @@ after user authentication, or in the proposed QUIC record layer.
    `publickey` userauth in `tatami_ssh_auth`, consuming the transport's session
    binding (contract §2.2 item 6) and constructing the signature input. A Unix
    adapter handles the operator's existing agent outside the portable engine.
-   Follow login with a `session` channel with
+   The [proposed server session policy](server-session-security.md) defines
+   launch and cleanup conditions for a same-account fixture before multi-user
+   privilege separation. After login, test one non-PTY `session` channel with
    `exec`, data, window accounting (EID 3878), stdout/stderr, `EOF`/`CLOSE`
-   and exit status against OpenSSH, then over QUIC, with server
-   privilege/environment/process boundaries specified before Tatami starts
-   children.
+   and exit status against OpenSSH, then over QUIC.
 5. **[Git server and SSHFS interoperability](#git-server-and-sshfs-interoperability):**
    Git hosting via authenticated non-PTY `exec` and SSHFS mounts via the
    SFTP v3 subsystem (W-25).
