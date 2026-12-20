@@ -72,24 +72,19 @@ impl Exchange {
         self.negotiated.as_ref()
     }
 
-    /// A wrongly guessed first key-exchange packet was discarded.
+    /// The packet immediately after `KEXINIT` was discarded for a wrong guess.
     pub(super) const fn guess_discarded(&self) -> bool {
         self.guess_discarded
     }
 
-    /// The peer announced a first key-exchange packet for a method that was
-    /// not selected, and that packet has not been seen yet (RFC 4253 §7.1).
+    /// The peer announced a wrong guess and the next packet has not yet
+    /// been discarded (RFC 4253 §7.1).
     pub(super) fn wrong_guess_pending(&self) -> bool {
         !self.guess_discarded
             && self
                 .negotiated
                 .as_ref()
                 .is_some_and(|n| n.server_guess_wrong)
-    }
-
-    /// Marks the one wrongly guessed packet as consumed.
-    pub(super) fn discard_guess(&mut self) {
-        self.guess_discarded = true;
     }
 }
 
@@ -272,6 +267,22 @@ impl Core {
     }
 
     // ----- key exchange --------------------------------------------------
+
+    /// RFC 4253 §7.1: only the next packet can consume a wrong guess. Call
+    /// after packet checks but before decoding its body. Everything else in
+    /// this slot is terminal under the caller's ordinary dispatch rules.
+    pub(super) fn discard_wrong_guess(&mut self, number: u8) -> bool {
+        if self.phase != Phase::EcdhReply || !self.exchange.wrong_guess_pending() {
+            return false;
+        }
+        let strict_initial = self.strict.negotiated && !self.link.initial_kex_done();
+        let generic = matches!(number, msg::IGNORE | msg::DEBUG | msg::UNIMPLEMENTED);
+        if msg::is_kex_method_specific(number) || (generic && !strict_initial) {
+            self.exchange.guess_discarded = true;
+            return true;
+        }
+        false
+    }
 
     /// Starts a further exchange on an established connection: sends a
     /// fresh proposal under the current keys. The lifetime budget is checked

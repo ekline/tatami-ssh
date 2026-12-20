@@ -44,7 +44,7 @@
 //!   documented rules: `NegotiationFailed(e)` by the RFC 4253 §7.1 model;
 //!   `StrictKexViolation` iff strict was negotiated (same-spelling pair) and
 //!   a disallowed message (or a non-`KEXINIT` first packet) appears before
-//!   `NEWKEYS`; wrong guess → exactly one key-exchange message discarded;
+//!   `NEWKEYS`; wrong guess → discard only in the first slot after `KEXINIT`;
 //!   `SignatureInvalid` iff the signature blob was corrupted (bit flip, wrong
 //!   hash, `ssh-rsa`, trailing byte, 63 bytes); `ProtocolError(HostKey|Kex|
 //!   Message)` for a bad `K_S`, all-zero/short `Q_S`, malformed reply;
@@ -1336,7 +1336,7 @@ fn model(sc: &Scenario) -> Model {
         items.push(Item::NewKeys);
     }
     let mut awaiting_reply = true;
-    for item in items {
+    for (index, item) in items.into_iter().enumerate() {
         if matches!(item, Item::Msg(Msg::BadFrame)) {
             m.exact(bad_frame_outcome());
             return m;
@@ -1350,16 +1350,25 @@ fn model(sc: &Scenario) -> Model {
             ));
             return m;
         }
-        if let Item::Msg(Msg::Malformed(mal)) = item {
-            m.kex_phase_malformed(*mal, awaiting_reply);
-            return m;
-        }
         let n = match &item {
             Item::Guess(g) => *g,
             Item::Msg(mm) => msg_number(mm),
             Item::Reply => 31,
             Item::NewKeys => 21,
         };
+        // RFC 4253 §7.1: use wire position, not the first method message.
+        // The body need not decode, even for a generic transport message.
+        if index == 0
+            && guess_wrong
+            && ((30..=49).contains(&n) || (!m.strict_active && (2..=4).contains(&n)))
+        {
+            m.guess_discarded = true;
+            continue;
+        }
+        if let Item::Msg(Msg::Malformed(mal)) = item {
+            m.kex_phase_malformed(*mal, awaiting_reply);
+            return m;
+        }
         if let Item::Msg(mm) = &item {
             if is_skippable(mm) && !m.strict_active {
                 m.skipped.push(skipped_of(mm));
@@ -1381,12 +1390,6 @@ fn model(sc: &Scenario) -> Model {
             }
         }
         if awaiting_reply {
-            if (30..=49).contains(&n) && guess_wrong && !m.guess_discarded {
-                // RFC 4253 §7.1: the wrongly guessed first packet, whatever
-                // it is (even the real reply when the server sent no guess).
-                m.guess_discarded = true;
-                continue;
-            }
             if n == 31 {
                 if matches!(item, Item::Reply) {
                     if m.reply(sc) {

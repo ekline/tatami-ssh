@@ -46,22 +46,23 @@
 //!
 //! Unlike the passive [`crate::probe`], which skips whatever it can, this
 //! state machine is a validator. When strict KEX is negotiated
-//! (draft-ietf-sshm-strict-kex-02, both sides' markers of the same
+//! (draft-ietf-sshm-strict-kex-03, both sides' markers of the same
 //! spelling): the server `KEXINIT` must have been the first packet; only
 //! `KEXINIT`, `NEWKEYS` and key-exchange-specific messages (30–49) are
 //! accepted until the initial exchange completes, each the expected number
-//! of times; sequence numbers reset to zero after `NEWKEYS` is sent and
-//! after it is received; a sequence number that would wrap before the
-//! initial exchange completes is fatal. Because strictness is only known
-//! once the server `KEXINIT` has been read, a non-`KEXINIT` first packet is
-//! accepted provisionally and becomes fatal at that point. Without strict
-//! KEX, `IGNORE`/`DEBUG`/`UNIMPLEMENTED` are accepted (and reported) before
-//! `NEWKEYS`, counted against the pre-KEX packet budget.
+//! of times. Each direction resets its sequence number after its `NEWKEYS`,
+//! including on rekey. A sequence number that would wrap before the initial
+//! exchange completes is fatal. Because strictness is known only after the
+//! server `KEXINIT`, a provisionally accepted non-`KEXINIT` first packet
+//! becomes fatal at that point. Without strict KEX, `IGNORE`/`DEBUG`/
+//! `UNIMPLEMENTED` before `NEWKEYS` normally enter the report and always
+//! count against the pre-KEX packet budget.
 //!
-//! If the server set `first_kex_packet_follows` and guessed wrong
-//! (RFC 4253 §7.1), exactly one key-exchange-specific message is discarded
-//! before the real `KEX_ECDH_REPLY`; that is permitted in strict mode
-//! because it is a key-exchange message.
+//! If the server set `first_kex_packet_follows` and guessed wrong, only the
+//! next packet can be discarded (RFC 4253 §7.1). Discard a method packet
+//! (30–49) or, outside strict initial KEX, `IGNORE`/`DEBUG`/`UNIMPLEMENTED`
+//! without decoding its body or reporting it as skipped. Tatami still treats
+//! `DISCONNECT`, invalid transitions and unsupported messages as terminal.
 //!
 //! # Output contract
 //!
@@ -551,16 +552,12 @@ impl ClientHandshake {
 
     /// Messages after the server `KEXINIT` and before its `NEWKEYS`.
     fn handle_kex_message(&mut self, number: u8, payload: &[u8]) -> Flow {
+        if self.core.discard_wrong_guess(number) {
+            return Flow::Continue;
+        }
         let strict = self.core.strict().negotiated;
         let awaiting_reply = self.core.phase == Phase::EcdhReply;
         match number {
-            n if awaiting_reply
-                && msg::is_kex_method_specific(n)
-                && self.core.exchange.wrong_guess_pending() =>
-            {
-                self.core.exchange.discard_guess();
-                Flow::Continue
-            }
             msg::KEX_ECDH_REPLY if awaiting_reply => self.on_ecdh_reply(payload),
             msg::NEWKEYS if !awaiting_reply => self.on_server_newkeys(payload),
             msg::KEXINIT if strict => self.strict_violation(String::from(

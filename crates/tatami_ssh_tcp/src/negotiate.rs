@@ -34,8 +34,8 @@
 //!   (both pre-standard or both standard), never across spellings.
 //! - **`first_kex_packet_follows`**: if the server set it, its guess is right
 //!   only when both sides' first key-exchange *method* and first host-key
-//!   algorithm agree; otherwise the client must ignore the server's first
-//!   key-exchange packet ([`Negotiated::server_guess_wrong`]). Markers are
+//!   algorithm agree. Otherwise the discard applies to the very next server
+//!   packet ([`Negotiated::server_guess_wrong`]). Markers are
 //!   skipped when locating the first method because they are not methods and
 //!   cannot be guessed; OpenSSH compares raw first tokens, which agrees
 //!   whenever markers are listed after the real methods, as they always are
@@ -349,9 +349,8 @@ pub struct Negotiated {
     pub strict_kex: StrictKex,
     /// The server offered `ext-info-s` (RFC 8308 §2.1).
     pub ext_info: bool,
-    /// The server set `first_kex_packet_follows` and guessed wrong: the
-    /// client must discard the server's first key-exchange-specific message
-    /// (RFC 4253 §7.1).
+    /// The server set `first_kex_packet_follows` and guessed wrong. Only the
+    /// next packet after its `KEXINIT` is eligible for discard (RFC 4253 §7.1).
     pub server_guess_wrong: bool,
 }
 

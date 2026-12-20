@@ -277,24 +277,11 @@ impl ServiceTransport {
             return Ok(Some(ServiceStep::NeedInput));
         };
         let number = message_number(&p)?;
-        let malformed =
-            |error| HandshakeOutcome::from(ProtocolViolation::Message { number, error });
-        // A wrong guess occupies the very next packet (RFC 4253 §7.1).
-        // Never defer the discard to a later, legitimate method reply.
-        if core.phase == Phase::EcdhReply
-            && core.exchange.wrong_guess_pending()
-            && number != msg::DISCONNECT
-        {
-            if !msg::is_kex_method_specific(number) {
-                return Err(HandshakeOutcome::UnexpectedMessage {
-                    number,
-                    phase: core.phase,
-                }
-                .into());
-            }
-            core.exchange.discard_guess();
+        if core.discard_wrong_guess(number) {
             return Ok(None);
         }
+        let malformed =
+            |error| HandshakeOutcome::from(ProtocolViolation::Message { number, error });
         match number {
             // The initial strict-KEX message restrictions do not apply here.
             msg::IGNORE => {

@@ -128,17 +128,28 @@ retires the connection. Test blocking deadlines through W-28's private seam.
 
 ## W-48 — Structure review follow-ups (2026-12-20)
 
-A code-quality review led to these workspace changes. None changes a wire
-format, a negotiated algorithm or a public TCP library API.
+The refactor preserves wire formats, negotiated algorithms and the public
+`tatami_ssh_tcp` binding API. Diagnostic imports and build commands change.
 
 - **Command-line crate.** `tatami_ssh_cli` now holds the `tatami` and
   `tatamid` binaries, the diagnostic commands with their reports, JSON and
-  text rendering, and the CLI tests. `tatami_ssh` keeps the re-exports,
-  `trust` and `host`; its `client` and `server` modules are scaffolds until
-  user authentication exists. This narrows W-05 and W-35: one binary per role
-  still stands, in a separate package. Feature names are mirrored, so a
-  command changes only `-p tatami_ssh` to `-p tatami_ssh_cli`. The workspace
-  gate and the SHA-1 boundary script check both packages as roots.
+  text rendering, and the CLI tests. Move imports of `client::probe` and
+  `server::observe` (`std,tcp`), `client::handshake` (`std,kex`), `quic_diag`
+  (`quic-diag`), `json` and `text` from `tatami_ssh` to `tatami_ssh_cli`.
+  The facade retains the binding re-exports and reusable `trust` and `host`
+  integration. Its `client` and `server` modules are scaffolds, not
+  compatibility shims. This narrows W-05 and W-35: one binary per role, in a
+  separate package. The workspace gate and the SHA-1 boundary script check
+  both packages as roots.
+- **Build migration.** Feature names are mirrored, but the CLI has defaults
+  (W-49). [Cargo features are additive](https://doc.rust-lang.org/cargo/reference/features.html):
+  changing only the package name does not preserve a reduced build.
+
+  ```sh
+  cargo build -p tatami_ssh_cli
+  # TCP only:
+  cargo build -p tatami_ssh_cli --no-default-features --features std,tcp,kex
+  ```
 - **TCP handshake state.** `ClientHandshake` was one object for packet
   framing, key exchange and report facts. It is now a `Link` (per-direction
   `Clear`, `Sealed` or `Retired` keys), a `Core` shared with the live service,
@@ -172,9 +183,11 @@ binaries and each capability was a separate opt-in.
 - **Libraries are unchanged.** `tatami_ssh` and the lower packages keep empty
   defaults (W-04), so portable and bare-metal builds select exactly what they
   name.
-- **SHA-1 stays opt-in.** `openssh-hashed-hosts` is not in the default set
-  (W-42). The workspace gate checks that the default graph has neither a
-  SHA-1 package nor the compatibility crate.
+- **Hashed hostnames stay opt-in.** `openssh-hashed-hosts` enables HMAC-SHA1
+  matching in `tatami_ssh_openssh_compat` (W-42), not SHA-1 SSH algorithms.
+  The workspace gate checks that the default CLI graph excludes that crate
+  and dedicated SHA-1 packages. A multipurpose provider can still contain
+  SHA-1 code (see the [audit](crypto-provider-audit.md#sha-1-boundary-round-6)).
 - **Reduced builds remain.** `--no-default-features --features std,tcp,kex`
   is TCP only, without `ring`, `rustls` or `quinn-proto` (W-31, W-35). A
   reduced binary still reports a missing capability as a usage error.

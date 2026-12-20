@@ -552,6 +552,57 @@ fn server_guess_wrong_discards_one_kex_packet() {
 }
 
 #[test]
+fn non_strict_wrong_guess_consumes_ignore_not_the_reply() {
+    let mut hs = handshake(config());
+    hs.feed(V_S);
+    hs.feed(b"\r\n");
+    hs.feed(&packet(&kexinit(
+        0x47,
+        b"diffie-hellman-group14-sha256,curve25519-sha256",
+        true,
+    )));
+    let ignore = packet(&[msg::IGNORE, 0, 0, 0, 0]);
+    let (last, prefix) = ignore.split_last().unwrap();
+    hs.feed(prefix);
+    assert_eq!(drive(&mut hs, trusted()).1, None);
+    assert!(!hs.report().server_guess_discarded);
+    assert_eq!(hs.report().receive_sequence, 1);
+
+    hs.feed(&[*last]);
+    hs.feed(&packet(&[msg::KEX_ECDH_REPLY, 0])); // truncated host key length
+    let (_, end) = drive(&mut hs, trusted());
+    let r = hs.report();
+    assert!(r.server_guess_discarded);
+    assert!(r.skipped_messages.is_empty());
+    assert_eq!(r.receive_sequence, 3);
+    assert!(matches!(
+        end,
+        Some(HandshakeOutcome::ProtocolError(
+            ProtocolViolation::Message {
+                number: msg::KEX_ECDH_REPLY,
+                ..
+            }
+        ))
+    ));
+}
+
+#[test]
+fn strict_initial_wrong_guess_still_rejects_ignore() {
+    let mut hs = handshake(config());
+    hs.feed(V_S);
+    hs.feed(b"\r\n");
+    hs.feed(&packet(&guess().i_s));
+    hs.feed(&packet(&[msg::IGNORE, 0, 0, 0, 0]));
+    assert_eq!(
+        drive(&mut hs, trusted()).1,
+        Some(HandshakeOutcome::StrictKexViolation {
+            detail: String::from("SSH_MSG_IGNORE (2) during the initial key exchange")
+        })
+    );
+    assert!(!hs.report().server_guess_discarded);
+}
+
+#[test]
 fn wrong_pin_stops_before_newkeys() {
     let script = strict();
     let mut hs = handshake(config());

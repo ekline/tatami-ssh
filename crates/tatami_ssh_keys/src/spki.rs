@@ -35,9 +35,9 @@ use core::fmt;
 
 #[cfg(feature = "ed25519")]
 use crate::blob::{ED25519_BLOB_LEN, ED25519_PUBLIC_KEY_LEN, encode_ed25519_blob};
-use crate::der::{self, Reader, TAG_BIT_STRING, TAG_OID, TAG_SEQUENCE};
 #[cfg(feature = "rsa")]
-use crate::der::{TAG_INTEGER, TAG_NULL};
+use crate::der::TAG_NULL;
+use crate::der::{self, Reader, TAG_BIT_STRING, TAG_OID, TAG_SEQUENCE};
 #[cfg(feature = "ed25519")]
 use crate::ed25519::Ed25519PublicKey;
 use crate::error::KeyError;
@@ -243,20 +243,6 @@ impl From<der::Error> for SpkiError {
     }
 }
 
-/// A minimal positive DER INTEGER for a magnitude with no leading zero.
-///
-/// No validated key has an empty magnitude (the `crate::rsa` policy rejects
-/// it). One is still written as it always was here, with empty content,
-/// rather than as the zero that [`der::push_integer`] writes.
-#[cfg(feature = "rsa")]
-fn positive_integer(magnitude: &[u8], out: &mut Vec<u8>) {
-    if magnitude.is_empty() {
-        der::tlv(TAG_INTEGER, &[], out);
-    } else {
-        der::push_integer(magnitude, out);
-    }
-}
-
 fn known(table: &[(&[u8], &'static str)], oid: &[u8]) -> Option<&'static str> {
     table.iter().find(|(o, _)| *o == oid).map(|(_, name)| *name)
 }
@@ -362,8 +348,8 @@ pub fn host_key_spki(key: &HostKey) -> Vec<u8> {
             der::tlv(TAG_OID, OID_RSA_ENCRYPTION, &mut alg);
             der::tlv(TAG_NULL, &[], &mut alg);
             let mut ints = Vec::new();
-            positive_integer(k.modulus(), &mut ints);
-            positive_integer(k.exponent(), &mut ints);
+            der::push_integer(k.modulus(), &mut ints);
+            der::push_integer(k.exponent(), &mut ints);
             let mut rsa_key = Vec::new();
             der::tlv(TAG_SEQUENCE, &ints, &mut rsa_key);
             let mut bit_string = alloc::vec![0u8];
@@ -633,7 +619,7 @@ mod tests {
 #[cfg(all(test, feature = "rsa"))]
 mod rsa_tests {
     use super::*;
-    use crate::der::tlv;
+    use crate::der::{TAG_INTEGER, tlv};
     use crate::test_vectors::*;
 
     #[test]
@@ -710,7 +696,7 @@ mod rsa_tests {
             SpkiError::NonZeroUnusedBits(1)
         );
         // INTEGER encodings: missing sign pad (negative), redundant zero,
-        // empty exponent.
+        // empty content or zero value.
         assert_eq!(
             err(&build(&[TAG_NULL, 0], 0, &rsa_key(&n[1..], &[1, 0, 1]))),
             SpkiError::NonCanonicalInteger { field: "modulus" }
@@ -721,12 +707,18 @@ mod rsa_tests {
                 field: "publicExponent"
             }
         );
-        assert_eq!(
-            err(&build(&[TAG_NULL, 0], 0, &rsa_key(&n, &[]))),
-            SpkiError::NonCanonicalInteger {
-                field: "publicExponent"
-            }
-        );
+        for invalid in [&[][..], &[0]] {
+            assert_eq!(
+                err(&build(&[TAG_NULL, 0], 0, &rsa_key(invalid, &[1, 0, 1]))),
+                SpkiError::NonCanonicalInteger { field: "modulus" }
+            );
+            assert_eq!(
+                err(&build(&[TAG_NULL, 0], 0, &rsa_key(&n, invalid))),
+                SpkiError::NonCanonicalInteger {
+                    field: "publicExponent"
+                }
+            );
+        }
         // Policy.
         assert_eq!(
             err(&build(&[TAG_NULL, 0], 0, &rsa_key(&n, &[2]))),
@@ -760,21 +752,6 @@ mod rsa_tests {
         for len in 0..spki.len() {
             assert!(host_key_from_spki(&spki[..len]).is_err(), "{len}");
         }
-    }
-
-    #[test]
-    fn integer_writer_keeps_its_encoding_of_an_empty_magnitude() {
-        // Unreachable through the public API; pinned so sharing the writer
-        // with `openssh_key` (where empty is zero, `02 01 00`) changes
-        // nothing here.
-        let mut out = Vec::new();
-        positive_integer(&[], &mut out);
-        assert_eq!(out, [TAG_INTEGER, 0]);
-
-        let mut out = Vec::new();
-        positive_integer(&[0x7f], &mut out);
-        positive_integer(&[0x80], &mut out);
-        assert_eq!(out, [TAG_INTEGER, 1, 0x7f, TAG_INTEGER, 2, 0, 0x80]);
     }
 
     #[test]

@@ -347,17 +347,23 @@ fn duplicate_proposal_early_newkeys_and_service_are_not_guessed_method_packets()
 }
 
 #[test]
-fn wrong_guess_cannot_be_deferred_past_an_ignore() {
-    let mut live = Live::new(strict(), 64);
-    live.start(Start::Peer, &guess().i_s, 1, &HOST);
-    live.feed(&[msg::IGNORE, 0, 0, 0, 0]);
-    assert_eq!(
-        live.failed(),
-        ServiceError::Transport(HandshakeOutcome::UnexpectedMessage {
-            number: msg::IGNORE,
-            phase: Phase::EcdhReply,
-        })
-    );
+fn wrong_guess_cannot_be_deferred_past_a_generic_message() {
+    // Even with strict sequence resets, the initial message restrictions
+    // no longer apply. The discarded DEBUG and UNIMPLEMENTED lack bodies.
+    for generic in [
+        &[msg::IGNORE, 0, 0, 0, 0][..],
+        &[msg::DEBUG],
+        &[msg::UNIMPLEMENTED],
+    ] {
+        let mut live = Live::new(strict(), 64);
+        let (reply, _) = live.start(Start::Peer, &guess().i_s, 1, &HOST);
+        live.feed(generic);
+        live.feed(&reply);
+        assert_eq!(live.writes(1)[0], [msg::NEWKEYS]);
+        live.feed(&[msg::NEWKEYS]);
+        assert!(matches!(live.step(), ServiceStep::Rekeyed));
+        assert_eq!(live.client.core.link.recv.seq, 0);
+    }
 }
 
 #[test]

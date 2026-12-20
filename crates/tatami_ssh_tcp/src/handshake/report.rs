@@ -118,9 +118,10 @@ pub struct HandshakeReport {
     /// Whether the server `KEXINIT` was the first packet after its
     /// identification.
     pub kexinit_was_first_packet: Option<bool>,
-    /// `IGNORE`/`DEBUG`/`UNIMPLEMENTED` messages accepted, in order.
+    /// `IGNORE`/`DEBUG`/`UNIMPLEMENTED` messages processed in order, excluding
+    /// any packet discarded for a wrong guess.
     pub skipped_messages: Vec<SkippedMessage>,
-    /// A wrongly guessed first key-exchange packet was discarded.
+    /// The packet immediately after `KEXINIT` was discarded for a wrong guess.
     pub server_guess_discarded: bool,
     /// The presented host key.
     pub host_key: Option<HostKeySummary>,

@@ -17,9 +17,9 @@ workspace = true
 [features]
 # The complete programs: a plain `cargo build -p tatami_ssh_cli` gives one
 # `tatami` and one `tatamid` with every transport and host-key type (W-49).
-# Only `openssh-hashed-hosts` stays opt-in, so SHA-1 is never linked by
-# default (W-42). Reduced builds use `--no-default-features`, for example
-# `--features std,tcp,kex` for TCP only, without the QUIC/TLS backend.
+# The default graph excludes the hashed-hostname compatibility crate and
+# dedicated SHA-1 packages (W-42). Reduced builds use `--no-default-features`
+# with e.g. `--features std,tcp,kex` for TCP only, without the QUIC/TLS backend.
 default = ["std", "tcp", "kex", "quic-diag", "rsa", "ecdsa-p256"]
 # Exposes `client::probe` and `server::observe` (with `tcp`). Forwards `std`
 # to the facade, which forwards it to whichever bindings are enabled without
@@ -50,8 +50,9 @@ ecdsa-p256 = ["std", "kex", "tatami_ssh/ecdsa-p256"]
 # Legacy OpenSSH hashed host names (`|1|salt|hash`, HMAC-SHA1) in
 # `--known-hosts` files. Off by default and deliberately not part of `kex` or
 # `quic-diag`: without it a hashed entry is an explicit
-# `unsupported_configuration` error. SHA-1 is reachable only through
-# `tatami_ssh_openssh_compat` (checked by scripts/check-sha1-boundary.py).
+# `unsupported_configuration` error. Only `tatami_ssh_openssh_compat` may
+# pull in dedicated SHA-1 packages (scripts/check-sha1-boundary.py).
+# This feature does not enable any SHA-1 SSH algorithm.
 openssh-hashed-hosts = ["tatami_ssh/openssh-hashed-hosts"]
 
 [dependencies]

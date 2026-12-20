@@ -12,15 +12,30 @@ The executables are `tatami` (client) and `tatamid` (server), built from the
 
 **CLI migration:** Update scripts to use `tatami` instead of `tatami-client` and
 `tatamid` instead of `tatami-server`, including in Cargo `--bin` arguments.
-The old names are not aliases. The binaries moved out of the facade (W-48):
-use `-p tatami_ssh_cli` instead of `-p tatami_ssh`.
+The old names are not aliases. Build the binaries from `tatami_ssh_cli`, not
+`tatami_ssh`. The `tatami_ssh_tcp` binding API is unchanged. For diagnostic
+imports, change the `tatami_ssh::` prefix to `tatami_ssh_cli::` for
+`client::probe` and `server::observe` (`std,tcp`), `client::handshake`
+(`std,kex`), `quic_diag` (`quic-diag`), `json` and `text`. There are no
+compatibility shims. Reusable `host` and `trust` integration stays in
+`tatami_ssh` (W-48).
 
-**One client, one server.** `cargo build -p tatami_ssh_cli` builds `tatami`
-and `tatamid` with every capability: TCP and QUIC, and Ed25519, RSA and ECDSA
-P-256 host keys (W-49). Only legacy hashed `known_hosts` names stay opt-in
-(`--features openssh-hashed-hosts`), so SHA-1 is not linked by default. For a
-TCP-only build without the QUIC/TLS backend, use
-`--no-default-features --features std,tcp,kex`.
+**One client, one server.** The default CLI includes TCP, the QUIC diagnostic
+and Ed25519, RSA and ECDSA P-256 host keys (W-49). [Cargo features are
+additive](https://doc.rust-lang.org/cargo/reference/features.html), so changing
+only the package name does not preserve a reduced build:
+
+```sh
+cargo build -p tatami_ssh_cli
+# TCP only, without the QUIC/TLS backend:
+cargo build -p tatami_ssh_cli --no-default-features --features std,tcp,kex
+```
+
+Tatami offers no SHA-1 SSH algorithms. Matching OpenSSH hashed hostnames
+requires `--features openssh-hashed-hosts`. The default CLI dependency graph
+excludes `tatami_ssh_openssh_compat` and dedicated SHA-1 packages. This
+[dependency check](docs/crypto-provider-audit.md#sha-1-boundary-round-6)
+does not rule out SHA-1 code inside a multipurpose provider.
 
 Genuine SSH over TCP, with QUIC explored as an alternate transport binding.
 All libraries are `no_std`; see `docs/architecture.md` for the package layout,
@@ -362,13 +377,11 @@ cargo run -p tatami_ssh_cli --bin tatami -- \
   experiment's default (W-38).
 - **`known_hosts` subset.** Read-only, explicit file only. Comments,
   comma-separated patterns with `*`/`?`, `!` negation, `[host]:port` and
-  `@revoked`. Hashed `|1|` names (`ssh-keygen -H`) need the opt-in
-  `openssh-hashed-hosts` feature (`--features openssh-hashed-hosts`);
-  without it a
-  file containing any hashed entry, including a hashed `@revoked` line, is
-  refused before connecting (`unsupported_configuration`). That feature is
-  the only thing in Tatami that links SHA-1 (HMAC-SHA1, in
-  `tatami_ssh_openssh_compat`; W-42). An applicable revocation wins regardless of
+  `@revoked`. Matching hashed `|1|` names (`ssh-keygen -H`) uses HMAC-SHA1
+  in `tatami_ssh_openssh_compat` (W-42). Enable it explicitly with
+  `--features openssh-hashed-hosts`. Without it, a file containing any hashed
+  entry, including a hashed `@revoked` line, is refused before connecting
+  (`unsupported_configuration`). An applicable revocation wins regardless of
   line order; several keys per host (rotation) are allowed; unknown hosts
   fail. Any malformed line or unknown marker (including in `@revoked`)
   rejects the whole file before connecting (`trust_configuration_error`,
@@ -415,8 +428,8 @@ Runs formatting, Clippy, the feature matrix (including `kex`, `std,tcp,kex`,
 `quic-diag`, `tatami_ssh_keys` `known-hosts`/`openssh-key`), dependency-graph
 checks (no `std`, TLS, resolver or `getrandom` crates in the portable key
 graphs; no private-key or TLS crates in the portable `kex` facade), the
-self-tested SHA-1 boundary check (`scripts/check-sha1-boundary.py`: SHA-1
-reachable only through `tatami_ssh_openssh_compat` with
+self-tested SHA-1 boundary check (`scripts/check-sha1-boundary.py`: dedicated
+SHA-1 packages reachable only through `tatami_ssh_openssh_compat` with
 `openssh-hashed-hosts`, unreachable without it), tests with and without
 `openssh-hashed-hosts`, docs and (when the `thumbv7em-none-eabi` target is installed) core/alloc-only
 builds, including `tatami_ssh_tcp --features kex` and `tatami_ssh_keys --features
