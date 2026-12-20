@@ -43,6 +43,10 @@ Before user code, establish login context, limits, supplementary groups, GID and
 - **Linux:** Resolve accounts through NSS. Require [PAM account](https://man7.org/linux/man-pages/man3/pam_acct_mgmt.3.html) and session processing even for public-key login. Sandbox workers separately from normal user privileges. Ordinary shells need no mandatory chroot; consider confinement for restricted services. A chroot alone is not a sandbox.
 - **macOS:** Integrate Open Directory, service access controls, PAM and launchd sessions. Test [Remote Login](https://support.apple.com/guide/mac-help/allow-a-remote-computer-to-access-your-mac-mchlp1066/mac) policy and privacy permissions natively. Assume neither Apple's SSH access list nor Full Disk Access applies automatically. Windows is out of scope.
 
+## Embedded application services
+
+An [embedded SSH server](architecture.md#embedding-tatami) can map an authenticated SSH identity to an application principal and explicitly authorize one named in-process subsystem handler. Unlike OS login, this needs no Unix account per principal, PAM login, PTY, shell or child process. The handler runs with the host process's authority; it is not a sandbox. Deny unregistered operations and forwarding, with no shell fallback. Any access to an OS account still requires all the login and launch checks above.
+
 ## QUIC migration: open protocol review
 
 Keep logical identity stable across [migration (RFC 9000 §9)](https://www.rfc-editor.org/rfc/rfc9000.html#section-9). Evaluate `authorized_keys` `from=` and other source restrictions separately. NAT port rebinding is not an IP change; path validation does not authorize a new address. Refuse address-restricted QUIC logins until policy specifies how to handle both cases, including running commands.

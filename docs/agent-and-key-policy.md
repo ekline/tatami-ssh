@@ -14,6 +14,8 @@ TCP/22 and UDP/22 use the same OpenSSH lookup name. Operators can already select
 
 Keep [RFC 4252 §7](https://www.rfc-editor.org/rfc/rfc4252.html#section-7) `publickey` authentication and construction of the exact signature input in `tatami_ssh_auth`. The transport supplies its session binding. The engine issues a signing request for a particular key, scheme and input, then waits for an external signer to complete, decline or fail it. Confirmation may take time: keep the request pending while the driver services transport events and deadlines. Unix sockets, environment access and user interaction belong outside the portable engine.
 
+Round 9 must let an [embedding application](architecture.md#embedding-tatami) supply its own signer to authorize and complete, decline or fail a pending signing request without CLI prompts or implicit access to `SSH_AUTH_SOCK`.
+
 ### 9B — Unix agent client
 
 Discover the agent through `SSH_AUTH_SOCK`, with an explicit socket override and a way to disable agent use. Start with identity listing and signature requests ([RFC 9987 §§5.5–6](https://www.rfc-editor.org/rfc/rfc9987.html#section-5.5)) and Ed25519. For later RSA support, request SHA-2 explicitly using the corresponding signature flags; never default to SHA-1.

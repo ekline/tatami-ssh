@@ -128,6 +128,72 @@ transitive `std` use that a host-only check can miss. `scripts/check-workspace.s
 skips that step with a notice when the target's `rust-std` is not installed
 locally; CI installs it and requires the step.
 
+## Embedding Tatami
+
+**Today.** With `std,kex`, an application can pass a connected TCP socket and
+its host trust policy to `tatami_ssh::tcp::io::handshake::establish_service`.
+On success it gets the socket and verified transport back together. The same
+module's [`ServiceConnection`](tcp-rekey.md#blocking-driver) provides a
+blocking driver for that pair. The caller must drive it even when idle so
+rekeying can progress. Acceptance of `ssh-userauth` is **not login**.
+
+The facade's `client` and `server` composition and `tatami_ssh_auth` are still
+scaffolds. `OpeningEngine` handles channel opening, not data transfer or
+window accounting. QUIC is diagnostic only; it carries no SSH records.
+Diagnostic command wrappers and renderers live in `tatami_ssh_cli`. The
+following [W-50](decisions.md#w-50--library-first-ssh-capabilities-2026-12-20)
+goals do not imply a stable Rust API or a crates.io release.
+
+### Three levels of use
+
+Applications should be able to choose how much of the connection they drive.
+These are intended capabilities, not proposed function signatures.
+
+| Level | What the application can do |
+|---|---|
+| High-level client and server | Choose the endpoint and transport, supply trust, credentials and authorization policy, then authenticate, run a command, transfer a file or register an in-process subsystem handler. |
+| Channels | Open concurrent sessions, serve a NETCONF subsystem or pass a `direct-tcpip` byte stream straight to a database client without opening a local listener. |
+| Portable engines | Drive input, output, timers and events from the application's own I/O loop. Inject time, entropy, signing, trust and authorization. Keep engines `no_std` with `alloc` where needed; put OS name resolution, files and sockets in adapters. |
+
+Channel data is binary. Preserve separate non-PTY stdout and stderr, bound
+buffering and apply backpressure. Half-closing input must still allow output
+and an exit status or signal to arrive. Expose cancellation and cleanup per
+channel so stopping one operation need not tear down its neighbours.
+
+Let applications supply [their own signer](agent-and-key-policy.md#9a--portable-authentication)
+and [authorize a named handler](server-session-security.md#embedded-application-services)
+without involving the CLI. Return typed results, errors and events alongside
+byte streams. Keep blocking adapters. Future async adapters must be optional;
+applications need not adopt Tokio or any other runtime.
+
+Share application operations where their semantics agree, but retain each
+transport's driver and expose what it actually negotiated. Never silently
+fall back to another transport. This requires neither a universal transport
+trait nor new crates. Explore a C ABI and bindings for Python, Go, JNI/Android
+or Swift only after experience with Rust callers. No FFI or change to the
+unsafe-code policy is proposed here.
+
+### Planned downstream consumer test
+
+Build a separate Rust application outside workspace feature unification.
+Use only public APIs, with `tatami_ssh` as its only direct Tatami dependency.
+The test harness supplies external peers; the application never launches an
+SSH executable.
+
+1. **Client:** Connect to an OpenSSH fixture over TCP, verify the host key,
+   authenticate and run a non-PTY command. Collect binary stdout and stderr
+   separately and check a nonzero exit status. Repeat with a wrong pin:
+   reject the host before requesting any user signature.
+2. **Server:** Use in-memory authorization and a named echo subsystem with
+   no child launcher. Exchange binary data with an unmodified OpenSSH client.
+   Refuse an unknown subsystem, `exec`, shell and forwarding.
+3. **Later:** Repeat between Tatami peers over TCP and QUIC. Assert the
+   selected transport and cancel one channel while another keeps progressing.
+
+Real [Git and SSHFS](#git-server-and-sshfs-interoperability), SFTP, forwarding
+and NETCONF interoperability need separate tests. Echo proves no NETCONF
+conformance.
+
 ## Locations and next implementation slice
 
 | Location | Contents |

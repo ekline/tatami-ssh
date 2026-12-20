@@ -192,6 +192,25 @@ binaries and each capability was a separate opt-in.
   is TCP only, without `ring`, `rustls` or `quinn-proto` (W-31, W-35). A
   reduced binary still reports a missing capability as a usage error.
 
+## W-50 — Library-first SSH capabilities (2026-12-20)
+
+**Design requirement, not a claim of current parity.** Every SSH protocol
+capability exposed by `tatami` or `tatamid` must have a documented public
+library API. The CLI consumes those APIs; flag parsing, terminal prompts,
+formatting, exit codes and process-level policy may stay in the CLI.
+
+A Rust application must be able to [embed Tatami](architecture.md#embedding-tatami)
+with `tatami_ssh` as its only direct Tatami dependency. Provide typed results,
+errors, events and byte streams so callers need not depend on `tatami_ssh_cli`,
+spawn an SSH binary or scrape stdio or JSON. The embedding interface must not
+require process-global configuration, implicit file or environment reads,
+a terminal, a background runtime or an external agent. Explicitly selected
+OS login, privilege separation, remote command execution or external signing
+may involve other processes.
+
+Keep the facade roles (W-05), distinct transport drivers (W-06), blocking
+adapters (W-14), private test seam (W-28), CLI split and defaults (W-48/W-49).
+
 ## Package naming (2026-09-27)
 
 All Cargo packages and Rust crate identifiers use the `tatami_ssh` prefix.

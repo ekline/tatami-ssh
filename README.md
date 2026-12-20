@@ -10,6 +10,11 @@ Cargo packages and Rust imports use the `tatami_ssh` prefix: the facade is
 The executables are `tatami` (client) and `tatamid` (server), built from the
 `tatami_ssh_cli` package.
 
+Tatami aims to be an [embeddable Rust SSH client and server](docs/architecture.md#embedding-tatami)
+as well as a pair of command-line programs. Applications should be able to
+open SSH channels and serve their own subsystems through public library APIs
+without launching an SSH executable or parsing its output.
+
 **CLI migration:** Update scripts to use `tatami` instead of `tatami-client` and
 `tatamid` instead of `tatami-server`, including in Cargo `--bin` arguments.
 The old names are not aliases. Build the binaries from `tatami_ssh_cli`, not
