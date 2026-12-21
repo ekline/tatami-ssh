@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/branding/tatami-guardian-512.png" width="256" height="256" alt="Tatami: a friendly green folding-armour guardian whose head preserves the complete 田 cross in 畳.">
+  <img src="assets/branding/tatami-guardian-512.png" width="256" height="256" alt="Kurokuma, a waving black bear in green folding armour with a gold crescent on the helmet and 田 on the breastplate.">
 </p>
 
 # tatami-ssh

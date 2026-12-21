@@ -1,38 +1,31 @@
 # Tatami artwork
 
-Three related green designs connect the tatami mat with folding tatami gusoku
-armour. The guardian is used at the top of the repository README.
+Kurokuma (黒熊, “black bear”) is the Tatami SSH mascot. The waving guardian
+wears green folding armour (*tatami gusoku*). The 田 from the top of 畳
+appears on the breastplate.
 
 | File | Use |
 |---|---|
-| `tatami-mark.png` | Large standalone kanji mark |
-| `tatami-face.png` | Large friendly kanji character |
-| `tatami-guardian.png` | Large waving folding-armour mascot |
+| `tatami-mark.png` | Kurokuma peeking over a green 田 |
+| `tatami-face.png` | Helmeted portrait with a 田 breastplate |
+| `tatami-guardian.png` | Waving guardian for the repository README |
 | `tatami-{mark,face,guardian}-512.png` | Smaller 512-pixel exports for documentation |
 | `favicon-master.png` | Simplified guardian head on a cream tile |
 | `favicon-{16,32,48,64,180,192,512}.png` | Square icon exports at the named pixel dimensions |
 | `favicon.ico` | Multi-resolution icon containing 16, 32 and 48-pixel images |
-| `concept-sheet.png` | Approved three-concept board, retained as a design reference |
 
-The three large figures and favicon master are 1254 × 1254 RGBA PNGs.
-The standalone figures have transparent backgrounds. The favicon has a cream
-tile with transparent outer corners so its dark strokes remain visible on
-both light and dark browser themes. These are raster assets, not SVG/vector
-masters. The standalone assets were generated from the approved concept sheet;
-they are not pixel-identical crops of that sheet.
 
-## Design rule
+The four masters are 1254 × 1254 RGBA PNGs. The figures have transparent
+backgrounds. The favicon places the helmeted head on a rounded cream tile
+with transparent corners so it works on light and dark browser themes.
 
-Keep the defining kanji strokes intact. In the face and guardian, the upper
-田 has one complete outer frame and uninterrupted horizontal and vertical
-cross-strokes. Eyes sit in the upper quadrants. Do not cut the vertical stroke
-short to insert a mouth, replace the grid with spectacles, or merge the lower
-quadrants. The guardian uses the same geometry at favicon scale.
+## Design details
 
-The palette is fresh green, deep forest outlines, warm straw trim and cream.
-The illustrations include subtle tonal variation; the generation prompts give
-the original approximate colour direction rather than a strict spot-colour
-specification. Preserve the shared proportions and colours when making variants.
+Keep the round black ears, cream muzzle, and gold crescent on the helmet.
+The portrait and guardian carry 田 on the breastplate. In the mark, the
+bear rests its paws on the top edge of 田. Keep the frame and both strokes
+continuous so that all four green panes remain distinct. The head alone
+serves as the favicon.
 
 ## README placement
 
@@ -40,14 +33,13 @@ From the root README:
 
 ```html
 <p align="center">
-  <img src="assets/branding/tatami-guardian-512.png" width="256" height="256" alt="Tatami: a friendly green folding-armour guardian whose head preserves the complete 田 cross in 畳.">
+  <img src="assets/branding/tatami-guardian-512.png" width="256" height="256" alt="Kurokuma, a waving black bear in green folding armour with a gold crescent on the helmet and 田 on the breastplate.">
 </p>
 ```
 
-Use a repository-relative path so GitHub resolves the image on the current
-branch. A local filesystem or ChatGPT download URL does not belong in the README.
+Use a repository-relative path so GitHub resolves the image on the current branch.
 
-## Future website use
+## Website icons
 
 When these files are served under `/assets/branding/`, a website may use:
 
@@ -57,9 +49,6 @@ When these files are served under `/assets/branding/`, a website may use:
 <link rel="apple-touch-icon" sizes="180x180" href="/assets/branding/favicon-180.png">
 ```
 
-A GitHub repository README cannot change GitHub's own browser-tab favicon.
-The assets are ready for a
-project website or application that controls its HTML head.
 
 ## Rebuild and provenance
 
@@ -67,8 +56,5 @@ Run `sh assets/branding/export.sh` from the repository root. It requires
 ImageMagick (`magick` or `convert`) and regenerates only the size/format exports.
 It never replaces the large source artwork or modifies the approved design.
 
-The artwork was created with the built-in OpenAI image-generation tool from the
-user-approved Tatami concepts, including a dedicated revision to restore the
-complete 田 cross. The asset-generation prompts are retained in `PROMPTS.md`.
-Size and ICO conversions use ImageMagick. The repository's root LICENSE applies
-to these included assets; no third-party logo or stock artwork was incorporated.
+The artwork was created with OpenAI image generation. See the
+[Kurokuma design brief](PROMPTS.md) and the [repository license](../../LICENSE).
