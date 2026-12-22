@@ -537,6 +537,15 @@ Concrete findings from round 4 that bear on the design text:
 - **0-RTT is on by default in convenience paths.** quinn-proto's `ServerConfig::with_single_cert` sets `max_early_data_size = u32::MAX` and its client constructors set `enable_early_data = true`. A binding that has not analysed replay must build its TLS configuration explicitly (Tatami: early data 0, no tickets, resumption disabled). This is a requirement to state in the eventual bootstrap section, not an implementation detail.
 - **Validation is three facts.** QUIC address validation (Retry token or NEW_TOKEN), the Retry mechanism itself, and TLS peer identity are independent; a report or a policy that collapses them is wrong. quinn-proto sends NEW_TOKEN frames only with its optional `bloom` feature.
 
+<!-- Editor’s note for Round 9D. Replace this note with implementation
+experience for ssh-mldsa44-ed25519. Record the specification revision,
+peer and provider versions, and which algorithms the peers actually used.
+Report SSH user authentication and host authentication separately for
+TCP and QUIC. State whether the same host identity worked with TLS raw
+public keys and whether agent-backed login succeeded. Distinguish failed
+tests from untested cases. Hybrid key exchange alone proves neither
+signature capability. Remove this note before submission. -->
+
 ### A.3. Constraints from the next use cases (directions, not support)
 
 None of the following is implemented. They are recorded so that the channel, flow-control and stream sections are written against concrete workloads.

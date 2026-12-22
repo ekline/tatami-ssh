@@ -28,6 +28,37 @@ Start a disposable stock OpenSSH `ssh-agent` and test `sshd`. Authorize a test E
 
 Exercise a missing socket, an empty agent, a rejected signing request and a malformed response (use a controlled test peer for malformed input). Report each failure explicitly without bypassing restrictions. Repeat the login and failure cases between Tatami peers when QUIC userauth exists.
 
+### 9D — Post-quantum signatures
+
+After 9C, add `ssh-mldsa44-ed25519` as a distinct SSH key and signature
+scheme. Track [the SSHM composite signatures draft](https://datatracker.ietf.org/doc/draft-ietf-sshm-composite-sigs/)
+and record the revision tested. Evaluate Rust providers for verification,
+`no_std` support, dependency cost, and the workspace MSRV. Keep shared
+interfaces independent of Ed25519 key and signature sizes. Bound each
+encoding and require both component signatures to verify. Do not reuse
+component key material between composite and non-composite keys or across
+distinct composite keys ([draft-03 §7](https://datatracker.ietf.org/doc/html/draft-ietf-sshm-composite-sigs-03#section-7)).
+
+Review authentication and agent message limits, stack usage, and QUIC
+flow-control credit for composite keys and signatures. Preserve bounded
+allocation and incremental reception.
+
+Test the two roles independently against OpenSSH 10.6 or later over TCP.
+
+- **User authentication.** Repeat 9C with a composite key held by the
+  existing agent. Verify the returned signature locally and require a
+  successful login. Keep caller-supplied signers usable.
+- **Host authentication.** Verify a server that offers only the composite
+  host key against a matching pin and a `known_hosts` entry in separate
+  tests. Reject a wrong pin. For both roles, test failure of each signature
+  component in turn and reject substitution of a plain Ed25519 key.
+
+For QUIC, assess whether the TLS provider can authenticate the same host
+identity with a raw public key. Test SSH user authentication separately
+when the binding permits it. Record results and limitations in
+[Appendix A.2](ssh-over-quic-draft-00.md#a2-implementation-experience)
+of the Internet-Draft. Leave `ssh-mldsa87-p384` for a later evaluation.
+
 ## Independent later milestones
 
 - Evaluate an optional Rust `tatami-agent` that works with stock `ssh` and `ssh-add`. Consider a portable `tatami_ssh_agent` codec crate only when implementation warrants it. Track key lifetime, locking, confirmation, destination restrictions, hardware signers and daemon startup, shutdown and socket cleanup.
