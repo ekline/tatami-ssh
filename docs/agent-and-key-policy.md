@@ -1,6 +1,6 @@
 # SSH agents and key policy
 
-**Round 8A.4 plan, not implemented behaviour.** Round 9 aims to let an operator sign in using an existing SSH agent. Tatami does not need to run an agent, forward its socket or read the user's private key to do that.
+Round 9 aims to let an operator sign in using an existing SSH agent. The portable client attempt is implemented; Unix agent access and live login are planned. Tatami does not need to run an agent, forward its socket or read the user's private key to do that.
 
 ## Today: host trust, not user login
 
@@ -12,9 +12,9 @@ TCP/22 and UDP/22 use the same OpenSSH lookup name. Operators can already select
 
 ### 9A — Portable authentication
 
-Keep [RFC 4252 §7](https://www.rfc-editor.org/rfc/rfc4252.html#section-7) `publickey` authentication and construction of the exact signature input in `tatami_ssh_auth`. The transport supplies its session binding. The engine issues a signing request for a particular key, scheme and input, then waits for an external signer to complete, decline or fail it. Confirmation may take time: keep the request pending while the driver services transport events and deadlines. Unix sockets, environment access and user interaction belong outside the portable engine.
+`tatami_ssh_auth/ed25519` implements one [RFC 4252 §7](https://www.rfc-editor.org/rfc/rfc4252.html#section-7) client attempt. After host verification and service acceptance, the caller supplies the original session identifier, its origin, a user name and a user public key. Only a matching reply to the unsigned query yields a single-use signing request with the key, scheme and exact input.
 
-Round 9 must let an [embedding application](architecture.md#embedding-tatami) supply its own signer to authorize and complete, decline or fail a pending signing request without CLI prompts or implicit access to `SSH_AUTH_SOCK`.
+An [embedding application](architecture.md#embedding-tatami) can complete, decline, fail or cancel without prompts or implicit access to `SSH_AUTH_SOCK`. While confirmation is pending, the driver continues handling transport events, rekey and deadlines. The engine verifies the returned SSH signature before releasing the signed request. Only the server's subsequent success authenticates the user. The [scripted test](../crates/tatami_ssh/tests/publickey.rs) uses no agent.
 
 ### 9B — Unix agent client
 

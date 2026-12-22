@@ -22,9 +22,15 @@ tcp = ["dep:tatami_ssh_tcp"]
 quic = ["dep:tatami_ssh_quic"]
 # Portable TCP key exchange, host-key verification and packet protection
 # (first interoperability profile; see docs/crypto-provider-audit.md).
-# Also enables read-only known_hosts parsing (portable), used by
-# `tatami handshake --known-hosts` with `std`.
-kex = ["tcp", "tatami_ssh_tcp?/kex", "tatami_ssh_keys/ed25519", "tatami_ssh_keys/known-hosts"]
+# Also enables portable Ed25519 client authentication and read-only
+# known_hosts parsing (used by `tatami handshake --known-hosts` with `std`).
+kex = [
+    "tcp",
+    "tatami_ssh_tcp?/kex",
+    "tatami_ssh_auth/ed25519",
+    "tatami_ssh_keys/ed25519",
+    "tatami_ssh_keys/known-hosts",
+]
 # Host-only QUIC/TLS diagnostic handshake backend (quinn-proto + rustls).
 # Requires std; pulls ring (C/asm). Adds `--transport quic` to the
 # tatami and tatamid binaries in `tatami_ssh_cli` (which also need `tcp`),

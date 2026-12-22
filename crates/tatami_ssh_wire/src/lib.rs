@@ -38,6 +38,7 @@
 //! | [`kex`] | `KEX_ECDH_INIT` / `KEX_ECDH_REPLY` (RFC 5656 §4) and `NEWKEYS` |
 //! | [`transport`] | `DISCONNECT`, `IGNORE`, `UNIMPLEMENTED`, `DEBUG`, `SERVICE_REQUEST`, `SERVICE_ACCEPT` |
 //! | [`ext_info`] | `EXT_INFO` lazy decoder, encoder, known extension names (RFC 8308) |
+//! | [`userauth`] | Public-key request encoding and authentication reply decoding (RFC 4252 §§5–7) |
 //! | [`channel`] | Channel-opening codecs (RFC 4254 §5.1) |
 //! | [`algorithms`] | Name constants for the first interoperability profile |
 //! | [`msg`] | Message numbers |
@@ -70,6 +71,7 @@ pub mod namelist;
 pub mod primitives;
 pub mod text;
 pub mod transport;
+pub mod userauth;
 
 pub use error::{DecodeError, EncodeError, InvalidEncoding, MessageError};
 pub use namelist::NameList;

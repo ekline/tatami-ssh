@@ -16,7 +16,7 @@
 //! | `tcp` | Enables the `tatami_ssh_tcp` binding, re-exported as `tcp`. |
 //! | `quic` | Enables the `tatami_ssh_quic` binding, re-exported as `quic`. |
 //! | `std` | Enables `host` and forwards `std` to any enabled binding. |
-//! | `kex` | Enables the portable TCP key-exchange profile in `tatami_ssh_tcp` and `tatami_ssh_keys`, and with `std` the `trust` module. |
+//! | `kex` | Enables portable TCP key exchange, the caller-driven Ed25519 `auth::PublicKeyAttempt` and, with `std`, the `trust` module. |
 //! | `quic-diag` | Enables the host-only QUIC/TLS diagnostic backend in `tatami_ssh_quic`, and with it `trust` and `host::files::read_private_key`. |
 //! | `rsa`, `ecdsa-p256` | Enable RSA / ECDSA P-256 host keys in `tatami_ssh_keys` (and `tatami_ssh_quic` when present) and the `ring`-backed verification provider `host::signature`. Host-only: imply `std` and `kex`. |
 //! | `openssh-hashed-hosts` | Enables legacy hashed `known_hosts` names in `tatami_ssh_keys`. |

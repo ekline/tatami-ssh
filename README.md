@@ -95,10 +95,14 @@ information through ciphertext lengths. Probe and observer reports may still
 show a peer advertising `zlib`; reporting is not negotiation
 ([W-44](docs/decisions.md#w-44--no-ssh-transport-compression-2026-11-20)).
 
-The [architecture guide](docs/architecture.md) describes the portable wire
-codecs, key and trust policies, channel-opening engine, and host adapters.
+With `kex`, Rust applications can drive one Ed25519 `publickey` attempt via
+`tatami_ssh::auth::PublicKeyAttempt` and a caller-supplied signer. The
+[scripted exchange](crates/tatami_ssh/tests/publickey.rs) tests the portable
+engine in memory. The live TCP diagnostic still stops at service acceptance.
+See the [architecture guide](docs/architecture.md#embedding-tatami) for the
+boundary between the engine and the transport driver.
 
-Not implemented: user authentication, a TCP SSH server handshake,
+Not implemented: live user login, agent access, a TCP SSH server handshake,
 writing or enrolling `known_hosts` (or reading `~/.ssh` implicitly),
 `@cert-authority` and host certificates, encrypted host keys, any SSH cipher
 other than `aes128-gcm@openssh.com`, live channels and data flow (only the

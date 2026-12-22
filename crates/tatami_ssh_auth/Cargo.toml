@@ -13,6 +13,7 @@ workspace = true
 
 [features]
 default = []
+ed25519 = ["tatami_ssh_keys/ed25519"]
 
 [dependencies]
 tatami_ssh_wire = { workspace = true, features = ["alloc"] }

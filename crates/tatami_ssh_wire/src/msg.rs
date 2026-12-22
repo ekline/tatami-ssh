@@ -1,8 +1,8 @@
 //! SSH message numbers used by this workspace.
 //!
 //! Values are from the IANA "SSH Protocol Parameters" registry as assigned by
-//! RFC 4253 §12, RFC 4254 §9, RFC 5656 §7.1 and RFC 8308 §2.3. Only numbers
-//! with a consumer in the workspace are listed; add others as codecs arrive.
+//! RFC 4252 §6, RFC 4253 §12, RFC 4254 §9, RFC 5656 §7.1 and RFC 8308 §2.3.
+//! Only numbers with a consumer in the workspace are listed.
 //!
 //! Numbers 30–49 are reserved for the negotiated key-exchange method
 //! (RFC 4253 §12). `curve25519-sha256` (RFC 8731) and `mlkem768x25519-sha256`
@@ -33,6 +33,17 @@ pub const NEWKEYS: u8 = 21;
 pub const KEX_ECDH_INIT: u8 = 30;
 /// Method-specific reply, named `SSH_MSG_KEX_ECDH_REPLY` in RFC 5656 §7.1.
 pub const KEX_ECDH_REPLY: u8 = 31;
+/// `SSH_MSG_USERAUTH_REQUEST` (RFC 4252 §5).
+pub const USERAUTH_REQUEST: u8 = 50;
+/// `SSH_MSG_USERAUTH_FAILURE` (RFC 4252 §5.1).
+pub const USERAUTH_FAILURE: u8 = 51;
+/// `SSH_MSG_USERAUTH_SUCCESS` (RFC 4252 §5.1).
+pub const USERAUTH_SUCCESS: u8 = 52;
+/// `SSH_MSG_USERAUTH_BANNER` (RFC 4252 §5.4).
+pub const USERAUTH_BANNER: u8 = 53;
+/// `SSH_MSG_USERAUTH_PK_OK` only in response to a `publickey` query
+/// (RFC 4252 §§6–7). Other methods reuse 60, so [`name`] leaves it unnamed.
+pub const USERAUTH_PK_OK: u8 = 60;
 /// `SSH_MSG_CHANNEL_OPEN` (RFC 4254 §5.1).
 pub const CHANNEL_OPEN: u8 = 90;
 /// `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` (RFC 4254 §5.1).
@@ -63,6 +74,10 @@ pub const fn name(number: u8) -> Option<&'static str> {
         NEWKEYS => "SSH_MSG_NEWKEYS",
         KEX_ECDH_INIT => "SSH_MSG_KEX_ECDH_INIT",
         KEX_ECDH_REPLY => "SSH_MSG_KEX_ECDH_REPLY",
+        USERAUTH_REQUEST => "SSH_MSG_USERAUTH_REQUEST",
+        USERAUTH_FAILURE => "SSH_MSG_USERAUTH_FAILURE",
+        USERAUTH_SUCCESS => "SSH_MSG_USERAUTH_SUCCESS",
+        USERAUTH_BANNER => "SSH_MSG_USERAUTH_BANNER",
         CHANNEL_OPEN => "SSH_MSG_CHANNEL_OPEN",
         CHANNEL_OPEN_CONFIRMATION => "SSH_MSG_CHANNEL_OPEN_CONFIRMATION",
         CHANNEL_OPEN_FAILURE => "SSH_MSG_CHANNEL_OPEN_FAILURE",

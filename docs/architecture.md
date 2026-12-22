@@ -7,11 +7,9 @@ protocol choices are tracked in `tatami-ssh-design-state-checkpoint.md`.
 All nine workspace libraries declare `no_std`; host adapters opt into `std`.
 The original seven packages are joined by `tatami_ssh_openssh_compat` (W-42)
 and `tatami_ssh_cli` (the command-line programs, split out of the facade).
-`tatami_ssh_wire`, `tatami_ssh_keys`, `tatami_ssh_tcp`, `tatami_ssh_connection`,
-`tatami_ssh_quic` (diagnostic backend only), the `tatami_ssh` facade and
-`tatami_ssh_cli` contain
-working code (see "Implemented" below); `tatami_ssh_auth` remains
-documentation-only.
+All contain working code (see [Implemented](#implemented) below). User
+authentication is limited to a portable Ed25519 client attempt; QUIC is
+diagnostic only.
 
 ## Portability layers
 
@@ -21,7 +19,7 @@ documentation-only.
 | Allocation permitted, no OS | `tatami_ssh_keys`, `tatami_ssh_auth`, `tatami_ssh_connection` | Always `no_std` with `alloc`; no `std` feature. `tatami_ssh_keys/ed25519` adds pure-Rust verification, fingerprints, strict SPKI conversion and SSHFP values; `known-hosts` (parser/policy over bytes) and `openssh-key` (private-key decoding from bytes) stay `no_std` and do no I/O. |
 | Portable binding state with optional host integration | `tatami_ssh_tcp`, `tatami_ssh_quic` | Always `no_std` with `alloc`; `std` exposes `io` modules. `tatami_ssh_tcp/kex` is **portable `no_std` crypto** (pure Rust, entropy injected via `rand_core`; `getrandom` only under `std`). |
 | Host-only backend | `tatami_ssh_quic/quinn-backend` | Enables `std`; pulls `quinn-proto`, `rustls`, `ring` (C/assembly), `rcgen`. Never present in default, `tcp`-only or portable builds (`check-workspace.sh` verifies both directions). |
-| Application composition | `tatami_ssh` | Portable `client`/`server` modules (documentation-only scaffolds); `std` exposes `host::{environment,files,process,pty}` (`files`: bounded reads of explicitly named files, owner-only private keys on Unix) and, with `kex` or `quic-diag`, `trust` (pin or `known_hosts` selection); `kex` = `tcp` + portable crypto + `known-hosts`; `quic-diag` = `std` + `quic` + backend + `known-hosts` + `openssh-key`. |
+| Application composition | `tatami_ssh` | Portable `client`/`server` modules (documentation-only scaffolds); `std` exposes `host::{environment,files,process,pty}` (`files`: bounded reads of explicitly named files, owner-only private keys on Unix) and, with `kex` or `quic-diag`, `trust` (pin or `known_hosts` selection); `kex` = `tcp` + portable crypto + `known-hosts` + Ed25519 client authentication; `quic-diag` = `std` + `quic` + backend + `known-hosts` + `openssh-key`. |
 | Command-line application | `tatami_ssh_cli` | Depends on `tatami_ssh` only; each feature forwards to the facade feature of the same name. Portable `json`/`text` modules; `std,tcp` exposes `client::probe`, `server::observe` and the `tatami`/`tatamid` binaries; `kex` (with `std`) adds `client::handshake`; `quic-diag` adds `quic_diag` and `--transport quic` to both binaries (W-35). |
 
 `alloc` provides owned collections without requiring `std`. A final application
@@ -106,7 +104,7 @@ from `tatami_ssh_cli` with the same feature list.
 | `std,tcp` | TCP with `std` | Facade and TCP; `tatami probe`, `tatamid observe` |
 | `std,quic` | QUIC with `std` | Facade and QUIC (no backend) |
 | `std,tcp,quic` | Both with `std` | Facade and both bindings |
-| `kex` (implies `tcp`) | TCP + `tatami_ssh_tcp/kex` + `tatami_ssh_keys/{ed25519,known-hosts}` | None; portable — `check-workspace.sh` checks it on `thumbv7em-none-eabi` (required in CI) and that it pulls no `ssh-key`/`rustls`/`ring` |
+| `kex` (implies `tcp`) | TCP + `tatami_ssh_tcp/kex` + `tatami_ssh_keys/{ed25519,known-hosts}` + `tatami_ssh_auth/ed25519` | None; portable — `check-workspace.sh` checks it on `thumbv7em-none-eabi` (required in CI) and that it pulls no `ssh-key`/`rustls`/`ring` |
 | `std,tcp,kex` | as above with `std` | `tatami handshake` (pin or `--known-hosts`) |
 | `quic-diag` (implies `std,quic`) | QUIC + `tatami_ssh_quic/quinn-backend` + `tatami_ssh_keys/{known-hosts,openssh-key}` | `tatami_ssh_cli::quic_diag` (no binaries without `tcp`) |
 | `std,tcp,quic-diag` | TCP with `std` + QUIC backend | `tatami probe`, `tatami handshake --transport quic`, `tatamid observe [--transport quic]` |
@@ -137,9 +135,12 @@ module's [`ServiceConnection`](tcp-rekey.md#blocking-driver) provides a
 blocking driver for that pair. The caller must drive it even when idle so
 rekeying can progress. Acceptance of `ssh-userauth` is **not login**.
 
-The facade's `client` and `server` composition and `tatami_ssh_auth` are still
-scaffolds. `OpeningEngine` handles channel opening, not data transfer or
-window accounting. QUIC is diagnostic only; it carries no SSH records.
+With `kex` alone, `tatami_ssh::auth::PublicKeyAttempt` can drive a single
+Ed25519 client attempt with an application-supplied signer. The
+[public API test](../crates/tatami_ssh/tests/publickey.rs) uses a scripted
+peer, not a live transport. The facade's `client` and `server` composition
+remain scaffolds. `OpeningEngine` handles channel opening, not data transfer
+or window accounting. QUIC is diagnostic only; it carries no SSH records.
 Diagnostic command wrappers and renderers live in `tatami_ssh_cli`. The
 following [W-50](decisions.md#w-50--library-first-ssh-capabilities-2026-12-20)
 goals do not imply a stable Rust API or a crates.io release.
@@ -239,6 +240,8 @@ conformance.
 | `crates/tatami_ssh_tcp/src/io/listener.rs` | Bounded diagnostic listener: accept loop, worker pool, record channel (`std`) |
 | `crates/tatami_ssh_tcp/tests/` | Loopback fixture-peer tests for the probe adapter and the listener |
 | `crates/tatami_ssh_quic/src/io.rs` | Future optional socket/runtime adapters |
+| `crates/tatami_ssh_wire/src/userauth.rs` | Borrowed public-key request and server reply codecs |
+| `crates/tatami_ssh_auth/src/client.rs` (`ed25519`) | One portable client attempt with external signing (9A) |
 | `crates/tatami_ssh_connection/src/opening.rs` | Channel-opening lifecycle engine |
 | `crates/tatami_ssh_cli/src/client.rs` | `client::probe` (`std,tcp`) and `client::handshake` (`std,tcp,kex`): options, structured reports, text and JSON rendering |
 | `crates/tatami_ssh_cli/src/server.rs` | `server::observe`: listener options, JSON Lines encoder, RFC 3339 time (`std,tcp`) |
@@ -430,7 +433,17 @@ scheme-bound verification check both),
 `HostTrustPolicy::decide(&HostIdentity) -> TrustDecision`. Signature
 validity and trust are separate facts. Unknown algorithms are reported with
 their name. Round 6 added RSA/P-256 host-key verification (below); host
-certificates and user authentication remain unsupported.
+certificates remain unsupported.
+
+**Client authentication (9A).** On a protected, host-verified connection
+with `ssh-userauth` accepted, supply the original session identifier and
+its origin, user name and user key. `poll_output` hands off the unsigned
+query. Only a matching `PK_OK` makes `receive` yield a single-use signing
+request. The driver can process banners, service rekey and enforce deadlines
+while confirmation is pending. `complete_signing` checks the SSH signature
+against the stored input before `poll_output` releases a signed request.
+Only a subsequent `USERAUTH_SUCCESS` authenticates. Rejection and partial
+success end this attempt without choosing another method.
 (Round 5 moved SPKI conversion here and added `known_hosts`; see below.)
 
 **Connection (round 4 fix).** `OpeningEngine::handle_open_confirmation`
@@ -498,7 +511,7 @@ after user authentication, or in the proposed QUIC record layer.
 
 1. **[TCP rekey scheduling](tcp-rekey.md) (7B, implemented):** portable
    scheduling and a blocking driver after client service acceptance.
-   The `EXT_INFO`-before-`USERAUTH_SUCCESS` opportunity still needs userauth.
+   The `EXT_INFO`-before-`USERAUTH_SUCCESS` opportunity still needs live integration.
 2. **QUIC mapping proposal and implementation:** [Round 8A](quic-bootstrap.md)
    proposes client-opened stream 0, length-prefixed identification content
    from `tatami_ssh_wire::ident` and bounded SSH messages. Framing and state
@@ -514,10 +527,10 @@ after user authentication, or in the proposed QUIC record layer.
    search domains, split DNS; explicit DNSSEC/SSHFP policy (an AD bit from an
    arbitrary resolver is not validation); DNS I/O outside the portable core;
    a pure-Rust stub resolver evaluated, none selected.
-4. **First authenticated command:** [Round 9](agent-and-key-policy.md) plans
-   `publickey` userauth in `tatami_ssh_auth`, consuming the transport's session
-   binding (contract §2.2 item 6) and constructing the signature input. A Unix
-   adapter handles the operator's existing agent outside the portable engine.
+4. **First authenticated command:** [Round 9](agent-and-key-policy.md) starts
+   with the portable `publickey` attempt (9A). A Unix adapter for the
+   operator's agent (9B), live TCP composition and acceptance against stock
+   OpenSSH (9C) remain planned.
    The [proposed server session policy](server-session-security.md) defines
    launch and cleanup conditions for a same-account fixture before multi-user
    privilege separation. After login, test one non-PTY `session` channel with
