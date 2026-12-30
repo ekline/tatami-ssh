@@ -53,10 +53,11 @@
 //!      (`glob_ref` DP matcher on lowercased patterns, negation excludes,
 //!      harness HMAC-SHA1 for hashed names).
 //!    - `decide` equals the contract computed over the generated entries:
-//!      an applicable revocation of the offered key wins (first such line),
-//!      else the first applicable plain line listing it trusts, else
-//!      `KeyChanged` (first applicable plain line of the offered key's
-//!      algorithm: an RSA1024 line is `ssh-rsa` and so "changed" for the
+//!      an applicable revocation of the offered key wins (first such line; for
+//!      a `[host]:port` lookup, portless `@revoked` entries matching bare
+//!      `host` also apply), else the first applicable plain line listing it
+//!      trusts, else `KeyChanged` (first applicable plain line of the offered
+//!      key's algorithm: an RSA1024 line is `ssh-rsa` and so "changed" for the
 //!      RSA 2048 key), `NoKeyForAlgorithm`, `CertificateAuthorityOnly`,
 //!      `UnknownHost`.
 //!    - Appending an entry that cannot apply leaves the decision unchanged;
@@ -202,11 +203,16 @@ impl Line {
 }
 
 /// The documented decision order over the harness's own entries.
-fn expected(lines: &[Line], name: &str, offered: usize) -> TrustDecision {
+fn expected(lines: &[Line], lookup: usize, offered: usize) -> TrustDecision {
+    let (host, port, name) = LOOKUPS[lookup];
+    let bare = (port != 22).then(|| host.to_ascii_lowercase());
     let applicable: Vec<(usize, &Line)> = lines
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.applies(name))
+        .filter(|(_, l)| {
+            l.applies(name)
+                || (l.mark == Mark::Revoked && bare.as_deref().is_some_and(|h| l.applies(h)))
+        })
         .map(|(i, l)| (i + 1, l))
         .collect();
     let untrusted = |reason| TrustDecision::Untrusted { reason };
@@ -393,7 +399,7 @@ fuzz_target!(|data: &[u8]| {
     let got = decide(&text, lookup, offered);
     assert_eq!(
         got,
-        expected(&lines, name, offered),
+        expected(&lines, lookup, offered),
         "lookup {name}:\n{text}"
     );
 
