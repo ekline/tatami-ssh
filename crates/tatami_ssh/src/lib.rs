@@ -2,9 +2,10 @@
 //!
 //! `tatami_ssh` is the application-facing library facade. It re-exports the
 //! protocol packages (`keys`, `auth`, `connection` and the optional `tcp`
-//! and `quic` bindings), owns the reusable [`client`] and [`server`] modules
-//! (documentation-only scaffolds today), the host trust selection in `trust`
-//! and (behind `std`) the host adapters in `host`. It does not duplicate
+//! and `quic` bindings), owns the reusable [`client`] composition (`std,kex`
+//! TCP host verification, rekeying and Ed25519 user login) and [`server`]
+//! module (documentation-only scaffold today), the host trust selection in
+//! `trust` and (behind `std`) the host adapters in `host`. It does not duplicate
 //! protocol state machines that belong to lower packages. The command-line
 //! programs (`tatami`, `tatamid`) and their diagnostic modules live in
 //! `tatami_ssh_cli`, which depends on this crate only.
@@ -16,7 +17,7 @@
 //! | `tcp` | Enables the `tatami_ssh_tcp` binding, re-exported as `tcp`. |
 //! | `quic` | Enables the `tatami_ssh_quic` binding, re-exported as `quic`. |
 //! | `std` | Enables `host` and forwards `std` to any enabled binding. |
-//! | `kex` | Enables portable TCP key exchange, the caller-driven Ed25519 `auth::PublicKeyAttempt`, and with `std` the `trust` module and (on Unix) `host::agent`. |
+//! | `kex` | Enables portable TCP key exchange, the caller-driven Ed25519 `auth::PublicKeyAttempt`, and with `std` the `trust` module, `client::tcp`, and (on Unix) `host::agent`. |
 //! | `quic-diag` | Enables the host-only QUIC/TLS diagnostic backend in `tatami_ssh_quic`, and with it `trust` and `host::files::read_private_key`. |
 //! | `rsa`, `ecdsa-p256` | Enable RSA / ECDSA P-256 host keys in `tatami_ssh_keys` (and `tatami_ssh_quic` when present) and the `ring`-backed verification provider `host::signature`. Host-only: imply `std` and `kex`. |
 //! | `openssh-hashed-hosts` | Enables legacy hashed `known_hosts` names in `tatami_ssh_keys`. |

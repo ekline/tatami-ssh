@@ -145,6 +145,37 @@ pub use schedule::{KeyUsage, LifetimeQuota, RekeyPolicy, ScheduleError, Schedule
 use service::Session;
 pub use service::{ServiceError, ServiceStep, ServiceTransport};
 
+pub(super) fn decode_ext_info(
+    payload: &[u8],
+    max_extensions: usize,
+) -> Result<ExtInfoSummary, HandshakeOutcome> {
+    let ext = ExtInfo::decode(payload).map_err(|error| ProtocolViolation::Message {
+        number: msg::EXT_INFO,
+        error,
+    })?;
+    ext.validate(max_extensions)
+        .map_err(ProtocolViolation::ExtInfo)?;
+    let extension_names = ext
+        .extensions()
+        .filter_map(Result::ok)
+        .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    let server_sig_algs = match ext.server_sig_algs() {
+        None => None,
+        Some(Ok(list)) => Some(
+            list.iter()
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .collect(),
+        ),
+        Some(Err(e)) => return Err(ProtocolViolation::ExtInfo(e).into()),
+    };
+    Ok(ExtInfoSummary {
+        received: true,
+        server_sig_algs,
+        extension_names,
+    })
+}
+
 /// Internal result of one processing attempt.
 enum Flow {
     /// State changed; re-evaluate.
@@ -730,41 +761,13 @@ impl ClientHandshake {
     }
 
     fn on_ext_info(&mut self, payload: &[u8]) -> Flow {
-        let ext = match ExtInfo::decode(payload) {
-            Ok(e) => e,
-            Err(error) => {
-                return self.fail(
-                    ProtocolViolation::Message {
-                        number: msg::EXT_INFO,
-                        error,
-                    }
-                    .into(),
-                );
+        match decode_ext_info(payload, self.core.config.max_ext_info_extensions) {
+            Ok(summary) => {
+                self.record.ext_info = Some(summary);
+                Flow::Continue
             }
-        };
-        if let Err(e) = ext.validate(self.core.config.max_ext_info_extensions) {
-            return self.fail(ProtocolViolation::ExtInfo(e).into());
+            Err(o) => self.fail(o),
         }
-        let extension_names = ext
-            .extensions()
-            .filter_map(Result::ok)
-            .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
-            .collect();
-        let server_sig_algs = match ext.server_sig_algs() {
-            None => None,
-            Some(Ok(list)) => Some(
-                list.iter()
-                    .map(|n| String::from_utf8_lossy(n).into_owned())
-                    .collect(),
-            ),
-            Some(Err(e)) => return self.fail(ProtocolViolation::ExtInfo(e).into()),
-        };
-        self.record.ext_info = Some(ExtInfoSummary {
-            received: true,
-            server_sig_algs,
-            extension_names,
-        });
-        Flow::Continue
     }
 
     fn on_service_accept(&mut self, payload: &[u8]) -> Flow {

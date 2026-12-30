@@ -215,9 +215,24 @@ impl ScheduledTransport {
     pub fn host_identity(&self) -> HostIdentity<'_> {
         self.inner.host_identity()
     }
-    /// Original extension information.
+    /// Latest extension information observed on this connection.
     pub fn ext_info(&self) -> &ExtInfoSummary {
         self.inner.ext_info()
+    }
+    /// Permits one pre-`USERAUTH_SUCCESS` `EXT_INFO` while awaiting a signed
+    /// authentication reply (RFC 8308 §2.4).
+    pub fn allow_late_ext_info(&mut self) -> Result<(), ScheduleError> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let result = self
+            .inner
+            .allow_late_ext_info()
+            .map_err(ScheduleError::from);
+        if let Err(error) = &result {
+            self.failure = Some(error.clone());
+        }
+        result
     }
     /// Accepted service name.
     pub fn service(&self) -> &[u8] {

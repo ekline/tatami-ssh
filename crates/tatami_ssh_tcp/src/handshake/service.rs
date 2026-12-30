@@ -6,10 +6,11 @@ use core::fmt;
 
 use rand_core::CryptoRngCore;
 use tatami_ssh_keys::trust::HostIdentity;
-use tatami_ssh_wire::msg;
 use tatami_ssh_wire::transport::{
     Debug as DebugMsg, Disconnect, Ignore, Unimplemented, disconnect_reason,
 };
+use tatami_ssh_wire::userauth::Success;
+use tatami_ssh_wire::{algorithms, msg};
 
 use super::engine::Core;
 use super::outcome::{HandshakeOutcome, Phase, ProtocolViolation};
@@ -95,7 +96,19 @@ pub struct ServiceTransport {
     pub(super) core: Core,
     session: Session,
     requested: bool,
+    late_ext: LateExtInfo,
     failure: Option<ServiceError>,
+}
+
+/// Second RFC 8308 §2.4 `EXT_INFO` opportunity: at most one `EXT_INFO`
+/// immediately before `SSH_MSG_USERAUTH_SUCCESS`, opened only while awaiting
+/// the reply to a signed authentication request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LateExtInfo {
+    Closed,
+    Armed,
+    MustPrecedeSuccess(ExtInfoSummary),
+    Done,
 }
 
 /// What the initial exchange fixed for the lifetime of the connection. The
@@ -131,6 +144,7 @@ impl ServiceTransport {
             core,
             session,
             requested: false,
+            late_ext: LateExtInfo::Closed,
             failure: None,
         }
     }
@@ -145,9 +159,33 @@ impl ServiceTransport {
         self.session.identity.as_identity()
     }
 
-    /// Initial extension information, including any `server-sig-algs` list.
+    /// Latest extension information observed on this connection (either before
+    /// `SERVICE_ACCEPT`, or replaced by a pre-`USERAUTH_SUCCESS` `EXT_INFO`).
     pub fn ext_info(&self) -> &ExtInfoSummary {
         &self.session.ext_info
+    }
+
+    /// Permits one late `SSH_MSG_EXT_INFO` immediately preceding
+    /// `SSH_MSG_USERAUTH_SUCCESS` (RFC 8308 §2.4) while awaiting a signed
+    /// `ssh-userauth` reply. A rekey alone never opens this window, and once
+    /// `USERAUTH_SUCCESS` is observed it cannot be reopened.
+    pub fn allow_late_ext_info(&mut self) -> Result<(), ServiceError> {
+        self.live(|s| {
+            if s.core.config.service != algorithms::SSH_USERAUTH
+                || matches!(
+                    s.late_ext,
+                    LateExtInfo::MustPrecedeSuccess(_) | LateExtInfo::Done
+                )
+            {
+                return Err(HandshakeOutcome::UnexpectedMessage {
+                    number: msg::EXT_INFO,
+                    phase: s.core.phase,
+                }
+                .into());
+            }
+            s.late_ext = LateExtInfo::Armed;
+            Ok(())
+        })
     }
 
     /// Exact service name accepted by the peer.
@@ -282,6 +320,34 @@ impl ServiceTransport {
         }
         let malformed =
             |error| HandshakeOutcome::from(ProtocolViolation::Message { number, error });
+        if matches!(self.late_ext, LateExtInfo::MustPrecedeSuccess(_)) {
+            return match number {
+                msg::DISCONNECT => {
+                    let d = Disconnect::decode(&p).map_err(malformed)?;
+                    Err(HandshakeOutcome::ServerDisconnected {
+                        reason_code: d.reason_code,
+                        description: d.description.to_vec(),
+                    }
+                    .into())
+                }
+                msg::USERAUTH_SUCCESS
+                    if matches!(core.phase, Phase::Established | Phase::ServerKexInit) =>
+                {
+                    Success::decode(&p).map_err(malformed)?;
+                    if let LateExtInfo::MustPrecedeSuccess(summary) =
+                        core::mem::replace(&mut self.late_ext, LateExtInfo::Done)
+                    {
+                        self.session.ext_info = summary;
+                    }
+                    Ok(Some(ServiceStep::Payload(p)))
+                }
+                _ => Err(HandshakeOutcome::UnexpectedMessage {
+                    number,
+                    phase: core.phase,
+                }
+                .into()),
+            };
+        }
         match number {
             // The initial strict-KEX message restrictions do not apply here.
             msg::IGNORE => {
@@ -301,9 +367,23 @@ impl ServiceTransport {
                 }
                 .into());
             }
+            msg::EXT_INFO
+                if self.late_ext == LateExtInfo::Armed
+                    && matches!(core.phase, Phase::Established | Phase::ServerKexInit) =>
+            {
+                let summary = super::decode_ext_info(&p, core.config.max_ext_info_extensions)?;
+                self.late_ext = LateExtInfo::MustPrecedeSuccess(summary);
+            }
             // Before the peer proposal, messages sent before it saw our
             // KEXINIT may still arrive. Deliver one at a time, never queue.
             50..=255 if matches!(core.phase, Phase::Established | Phase::ServerKexInit) => {
+                if self.late_ext == LateExtInfo::Armed {
+                    self.late_ext = match number {
+                        msg::USERAUTH_BANNER => LateExtInfo::Armed,
+                        msg::USERAUTH_SUCCESS => LateExtInfo::Done,
+                        _ => LateExtInfo::Closed,
+                    };
+                }
                 return Ok(Some(ServiceStep::Payload(p)));
             }
             msg::KEXINIT if matches!(core.phase, Phase::Established | Phase::ServerKexInit) => {

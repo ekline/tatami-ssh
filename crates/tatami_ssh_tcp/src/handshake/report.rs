@@ -78,7 +78,8 @@ pub struct HostKeySummary {
 /// What the server's `EXT_INFO` said.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtInfoSummary {
-    /// An `EXT_INFO` was received as the first protected packet.
+    /// An `EXT_INFO` was received (as the first protected packet or immediately
+    /// before `SSH_MSG_USERAUTH_SUCCESS`).
     pub received: bool,
     /// The `server-sig-algs` name-list, if present.
     pub server_sig_algs: Option<Vec<String>>,

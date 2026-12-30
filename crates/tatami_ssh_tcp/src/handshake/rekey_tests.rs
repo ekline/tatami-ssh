@@ -563,6 +563,112 @@ fn strict_reset_does_not_replenish_the_send_budget_or_reopen_extensions() {
 }
 
 #[test]
+fn late_ext_info_requires_armed_signed_reply_and_immediate_success() {
+    fn custom_ext_info(algs: &[u8], extra_name: &[u8]) -> Vec<u8> {
+        let mut p = alloc::vec![msg::EXT_INFO, 0, 0, 0, 2];
+        p.extend(tatami_ssh_wire::algorithms::SSH_ED25519.len().to_be_bytes());
+        p.truncate(5);
+        for (name, val) in [(b"server-sig-algs".as_slice(), algs), (extra_name, b"0")] {
+            p.extend(u32::try_from(name.len()).unwrap().to_be_bytes());
+            p.extend_from_slice(name);
+            p.extend(u32::try_from(val.len()).unwrap().to_be_bytes());
+            p.extend_from_slice(val);
+        }
+        p
+    }
+
+    let late = custom_ext_info(b"ssh-ed25519,rsa-sha2-512", b"ping@openssh.com");
+
+    // 1. Neither, early-only, late-only, and both (late replaces early).
+    for (early, send_late) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut live = Live::new(if early { strict() } else { plain() }, 64);
+        assert_eq!(live.client.ext_info().received, early);
+        live.client.allow_late_ext_info().unwrap();
+        // A banner before late EXT_INFO keeps the opportunity armed.
+        live.feed(b"\x35\0\0\0\x02hi\0\0\0\0");
+        live.payload(b"\x35\0\0\0\x02hi\0\0\0\0");
+        if send_late {
+            live.feed(&late);
+        }
+        live.feed(&[msg::USERAUTH_SUCCESS]);
+        live.payload(&[msg::USERAUTH_SUCCESS]);
+        match (early, send_late) {
+            (false, false) => assert!(!live.client.ext_info().received),
+            (true, false) => {
+                assert!(live.client.ext_info().received);
+                assert_eq!(
+                    live.client.ext_info().server_sig_algs.as_deref(),
+                    Some(&[String::from("ssh-ed25519")][..])
+                );
+            }
+            (_, true) => {
+                assert!(live.client.ext_info().received);
+                assert_eq!(
+                    live.client.ext_info().server_sig_algs.as_deref(),
+                    Some(&[String::from("ssh-ed25519"), String::from("rsa-sha2-512")][..])
+                );
+                assert_eq!(
+                    live.client.ext_info().extension_names,
+                    [
+                        String::from("server-sig-algs"),
+                        String::from("ping@openssh.com")
+                    ]
+                );
+            }
+        }
+        // Once success has arrived, late EXT_INFO cannot be reopened.
+        assert!(live.client.allow_late_ext_info().is_err());
+    }
+
+    // 2. Duplicate late EXT_INFO, or late EXT_INFO followed by banner, failure,
+    // IGNORE, or KEXINIT instead of USERAUTH_SUCCESS, is rejected.
+    for follower in [
+        late.as_slice(),
+        b"\x33\0\0\0\0\0".as_slice(),
+        b"\x35\0\0\0\0\0\0\0\0".as_slice(),
+        b"\x02\0\0\0\0".as_slice(),
+        plain().i_s.as_slice(),
+    ] {
+        let mut live = Live::new(strict(), 64);
+        live.client.allow_late_ext_info().unwrap();
+        live.feed(&late);
+        live.feed(follower);
+        assert!(matches!(
+            live.failed(),
+            ServiceError::Transport(HandshakeOutcome::UnexpectedMessage { .. })
+        ));
+    }
+
+    // 3. USERAUTH_FAILURE disarms the late EXT_INFO window, and malformed late
+    // EXT_INFO fails validation.
+    let mut after_failure = Live::new(plain(), 64);
+    after_failure.client.allow_late_ext_info().unwrap();
+    after_failure.feed(b"\x33\0\0\0\0\0");
+    after_failure.payload(b"\x33\0\0\0\0\0");
+    after_failure.feed(&late);
+    assert!(matches!(
+        after_failure.failed(),
+        ServiceError::Transport(HandshakeOutcome::UnexpectedMessage {
+            number: msg::EXT_INFO,
+            ..
+        })
+    ));
+
+    let mut malformed = Live::new(plain(), 64);
+    malformed.client.allow_late_ext_info().unwrap();
+    malformed.feed(&[msg::EXT_INFO, 0, 0]);
+    assert!(matches!(
+        malformed.failed(),
+        ServiceError::Transport(HandshakeOutcome::ProtocolError(
+            ProtocolViolation::Message {
+                number: msg::EXT_INFO,
+                ..
+            }
+        ))
+    ));
+}
+
+#[test]
 fn packet_caps_cover_internal_writes_and_survive_strict_resets() {
     for outbound in [false, true] {
         let mut live = Live::new(strict(), 5);

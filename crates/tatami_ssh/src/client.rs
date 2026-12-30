@@ -1,5 +1,25 @@
 //! Reusable SSH client composition.
 //!
-//! Live transport and user authentication composition is not implemented.
-//! With `kex`, drive a single Ed25519 attempt via `crate::auth::PublicKeyAttempt`.
-//! The diagnostic TCP probe and handshake live in `tatami_ssh_cli`.
+//! With `std` and `kex`, `tcp` composes verified TCP service establishment,
+//! automatic rekeying (`ServiceConnection`), and one caller-driven Ed25519
+//! `publickey` authentication attempt (`crate::auth::PublicKeyAttempt`),
+//! returning a live `AuthenticatedTcpClient` on `SSH_MSG_USERAUTH_SUCCESS`.
+//! On Unix, `tcp::select_agent_identity` helps match an expected public key
+//! from `crate::host::agent::UnixAgent::list_identities`.
+//!
+//! In portable `kex`-only builds (no `std`), drive
+//! `crate::tcp::handshake::ClientHandshake` and `crate::auth::PublicKeyAttempt`
+//! directly from your own I/O and monotonic clock loop. The diagnostic TCP
+//! probe and handshake commands remain in `tatami_ssh_cli`.
+
+#[cfg(all(feature = "std", feature = "kex"))]
+pub mod tcp;
+
+#[cfg(all(feature = "std", feature = "kex"))]
+pub use tcp::{
+    AuthenticatedTcpClient, EstablishError, LoginError, LoginProgress, TcpClientConfig,
+    TcpPublicKeyLogin, TcpSession,
+};
+
+#[cfg(all(unix, feature = "std", feature = "kex"))]
+pub use tcp::{IdentitySelectError, select_agent_identity};

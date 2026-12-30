@@ -313,6 +313,16 @@ impl std::fmt::Debug for ServiceEvent {
     }
 }
 
+/// Result of driving a [`ServiceConnection`] up to a nonterminal poll wake-up.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DriveOutcome {
+    /// A delivered upper-layer payload or completed rekey.
+    Event(ServiceEvent),
+    /// Buffered traffic was drained and `poll_until` elapsed without a new
+    /// event; the connection remains live.
+    Idle,
+}
+
 /// Blocking service driver failures. Only [`Self::Busy`] is recoverable.
 #[derive(Debug)]
 pub enum ServiceIoError {
@@ -421,6 +431,14 @@ impl ServiceConnection {
         operate(&mut self.live, Live::request_rekey)
     }
 
+    /// Permits one pre-`USERAUTH_SUCCESS` `EXT_INFO` while awaiting a signed
+    /// authentication reply (RFC 8308 §2.4).
+    pub fn allow_late_ext_info(&mut self) -> Result<(), ServiceIoError> {
+        operate(&mut self.live, |live| {
+            Ok(live.transport.allow_late_ext_info()?)
+        })
+    }
+
     /// Seal and fully write one service payload (including message number)
     /// by `deadline`. Never reads. On [`ServiceIoError::Busy`] retain the
     /// unchanged payload and handle all events through [`ServiceEvent::Rekeyed`]
@@ -434,6 +452,33 @@ impl ServiceConnection {
     /// a whole operation, including delivery of in-flight messages.
     pub fn drive(&mut self, deadline: Instant) -> Result<ServiceEvent, ServiceIoError> {
         operate(&mut self.live, |live| live.drive(deadline, &mut OsEntropy))
+    }
+
+    /// Process buffered input, rekey writes and timers until an event, the
+    /// nonterminal `poll_until` wake-up, or the terminal `deadline`.
+    ///
+    /// Buffered packets are drained and any sealed packet write is finished
+    /// (bounded by `deadline`) before returning [`DriveOutcome::Idle`]. Only
+    /// waiting for fresh socket input yields `Idle` at `poll_until`, leaving
+    /// the connection healthy so the caller can check a pending signer or
+    /// cancellation token. Reaching `deadline` remains terminal.
+    pub fn drive_until(
+        &mut self,
+        poll_until: Instant,
+        deadline: Instant,
+    ) -> Result<DriveOutcome, ServiceIoError> {
+        operate(&mut self.live, |live| {
+            live.drive_until(poll_until, deadline, &mut OsEntropy)
+        })
+    }
+
+    /// Consume the connection, seal and write a final protected `DISCONNECT`
+    /// (`BY_APPLICATION`) by `deadline`, and shut down the socket.
+    pub fn disconnect(mut self, deadline: Instant) -> Result<(), ServiceIoError> {
+        let live = self.live.take().ok_or(ServiceIoError::Closed)?;
+        let conn = live.disconnect(deadline)?;
+        let _ = conn.shutdown(std::net::Shutdown::Both);
+        Ok(())
     }
 }
 
@@ -526,11 +571,37 @@ impl<C: Conn, K: Clock> Live<C, K> {
         }
     }
 
+    fn disconnect(mut self, deadline: Instant) -> Result<C, ServiceIoError> {
+        let now = self.now(deadline)?;
+        let bytes = self.transport.disconnect(now)?;
+        write_all_by(&mut self.conn, &self.clock, &bytes, deadline).map_err(|e| {
+            if is_timeout(&e) {
+                ServiceIoError::TimedOut
+            } else {
+                ServiceIoError::Io(e)
+            }
+        })?;
+        let _ = self.conn.flush();
+        Ok(self.conn)
+    }
+
     fn drive(
         &mut self,
         deadline: Instant,
         rng: &mut dyn CryptoRngCore,
     ) -> Result<ServiceEvent, ServiceIoError> {
+        match self.drive_until(deadline, deadline, rng)? {
+            DriveOutcome::Event(ev) => Ok(ev),
+            DriveOutcome::Idle => Err(ServiceIoError::TimedOut),
+        }
+    }
+
+    fn drive_until(
+        &mut self,
+        poll_until: Instant,
+        deadline: Instant,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<DriveOutcome, ServiceIoError> {
         let mut buf = [0; 8192];
         loop {
             let now = self.now(deadline)?;
@@ -549,14 +620,32 @@ impl<C: Conn, K: Clock> Live<C, K> {
             let Some(action) = action else { continue };
             match action {
                 ServiceStep::Write(bytes) => self.write(&bytes, deadline)?,
-                ServiceStep::Payload(bytes) => return Ok(ServiceEvent::Payload(bytes)),
-                ServiceStep::Rekeyed => return Ok(ServiceEvent::Rekeyed),
+                ServiceStep::Payload(bytes) => {
+                    return Ok(DriveOutcome::Event(ServiceEvent::Payload(bytes)));
+                }
+                ServiceStep::Rekeyed => return Ok(DriveOutcome::Event(ServiceEvent::Rekeyed)),
                 // The post-step tick may have just queued a local proposal.
                 ServiceStep::NeedInput if completion.is_none() && self.transport.is_rekeying() => {
                     continue;
                 }
                 ServiceStep::NeedInput => {
-                    let Some(timeout) = self.timeout(deadline)? else {
+                    let now_inst = self.clock.now();
+                    if now_inst >= deadline {
+                        return Err(ServiceIoError::TimedOut);
+                    }
+                    let now_elapsed = elapsed(self.started, now_inst)?;
+                    if now_elapsed >= self.transport.next_wakeup() {
+                        continue;
+                    }
+                    if now_inst >= poll_until {
+                        return Ok(DriveOutcome::Idle);
+                    }
+                    let wake_elapsed = elapsed(self.started, deadline.min(poll_until))?
+                        .min(self.transport.next_wakeup());
+                    let Some(timeout) = wake_elapsed
+                        .checked_sub(now_elapsed)
+                        .filter(|d| !d.is_zero())
+                    else {
                         continue;
                     };
                     self.conn.set_read_timeout(Some(timeout))?;
@@ -1529,5 +1618,58 @@ mod tests {
             ..HandshakeIo::default()
         };
         assert!(io.connect("127.0.0.1", 1).is_err());
+    }
+
+    #[test]
+    fn drive_until_wakes_nonterminally_honors_earlier_rekey_and_drains_buffered_packets() {
+        let mut sealer = Sealer::new(&strict().key_d, &strict().iv_b);
+        let _ = sealer.seal(&ext_info_payload());
+        let _ = sealer.seal(&service_accept_payload(b"ssh-userauth"));
+        let first = sealer.seal(&[53, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let second = sealer.seal(&[52]);
+        let mut combined = first;
+        combined.extend_from_slice(&second);
+
+        // 1. Two coalesced packets are drained before yielding Idle, even when
+        // `poll_until` is already in the past.
+        let (mut live, _) = scheduled(&combined, std::vec![], std::vec![]);
+        let hard = live.started + ms(100);
+        let past = live.started;
+        assert_eq!(
+            live.drive_until(past, hard, &mut client_rng()).unwrap(),
+            DriveOutcome::Event(ServiceEvent::Payload(std::vec![53, 0, 0, 0, 0, 0, 0, 0, 0]))
+        );
+        assert_eq!(
+            live.drive_until(past, hard, &mut client_rng()).unwrap(),
+            DriveOutcome::Event(ServiceEvent::Payload(std::vec![52]))
+        );
+        assert_eq!(
+            live.drive_until(past, hard, &mut client_rng()).unwrap(),
+            DriveOutcome::Idle
+        );
+
+        // 2. Nonterminal wake-up at 5ms keeps connection alive; advancing past
+        // 10ms honors the earlier age-rekey wake-up, sends KEXINIT at 10ms,
+        // wakes nonterminally at 12ms, and expires at 16ms.
+        let (mut live, mut opener) = scheduled(&[], std::vec![], std::vec![]);
+        assert_eq!(
+            live.drive_until(live.started + ms(5), hard, &mut client_rng())
+                .unwrap(),
+            DriveOutcome::Idle
+        );
+        assert_eq!(live.clock.elapsed(), ms(5));
+        assert!(live.conn.written.is_empty());
+
+        assert_eq!(
+            live.drive_until(live.started + ms(12), hard, &mut client_rng())
+                .unwrap(),
+            DriveOutcome::Idle
+        );
+        assert_eq!(live.clock.elapsed(), ms(12));
+        let (proposal, n) = opener.open(&live.conn.written);
+        assert_eq!(proposal[0], 20);
+        assert_eq!(n, live.conn.written.len());
+
+        expect_expiry(&mut live, ms(16));
     }
 }

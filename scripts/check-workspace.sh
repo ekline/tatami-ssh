@@ -169,7 +169,7 @@ fi
 
 # Facade feature matrix from docs/architecture.md, for the library facade
 # and for the command-line crate that mirrors its feature names.
-for features in "" std tcp quic tcp,quic std,tcp std,quic std,tcp,quic kex std,tcp,kex quic-diag quic-diag,tcp std,tcp,kex,quic-diag \
+for features in "" std tcp quic tcp,quic std,tcp std,quic std,tcp,quic kex std,kex std,tcp,kex quic-diag quic-diag,tcp std,tcp,kex,quic-diag \
     openssh-hashed-hosts kex,openssh-hashed-hosts std,tcp,kex,quic-diag,openssh-hashed-hosts \
     rsa ecdsa-p256 rsa,ecdsa-p256 std,tcp,kex,rsa std,tcp,kex,quic-diag,rsa,ecdsa-p256 quic-diag,rsa; do
     for crate in tatami_ssh tatami_ssh_cli; do
@@ -211,6 +211,7 @@ step cargo test --workspace --all-features
 # error (unit tests, facade trust and, in tatami_ssh_cli, the OpenSSH
 # identity tests).
 step cargo test -p tatami_ssh_keys --no-default-features --features known-hosts,openssh-key
+step cargo test -p tatami_ssh --no-default-features --features std,kex
 step cargo test -p tatami_ssh --no-default-features --features std,tcp,kex,quic-diag
 step cargo test -p tatami_ssh_cli --no-default-features --features std,tcp,kex,quic-diag
 # The programs as built by default.

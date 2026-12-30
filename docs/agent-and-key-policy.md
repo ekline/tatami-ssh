@@ -1,10 +1,10 @@
 # SSH agents and key policy
 
-Round 9 aims to let an operator sign in using an existing SSH agent. The portable client attempt (9A) and Unix agent adapter (9B) are implemented; live TCP login and stock OpenSSH acceptance (9C) remain planned. Tatami does not need to run an agent, forward its socket or read the user's private key to do that.
+Round 9 lets an embedding Rust application sign in over TCP using an existing Unix SSH agent. The portable client attempt (9A), Unix agent adapter (9B), and live TCP Ed25519 login composition and stock OpenSSH acceptance test (9C) are implemented; CLI login flags, QUIC userauth, and composite post-quantum signatures (9D) remain planned. Tatami does not need to run an agent, forward its socket or read the user's private key to authenticate.
 
-## Today: host trust, not user login
+## Today: library TCP login, diagnostic CLI
 
-The TCP client can reach `ssh-userauth` service acceptance, not login. The QUIC diagnostic verifies a server identity but carries no SSH records. See [workspace decisions](decisions.md) W-33 and W-36–W-43 and the [shared identity examples](../README.md#one-host-identity-across-tcp-and-quic).
+Library callers using `tatami_ssh::client` (`std,kex`) can verify the server, reach `ssh-userauth` service acceptance, authenticate one Ed25519 user identity via an external signer or `tatami_ssh::host::agent::UnixAgent`, and receive back the live `AuthenticatedTcpClient` (`ServiceConnection`) for future channel work. The `tatami handshake` CLI remains diagnostic-only and disconnects at `ssh-userauth` service acceptance. The QUIC diagnostic verifies a server identity but carries no SSH records. See [workspace decisions](decisions.md) W-33, W-36–W-43 and W-50, and the [shared identity examples](../README.md#one-host-identity-across-tcp-and-quic).
 
 TCP/22 and UDP/22 use the same OpenSSH lookup name. Operators can already select separate explicit `--known-hosts` files or fingerprint pins for each transport. Listing two matching keys in one file permits either key on either transport; it does **not** enforce separation.
 
@@ -26,11 +26,16 @@ An [embedding application](architecture.md#embedding-tatami) can complete, decli
 
 For later RSA support, request SHA-2 explicitly using the corresponding signature flags; never default to SHA-1. Private keys stay in the agent. Ordinary signing does not establish support for [OpenSSH destination restrictions](https://www.openssh.org/agent-restrict.html). Round 8B must [review the QUIC host proof](quic-bootstrap.md#agent-compatibility-question) separately. Never relax restrictions to obtain a signature.
 
-### 9C — Acceptance test
+### 9C — Live TCP composition and acceptance test
 
-Start a disposable stock OpenSSH `ssh-agent` and test `sshd`. Authorize a test Ed25519 public key and use stock `ssh-add` to load its passphrase-protected private key. Make the private-key file unreadable to the Tatami client before connecting. With only the local agent available for user signing, require successful TCP public-key authentication, not merely an identity listing, signature or service acceptance. No forwarding is needed.
+`tatami_ssh::client::tcp` (`std,kex`) composes `establish_service`, `ServiceConnection` (automatic rekeying, nonterminal `drive_until` wake-ups, and the second RFC 8308 §2.4 `EXT_INFO` opportunity immediately before `SSH_MSG_USERAUTH_SUCCESS`), and `PublicKeyAttempt`:
 
-Exercise a missing socket, an empty agent, a rejected signing request and a malformed response (use a controlled test peer for malformed input). Report each failure explicitly without bypassing restrictions. Repeat the login and failure cases between Tatami peers when QUIC userauth exists.
+1. `TcpSession::connect` (or `establish`) captures a monotonic start timestamp before `establish_service`, checks the caller's `HostTrustPolicy`, requires `ssh-userauth` acceptance, and schedules rekeying. Host rejection fails before any user key is offered or any signer is contacted.
+2. On Unix, the caller connects `UnixAgent::connect(&AgentSource::SocketPath(...))`, calls `list_identities`, and picks the expected key with `select_agent_identity`.
+3. `TcpSession::begin_publickey` extracts the connection's original session ID directly from `ServiceConnection::transport()` and returns `TcpPublicKeyLogin`.
+4. `TcpPublicKeyLogin::step(poll_until)` sends the unsigned query (retrying identical bytes across `Busy`/`Rekeyed` without accepting premature replies), services banners and rekeys while a worker awaits `UnixAgent::sign`, verifies the signature in `complete_signing`, arms one optional pre-`USERAUTH_SUCCESS` `EXT_INFO`, and yields `LoginProgress::Authenticated(AuthenticatedTcpClient)` preserving the live socket and any already-buffered post-success packets.
+
+**Evidence (`crates/tatami_ssh/tests/openssh_agent_login.rs`).** Starts a disposable foreground stock `ssh-agent` and isolated loopback `sshd` (`AuthenticationMethods=publickey`, `MaxSessions=0`, `DisableForwarding=yes`, `PermitRootLogin=no`, validated with `sshd -T`). Loads a passphrase-protected Ed25519 user key via stock `ssh-add` and `SSH_ASKPASS_REQUIRE=force`, deletes both the private key and askpass helper, asserts `NotFound` before connecting, authenticates with one agent signature, corroborates `Accepted publickey` and the user key's `SHA256:` fingerprint in `sshd`'s log, and sends a clean protected `DISCONNECT`. Negative tests cover a wrong host pin (zero signer calls), missing socket, empty agent, unselected identity, unauthorized user key (rejected at query with zero sign requests), `SSH_AGENT_FAILURE` (type 5), malformed agent replies (stream discarded), and invalid signatures. Repeating these cases over QUIC awaits QUIC userauth.
 
 ### 9D — Post-quantum signatures
 

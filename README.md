@@ -96,17 +96,22 @@ show a peer advertising `zlib`; reporting is not negotiation
 ([W-44](docs/decisions.md#w-44--no-ssh-transport-compression-2026-11-20)).
 
 With `kex`, Rust applications can drive one Ed25519 `publickey` attempt via
-`tatami_ssh::auth::PublicKeyAttempt` and a caller-supplied signer; with
-`std,kex` on Unix, `tatami_ssh::host::agent` adds an explicit blocking client
-for an existing Unix SSH agent (identity listing and Ed25519 signing over a
-Unix socket, with explicit discovery and per-exchange deadlines). The
-[scripted exchange](crates/tatami_ssh/tests/publickey.rs) exercises both the
-portable engine and the Unix agent adapter against controlled local peers. The
-live TCP diagnostic (`tatami handshake`) still stops at service acceptance.
-See the [architecture guide](docs/architecture.md#embedding-tatami) for the
-boundary between the engine and the transport driver.
+`tatami_ssh::auth::PublicKeyAttempt` and a caller-supplied signer. With
+`std,kex`, `tatami_ssh::client` composes verified TCP service establishment,
+automatic rekeying, the second RFC 8308 §2.4 `EXT_INFO` opportunity, and one
+live Ed25519 `publickey` login returning a live `AuthenticatedTcpClient`; on
+Unix, `tatami_ssh::host::agent` pairs with it to sign through an existing SSH
+agent without reading the user's private key. The
+[scripted exchange](crates/tatami_ssh/tests/publickey.rs) tests the portable
+engine and Unix agent codec, while the
+[OpenSSH agent login test](crates/tatami_ssh/tests/openssh_agent_login.rs)
+proves live TCP login against disposable stock `sshd`, `ssh-agent` and
+`ssh-add` after deleting the user private key. The CLI (`tatami handshake`)
+remains diagnostic-only and still stops at service acceptance. See the
+[architecture guide](docs/architecture.md#embedding-tatami) for the public call
+sequence and library boundaries.
 
-Not implemented: live user login, CLI agent flags, a TCP SSH server handshake,
+Not implemented: CLI login flags, RSA/ECDSA/composite user authentication, a TCP SSH server handshake,
 writing or enrolling `known_hosts` (or reading `~/.ssh` implicitly),
 `@cert-authority` and host certificates, encrypted host keys, any SSH cipher
 other than `aes128-gcm@openssh.com`, live channels and data flow (only the
