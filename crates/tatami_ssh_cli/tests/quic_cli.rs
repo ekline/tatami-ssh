@@ -527,3 +527,56 @@ fn text_report_reuses_identity_and_finite_run_exits_0() {
     let (status, _, _) = second.finish();
     assert_eq!(status, 0);
 }
+
+#[test]
+fn bad_root_cert_is_rejected_before_opening_a_network_connection() {
+    let dir = temp_dir("bad-root");
+    std::fs::create_dir_all(&dir).unwrap();
+    let malformed = dir.join("malformed.pem");
+    let oversize = dir.join("oversize.pem");
+    std::fs::write(&malformed, b"not a pem certificate").unwrap();
+    std::fs::write(&oversize, vec![b'A'; 1024 * 1024 + 1]).unwrap();
+
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_nonblocking(true).unwrap();
+    let port = sock.local_addr().unwrap().port().to_string();
+
+    for (path, expected) in [
+        (&malformed, "CERTIFICATE PEM block"),
+        (&dir, "not a regular file"),
+        (&oversize, "larger than"),
+    ] {
+        let o = Command::new(CLIENT)
+            .args([
+                "handshake",
+                "127.0.0.1",
+                "--transport",
+                "quic",
+                "--port",
+                &port,
+                "--alpn",
+                ALPN,
+                "--root-cert",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "expected usage error for {path:?}"
+        );
+        assert!(o.stdout.is_empty(), "no report should be written");
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(stderr.contains("--root-cert"), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("EXPERIMENTAL QUIC"), "{stderr}");
+        let mut buf = [0u8; 64];
+        assert!(
+            matches!(sock.recv_from(&mut buf), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "client sent network traffic despite invalid --root-cert {path:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

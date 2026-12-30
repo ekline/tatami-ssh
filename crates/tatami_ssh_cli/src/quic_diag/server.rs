@@ -49,9 +49,11 @@ pub struct Options {
     /// Directory holding `cert.pem` and `key.pem` (X.509 test identity).
     /// Ignored when [`Options::host_key`] is set.
     pub identity_dir: PathBuf,
-    /// An OpenSSH Ed25519 host private key file (unencrypted
-    /// `openssh-key-v1`), presented as an RFC 7250 raw public key. When
-    /// set, no certificate is loaded or generated.
+    /// An OpenSSH host private key file (unencrypted `openssh-key-v1`:
+    /// Ed25519, plus RSA or ECDSA P-256 when the `rsa` or `ecdsa-p256`
+    /// features are enabled), presented as an RFC 7250 raw public key. When
+    /// set, no certificate is loaded or generated; generated test identities
+    /// remain Ed25519.
     pub host_key: Option<PathBuf>,
     /// Generate an identity if the directory has none. Never implicit.
     pub generate_identity: bool,

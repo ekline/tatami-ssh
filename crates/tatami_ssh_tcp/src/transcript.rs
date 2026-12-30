@@ -221,7 +221,7 @@ impl ExchangeHash {
 
 impl fmt::Debug for ExchangeHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ExchangeHash({})", Hex(&self.0))
+        write!(f, "ExchangeHash([{} bytes])", self.0.len())
     }
 }
 
@@ -247,7 +247,7 @@ impl SessionId {
 
 impl fmt::Debug for SessionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SessionId({})", Hex(&self.0))
+        write!(f, "SessionId([{} bytes])", self.0.len())
     }
 }
 
@@ -762,13 +762,12 @@ mod tests {
         let k = alice().agree(&BOB_PUBLIC).unwrap();
         let h = exchange_hash(&inputs(&i_c, &i_s, &k_s), &k);
         assert_eq!(h.as_bytes(), &H);
-        assert_eq!(
-            alloc::format!("{h:?}"),
-            "ExchangeHash(741736c3b77ec31f98c29c505712a95f805ca80ed59e2ca898555e44192d697e)"
-        );
+        assert_eq!(alloc::format!("{h:?}"), "ExchangeHash([32 bytes])");
+        assert_eq!(alloc::format!("{h:#?}"), "ExchangeHash([32 bytes])");
         let sid = SessionId::from_initial_exchange(h);
         assert_eq!(sid.as_bytes(), &H);
-        assert!(alloc::format!("{sid:?}").starts_with("SessionId(741736c3"));
+        assert_eq!(alloc::format!("{sid:?}"), "SessionId([32 bytes])");
+        assert_eq!(alloc::format!("{sid:#?}"), "SessionId([32 bytes])");
     }
 
     #[test]

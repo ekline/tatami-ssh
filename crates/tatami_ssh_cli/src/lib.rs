@@ -35,8 +35,8 @@
 //! client offers the TCP initial-offer probe (`client::probe`) and, when
 //! `kex` is also enabled, the active TCP handshake (`client::handshake`),
 //! which performs key exchange, verifies the host signature against an
-//! operator-supplied `SHA256:` pin and requests `ssh-userauth` but never
-//! authenticates a user. The server offers the TCP diagnostic observer
+//! operator-supplied `SHA256:` pin or an explicit `known_hosts` file, and
+//! requests `ssh-userauth` (service acceptance does not authenticate a user). The server offers the TCP diagnostic observer
 //! (`server::observe`), which performs no key exchange. When `quic-diag` is
 //! also enabled, both binaries accept `--transport quic` for the
 //! experimental QUIC/TLS handshake diagnostic (`quic_diag`); there are no

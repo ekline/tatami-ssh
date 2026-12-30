@@ -15,9 +15,9 @@
 
 mod common;
 
+use common::{Dispatch, DurationPolicy, Transport, UsageError, dispatch_transport, escape_text};
 #[cfg(feature = "quic-diag")]
-use common::parse_alpn;
-use common::{DurationPolicy, Transport, UsageError, select_transport};
+use common::{escape_path, parse_alpn};
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -163,6 +163,21 @@ fn parse_count(name: &str, s: &str) -> Result<u64, UsageError> {
         .ok_or_else(|| UsageError(format!("{name} must be a positive integer, got {s:?}")))
 }
 
+/// Value-taking options for `tatamid observe` across both TCP and QUIC so
+/// pre-dispatch transport/help scanning consumes option values literally even
+/// in reduced-feature builds.
+const OBSERVE_VALUE_OPTIONS: &[&str] = &[
+    "--listen",
+    "--timeout",
+    "--max-concurrent",
+    "--max-connections",
+    "--run-for",
+    "--format",
+    "--alpn",
+    "--identity-dir",
+    "--host-key",
+];
+
 fn parse_args(args: &[String]) -> Result<Command, UsageError> {
     let mut it = args.iter();
     let Some(first) = it.next() else {
@@ -181,9 +196,10 @@ fn parse_args(args: &[String]) -> Result<Command, UsageError> {
             )));
         }
     }
-    match select_transport(it.as_slice())? {
-        Transport::Tcp => parse_tcp_observe(it),
-        Transport::Quic => parse_quic_observe(it),
+    match dispatch_transport(it.as_slice(), OBSERVE_VALUE_OPTIONS)? {
+        Dispatch::Help => Ok(Command::Help),
+        Dispatch::Transport(Transport::Tcp) => parse_tcp_observe(it),
+        Dispatch::Transport(Transport::Quic) => parse_quic_observe(it),
     }
 }
 
@@ -360,7 +376,7 @@ fn observe(options: Options) -> ExitCode {
     let prepared = match prepare(options.clone()) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("{NAME}: {e}");
+            eprintln!("{NAME}: {}", escape_text(&e.to_string()));
             return ExitCode::from(1);
         }
     };
@@ -417,7 +433,7 @@ fn observe(options: Options) -> ExitCode {
             eprintln!(
                 "{NAME}: failed ({}): {}",
                 summary.reason.code(),
-                summary.error.as_deref().unwrap_or("unknown error")
+                escape_text(summary.error.as_deref().unwrap_or("unknown error"))
             );
             ExitCode::from(1)
         }
@@ -425,19 +441,32 @@ fn observe(options: Options) -> ExitCode {
 }
 
 #[cfg(feature = "quic-diag")]
+fn format_generated_identity_banner(dir: &std::path::Path) -> String {
+    format!(
+        "{NAME}: generated a self-signed Ed25519 TEST identity in {}",
+        escape_path(dir)
+    )
+}
+
+#[cfg(feature = "quic-diag")]
+fn format_prepare_error(error: &quic_server::RunError) -> String {
+    format!("{NAME}: {}", escape_text(&error.to_string()))
+}
+
+#[cfg(feature = "quic-diag")]
 fn observe_quic(options: quic_server::Options) -> ExitCode {
     let prepared = match quic_server::prepare(options.clone()) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("{NAME}: {e}");
+            eprintln!("{}", format_prepare_error(&e));
             return ExitCode::from(1);
         }
     };
     let bound = prepared.local_addr();
     if prepared.identity_generated() {
         eprintln!(
-            "{NAME}: generated a self-signed Ed25519 TEST identity in {}",
-            options.identity_dir.display()
+            "{}",
+            format_generated_identity_banner(&options.identity_dir)
         );
     }
     let presented = prepared.presented_identity();
@@ -513,7 +542,7 @@ fn observe_quic(options: quic_server::Options) -> ExitCode {
             eprintln!(
                 "{NAME}: failed ({}): {}",
                 summary.reason.code(),
-                summary.error.as_deref().unwrap_or("unknown error")
+                escape_text(summary.error.as_deref().unwrap_or("unknown error"))
             );
             ExitCode::from(1)
         }
@@ -619,17 +648,57 @@ mod tests {
 
     #[test]
     fn transport_selection() {
-        let t = |a: &[&str]| select_transport(&args(a));
-        assert_eq!(t(&[]).unwrap(), Transport::Tcp);
-        assert_eq!(t(&["--transport", "tcp"]).unwrap(), Transport::Tcp);
-        assert_eq!(t(&["--transport", "quic"]).unwrap(), Transport::Quic);
+        let t = |a: &[&str]| dispatch_transport(&args(a), OBSERVE_VALUE_OPTIONS);
+        assert_eq!(t(&[]).unwrap(), Dispatch::Transport(Transport::Tcp));
+        assert_eq!(
+            t(&["--transport", "tcp"]).unwrap(),
+            Dispatch::Transport(Transport::Tcp)
+        );
+        assert_eq!(
+            t(&["--transport", "quic"]).unwrap(),
+            Dispatch::Transport(Transport::Quic)
+        );
+        assert_eq!(
+            t(&["--transport", "quic", "--transport", "quic"]).unwrap(),
+            Dispatch::Transport(Transport::Quic)
+        );
         assert!(t(&["--transport", "udp"]).is_err());
         assert!(t(&["--transport"]).is_err());
         assert!(t(&["--transport", "tcp", "--transport", "quic"]).is_err());
+        assert_eq!(
+            t(&["--transport", "quic", "--help"]).unwrap(),
+            Dispatch::Help
+        );
+        assert_eq!(t(&["--transport", "quic", "-h"]).unwrap(), Dispatch::Help);
+        // Literal values beginning with `-` are not interpreted as flags.
+        assert_eq!(
+            t(&[
+                "--alpn",
+                "--transport",
+                "--transport",
+                "quic",
+                "--identity-dir",
+                "d"
+            ])
+            .unwrap(),
+            Dispatch::Transport(Transport::Quic)
+        );
+        assert_eq!(
+            t(&["--alpn", "--help"]).unwrap(),
+            Dispatch::Transport(Transport::Tcp)
+        );
 
         assert!(matches!(
             parse_args(&args(&["observe", "--transport", "tcp", "--banner-only"])),
             Ok(Command::Observe(_))
+        ));
+        assert!(matches!(
+            parse_args(&args(&["observe", "--transport", "quic", "--help"])),
+            Ok(Command::Help)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["observe", "--transport", "quic", "-h"])),
+            Ok(Command::Help)
         ));
         // QUIC-only options are not accepted by the TCP observer.
         assert!(parse_args(&args(&["observe", "--alpn", "x"])).is_err());
@@ -774,5 +843,77 @@ mod tests {
         ] {
             assert!(USAGE.contains(word), "help text lacks {word:?}");
         }
+    }
+
+    #[test]
+    fn observe_dispatch_consumes_flag_values_literally() {
+        #[cfg(feature = "quic-diag")]
+        {
+            let Command::QuicObserve(o) = parse_args(&args(&[
+                "observe",
+                "--alpn",
+                "--transport",
+                "--transport",
+                "quic",
+                "--identity-dir",
+                "d",
+            ]))
+            .unwrap() else {
+                panic!("expected QUIC observe");
+            };
+            assert_eq!(o.alpn, vec![b"--transport".to_vec()]);
+        }
+
+        #[cfg(not(feature = "quic-diag"))]
+        {
+            let e = parse_args(&args(&[
+                "observe",
+                "--alpn",
+                "--transport",
+                "--transport",
+                "quic",
+                "--identity-dir",
+                "d",
+            ]))
+            .err()
+            .expect("feature error")
+            .0;
+            assert!(
+                e.contains("requires a build with --features std,tcp,quic-diag"),
+                "{e}"
+            );
+        }
+    }
+
+    #[cfg(feature = "quic-diag")]
+    #[test]
+    fn quic_stderr_diagnostics_escape_once() {
+        let hostile = "a\nb\rc\x1bd\\e";
+        let escaped = "a\\x0ab\\x0dc\\x1bd\\\\e";
+
+        let check = |line: &str| {
+            assert!(
+                !line.contains('\n') && !line.contains('\r') && !line.contains('\x1b'),
+                "control character leaked: {line:?}"
+            );
+            assert!(line.contains(escaped), "missing escaped text: {line:?}");
+            assert!(
+                !line.contains("\\\\\\\\") && !line.contains("\\\\x0a"),
+                "double-escaped output: {line:?}"
+            );
+        };
+
+        let ordinary = format_generated_identity_banner(std::path::Path::new("/tmp/id"));
+        assert!(ordinary.contains("/tmp/id"), "{ordinary}");
+        let banner = format_generated_identity_banner(std::path::Path::new(hostile));
+        check(&banner);
+
+        let err = quic_server::RunError::Identity(
+            tatami_ssh::quic::diag::identity::IdentityError::NotFound(std::path::PathBuf::from(
+                hostile,
+            )),
+        );
+        let formatted = format_prepare_error(&err);
+        check(&formatted);
     }
 }

@@ -16,8 +16,9 @@
 //! - The TCP **active handshake** (`handshake`, requires `std` and `kex`).
 //!   It performs the first interoperability profile's key exchange, verifies
 //!   the host signature, checks the host key against an operator-supplied
-//!   `SHA256:` pin, switches to protected packets and requests the
-//!   `ssh-userauth` service. It never authenticates a user.
+//!   `SHA256:` pin or an explicit `known_hosts` file, switches to protected
+//!   packets and requests the `ssh-userauth` service (service acceptance does
+//!   not authenticate a user).
 //!
 //! Both are documented in their modules; the links are plain code spans
 //! here because the modules exist only with their features enabled.

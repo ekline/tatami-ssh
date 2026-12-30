@@ -13,9 +13,14 @@
 
 mod common;
 
+#[cfg(any(feature = "kex", feature = "quic-diag"))]
+use common::escape_path;
 #[cfg(feature = "quic-diag")]
 use common::parse_alpn;
-use common::{DurationPolicy, Transport, UsageError, parse_transport, select_transport};
+use common::{
+    Dispatch, DurationPolicy, Transport, UsageError, dispatch_transport, escape_text,
+    parse_transport,
+};
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -215,6 +220,22 @@ fn check_host(host: Option<String>, command: &str) -> Result<String, UsageError>
     Ok(host)
 }
 
+/// Value-taking options for `tatami handshake` across both TCP and QUIC so
+/// pre-dispatch transport/help scanning consumes option values literally even
+/// in reduced-feature builds.
+const HANDSHAKE_VALUE_OPTIONS: &[&str] = &[
+    "--port",
+    "--timeout",
+    "--host-key-sha256",
+    "--known-hosts",
+    "--connect-timeout",
+    "--host-key-algorithms",
+    "--server-name",
+    "--alpn",
+    "--cert-sha256",
+    "--root-cert",
+];
+
 fn parse_args(args: &[String]) -> Result<Command, UsageError> {
     let mut it = args.iter();
     let Some(first) = it.next() else {
@@ -224,9 +245,10 @@ fn parse_args(args: &[String]) -> Result<Command, UsageError> {
         "--help" | "-h" | "help" => Ok(Command::Help),
         "--version" | "-V" | "version" => Ok(Command::Version),
         "probe" => parse_probe(it),
-        "handshake" => match select_transport(it.as_slice())? {
-            Transport::Tcp => parse_tcp_handshake(it),
-            Transport::Quic => parse_quic_handshake(it),
+        "handshake" => match dispatch_transport(it.as_slice(), HANDSHAKE_VALUE_OPTIONS)? {
+            Dispatch::Help => Ok(Command::Help),
+            Dispatch::Transport(Transport::Tcp) => parse_tcp_handshake(it),
+            Dispatch::Transport(Transport::Quic) => parse_quic_handshake(it),
         },
         other => Err(UsageError(format!("unsupported command {other:?}"))),
     }
@@ -279,6 +301,8 @@ fn parse_tcp_handshake(mut it: std::slice::Iter<'_, String>) -> Result<Command, 
     let mut host: Option<String> = None;
     let mut port = 22u16;
     let mut trust: Option<handshake::TrustConfig> = None;
+    // The CLI handshake uses a 10-second overall deadline (matching USAGE and
+    // README), overriding `HandshakeIo::default()`'s 15-second library default.
     let mut io = tatami_ssh::tcp::io::handshake::HandshakeIo {
         connect_timeout: Duration::from_secs(10),
         overall_timeout: Duration::from_secs(10),
@@ -407,18 +431,34 @@ fn parse_quic_handshake(_it: std::slice::Iter<'_, String>) -> Result<Command, Us
     )))
 }
 
+/// Local cap on a diagnostic `--root-cert` PEM file, in bytes. Separate from
+/// the smaller OpenSSH host private-key limit in `tatami_ssh_keys`.
 #[cfg(feature = "quic-diag")]
-fn read_root_cert(path: &str) -> Result<Vec<u8>, UsageError> {
+const MAX_ROOT_CERT_PEM_BYTES: usize = 1024 * 1024;
+
+#[cfg(feature = "quic-diag")]
+fn read_root_cert_with_limit(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, UsageError> {
     use tatami_ssh::quic::diag::rustls::pki_types::CertificateDer;
     use tatami_ssh::quic::diag::rustls::pki_types::pem::PemObject as _;
-    let pem = std::fs::read(path)
-        .map_err(|e| UsageError(format!("cannot read --root-cert {path:?}: {e}")))?;
+    let pem = tatami_ssh::host::files::read_bounded(path, limit).map_err(|e| {
+        UsageError(format!(
+            "cannot read --root-cert: {}",
+            escape_text(&e.to_string())
+        ))
+    })?;
     let der = CertificateDer::from_pem_slice(&pem).map_err(|e| {
         UsageError(format!(
-            "--root-cert {path:?} does not contain one CERTIFICATE PEM block: {e}"
+            "--root-cert {} does not contain one CERTIFICATE PEM block: {}",
+            escape_path(path),
+            escape_text(&e.to_string())
         ))
     })?;
     Ok(der.as_ref().to_vec())
+}
+
+#[cfg(feature = "quic-diag")]
+fn read_root_cert(path: &str) -> Result<Vec<u8>, UsageError> {
+    read_root_cert_with_limit(std::path::Path::new(path), MAX_ROOT_CERT_PEM_BYTES)
 }
 
 #[cfg(feature = "quic-diag")]
@@ -525,16 +565,34 @@ fn emit(text: &str) -> Result<(), std::io::Error> {
     out.flush()
 }
 
+fn format_probe_banner(options: &Options) -> String {
+    format!(
+        "{NAME}: probing {}:{} (connect timeout {:?}, read timeout {:?})",
+        escape_text(&options.host),
+        options.port,
+        options.io.connect_timeout,
+        options.io.read_timeout
+    )
+}
+
 #[cfg(feature = "kex")]
-fn run_handshake(options: &handshake::Options, json: bool) -> ExitCode {
+fn format_handshake_banner(options: &handshake::Options) -> String {
     let trust = match &options.trust {
         handshake::TrustConfig::Pin(pin) => format!("pin {pin}"),
-        handshake::TrustConfig::KnownHostsFile(p) => format!("known_hosts {}", p.display()),
+        handshake::TrustConfig::KnownHostsFile(p) => format!("known_hosts {}", escape_path(p)),
     };
-    eprintln!(
+    format!(
         "{NAME}: handshaking with {}:{} (connect timeout {:?}, overall timeout {:?}, {trust})",
-        options.host, options.port, options.io.connect_timeout, options.io.overall_timeout,
-    );
+        escape_text(&options.host),
+        options.port,
+        options.io.connect_timeout,
+        options.io.overall_timeout,
+    )
+}
+
+#[cfg(feature = "kex")]
+fn run_handshake(options: &handshake::Options, json: bool) -> ExitCode {
+    eprintln!("{}", format_handshake_banner(options));
     let report = handshake::run(options);
     let text = if json {
         let mut line = report.to_json().to_json();
@@ -562,12 +620,12 @@ fn run_handshake(options: &handshake::Options, json: bool) -> ExitCode {
 }
 
 #[cfg(feature = "quic-diag")]
-fn run_quic_handshake(options: &quic_client::Options, json: bool) -> ExitCode {
-    eprintln!(
+fn format_quic_handshake_banner(options: &quic_client::Options) -> String {
+    format!(
         "{NAME}: EXPERIMENTAL QUIC v1/TLS 1.3 handshake to {}:{} (server name {}, ALPN {}, unregistered; timeout {:?}); 0-RTT disabled; no application data; not an SSH client",
-        options.host,
+        escape_text(&options.host),
         options.port,
-        options.effective_server_name(),
+        escape_text(options.effective_server_name()),
         options
             .alpn
             .iter()
@@ -575,7 +633,12 @@ fn run_quic_handshake(options: &quic_client::Options, json: bool) -> ExitCode {
             .collect::<Vec<_>>()
             .join(","),
         options.handshake_timeout
-    );
+    )
+}
+
+#[cfg(feature = "quic-diag")]
+fn run_quic_handshake(options: &quic_client::Options, json: bool) -> ExitCode {
+    eprintln!("{}", format_quic_handshake_banner(options));
     let report = quic_client::run(options);
     let mut text = if json {
         report.to_json().to_json()
@@ -622,10 +685,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Probe(options) => {
-            eprintln!(
-                "{NAME}: probing {}:{} (connect timeout {:?}, read timeout {:?})",
-                options.host, options.port, options.io.connect_timeout, options.io.read_timeout
-            );
+            eprintln!("{}", format_probe_banner(&options));
             let report = run(&options);
             let mut text = String::new();
             // Writing into a String cannot fail.
@@ -837,13 +897,19 @@ mod tests {
 
     #[test]
     fn transport_selection() {
-        let t = |a: &[&str]| select_transport(&args(a));
-        assert_eq!(t(&["h"]).unwrap(), Transport::Tcp);
-        assert_eq!(t(&["h", "--transport", "tcp"]).unwrap(), Transport::Tcp);
-        assert_eq!(t(&["--transport", "quic", "h"]).unwrap(), Transport::Quic);
+        let t = |a: &[&str]| dispatch_transport(&args(a), HANDSHAKE_VALUE_OPTIONS);
+        assert_eq!(t(&["h"]).unwrap(), Dispatch::Transport(Transport::Tcp));
+        assert_eq!(
+            t(&["h", "--transport", "tcp"]).unwrap(),
+            Dispatch::Transport(Transport::Tcp)
+        );
+        assert_eq!(
+            t(&["--transport", "quic", "h"]).unwrap(),
+            Dispatch::Transport(Transport::Quic)
+        );
         assert_eq!(
             t(&["--transport", "quic", "h", "--transport", "quic"]).unwrap(),
-            Transport::Quic
+            Dispatch::Transport(Transport::Quic)
         );
         assert!(t(&["h", "--transport", "udp"]).is_err());
         assert!(t(&["h", "--transport"]).is_err());
@@ -1123,6 +1189,218 @@ mod tests {
             "--transport quic",
         ] {
             assert!(USAGE.contains(word), "help text lacks {word:?}");
+        }
+    }
+
+    #[test]
+    fn dispatch_distinguishes_flags_from_values_and_honors_help() {
+        // Standalone help works for both transports even in reduced builds.
+        assert!(matches!(
+            parse_args(&args(&["handshake", "--help"])),
+            Ok(Command::Help)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["handshake", "-h"])),
+            Ok(Command::Help)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["handshake", "--transport", "quic", "--help"])),
+            Ok(Command::Help)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["handshake", "--transport", "quic", "-h"])),
+            Ok(Command::Help)
+        ));
+        // Help is recognized before reading `--root-cert`.
+        assert!(matches!(
+            parse_args(&args(&[
+                "handshake",
+                "--transport",
+                "quic",
+                "--root-cert",
+                "/nonexistent/root.pem",
+                "--help",
+            ])),
+            Ok(Command::Help)
+        ));
+
+        // Values starting with `-` belong to their preceding option.
+        assert_eq!(
+            dispatch_transport(
+                &args(&["h", "--known-hosts", "--transport"]),
+                HANDSHAKE_VALUE_OPTIONS,
+            )
+            .unwrap(),
+            Dispatch::Transport(Transport::Tcp)
+        );
+        assert_eq!(
+            dispatch_transport(
+                &args(&["h", "--known-hosts", "--help"]),
+                HANDSHAKE_VALUE_OPTIONS,
+            )
+            .unwrap(),
+            Dispatch::Transport(Transport::Tcp)
+        );
+
+        #[cfg(feature = "kex")]
+        {
+            let Command::Handshake { options, .. } =
+                parse_args(&args(&["handshake", "h", "--known-hosts", "--transport"])).unwrap()
+            else {
+                panic!("expected TCP handshake");
+            };
+            assert_eq!(
+                options.trust.known_hosts_file().and_then(|p| p.to_str()),
+                Some("--transport")
+            );
+            let Command::Handshake { options, .. } =
+                parse_args(&args(&["handshake", "h", "--known-hosts", "--help"])).unwrap()
+            else {
+                panic!("expected TCP handshake, not help");
+            };
+            assert_eq!(
+                options.trust.known_hosts_file().and_then(|p| p.to_str()),
+                Some("--help")
+            );
+        }
+
+        // Missing value, invalid value, and conflicting repeats remain errors.
+        for bad in [
+            &["handshake", "--transport"][..],
+            &["handshake", "--transport", "udp"],
+            &["handshake", "--transport", "--help"],
+            &["handshake", "--transport", "tcp", "--transport", "quic"],
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(feature = "quic-diag")]
+    #[test]
+    fn root_cert_reads_are_bounded_and_validated() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tatami_ssh::quic::diag::identity::{CERT_FILE, TestIdentity};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tatami-root-cert-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let id_dir = dir.join("id");
+        let id = TestIdentity::generate_ed25519(&[String::from("localhost")]).unwrap();
+        id.save_pem(&id_dir).unwrap();
+        let valid_path = id_dir.join(CERT_FILE);
+        let valid_pem_len = std::fs::metadata(&valid_path).unwrap().len() as usize;
+
+        // Valid input and exact boundary succeed.
+        assert_eq!(
+            read_root_cert(valid_path.to_str().unwrap()).unwrap(),
+            id.certificate_der()
+        );
+        assert_eq!(
+            read_root_cert_with_limit(&valid_path, valid_pem_len).unwrap(),
+            id.certificate_der()
+        );
+
+        // One byte over the helper limit is rejected before PEM parsing.
+        let over_small = read_root_cert_with_limit(&valid_path, valid_pem_len - 1)
+            .unwrap_err()
+            .0;
+        assert!(over_small.contains("--root-cert"), "{over_small}");
+        assert!(over_small.contains("larger than"), "{over_small}");
+        assert_eq!(
+            over_small.matches(valid_path.to_str().unwrap()).count(),
+            1,
+            "{over_small}"
+        );
+
+        // Exceeding MAX_ROOT_CERT_PEM_BYTES is rejected.
+        let big_path = dir.join("oversize.pem");
+        std::fs::write(&big_path, vec![b'A'; MAX_ROOT_CERT_PEM_BYTES + 1]).unwrap();
+        let over_big = read_root_cert(big_path.to_str().unwrap()).unwrap_err().0;
+        assert!(over_big.contains("--root-cert"), "{over_big}");
+        assert!(over_big.contains("larger than"), "{over_big}");
+
+        // Malformed PEM and directories are rejected.
+        let bad_path = dir.join("bad.pem");
+        std::fs::write(&bad_path, b"not a certificate").unwrap();
+        let bad = read_root_cert(bad_path.to_str().unwrap()).unwrap_err().0;
+        assert!(bad.contains("--root-cert"), "{bad}");
+        assert!(bad.contains("CERTIFICATE PEM block"), "{bad}");
+
+        let dir_err = read_root_cert(dir.to_str().unwrap()).unwrap_err().0;
+        assert!(dir_err.contains("--root-cert"), "{dir_err}");
+        assert!(dir_err.contains("not a regular file"), "{dir_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stderr_banners_and_file_errors_escape_once() {
+        let hostile = "a\nb\rc\x1bd\\e";
+        let escaped = "a\\x0ab\\x0dc\\x1bd\\\\e";
+
+        let check_single_escaped = |line: &str| {
+            assert!(
+                !line.contains('\n') && !line.contains('\r') && !line.contains('\x1b'),
+                "control character leaked: {line:?}"
+            );
+            assert!(line.contains(escaped), "missing escaped text: {line:?}");
+            assert!(
+                !line.contains("\\\\\\\\") && !line.contains("\\\\x0a"),
+                "double-escaped output: {line:?}"
+            );
+        };
+
+        let ordinary_probe = format_probe_banner(&Options::new("example.test", 22));
+        assert!(
+            ordinary_probe.contains("example.test:22"),
+            "{ordinary_probe}"
+        );
+        let hostile_probe = format_probe_banner(&Options::new(hostile, 22));
+        check_single_escaped(&hostile_probe);
+
+        #[cfg(feature = "kex")]
+        {
+            let opts = handshake::Options::new(
+                hostile,
+                22,
+                handshake::TrustConfig::KnownHostsFile(std::path::PathBuf::from(hostile)),
+            );
+            let line = format_handshake_banner(&opts);
+            check_single_escaped(&line);
+            assert_eq!(line.matches(escaped).count(), 2, "{line}");
+        }
+
+        #[cfg(feature = "quic-diag")]
+        {
+            use tatami_ssh::quic::diag::identity::CertificateSha256;
+            use tatami_ssh::quic::diag::tls::ClientTrust;
+
+            let mut opts = quic_client::Options::new(
+                hostile,
+                4433,
+                vec![hostile.as_bytes().to_vec()],
+                ClientTrust::PinnedCertificateSha256(CertificateSha256::from_bytes([0; 32])),
+            );
+            opts.server_name = Some(String::from(hostile));
+            let line = format_quic_handshake_banner(&opts);
+            check_single_escaped(&line);
+            assert_eq!(line.matches(escaped).count(), 3, "{line}");
+
+            // File-error path: option name, path, and cause each once, escaped once.
+            let missing_err = read_root_cert(hostile).unwrap_err().0;
+            check_single_escaped(&missing_err);
+            assert_eq!(
+                missing_err.matches("--root-cert").count(),
+                1,
+                "{missing_err}"
+            );
+            assert_eq!(missing_err.matches(escaped).count(), 1, "{missing_err}");
         }
     }
 }

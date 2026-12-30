@@ -38,11 +38,15 @@ use base64ct::{Base64Unpadded, Encoding as _};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 
 /// File name of the PEM certificate inside an identity directory.
 pub const CERT_FILE: &str = "cert.pem";
 /// File name of the PEM PKCS#8 private key inside an identity directory.
 pub const KEY_FILE: &str = "key.pem";
+/// Local cap on each diagnostic PEM file (`cert.pem` and `key.pem`), in bytes.
+/// Separate from the smaller OpenSSH host private-key limit in `tatami_ssh_keys`.
+const MAX_DIAG_PEM_BYTES: usize = 1024 * 1024;
 
 pub use tatami_ssh_keys::spki::{ED25519_SPKI_LEN, ED25519_SPKI_PREFIX, SpkiError};
 
@@ -465,6 +469,26 @@ impl PresentedIdentity {
     }
 }
 
+/// Maps `key` to the TLS 1.3 proof-of-possession scheme enabled in this crate.
+/// A key type enabled in `tatami_ssh_keys` via feature unification but not in
+/// `tatami_ssh_quic` is rejected as [`IdentityError::UnsupportedKey`] before
+/// invoking the signer.
+fn possession_scheme(
+    key: &tatami_ssh_keys::HostKey,
+) -> Result<rustls::SignatureScheme, IdentityError> {
+    use rustls::SignatureScheme as S;
+    use tatami_ssh_keys::HostKey;
+    match key {
+        HostKey::Ed25519(_) => Ok(S::ED25519),
+        #[cfg(feature = "rsa")]
+        HostKey::Rsa(_) => Ok(S::RSA_PSS_SHA256),
+        #[cfg(feature = "ecdsa-p256")]
+        HostKey::EcdsaP256(_) => Ok(S::ECDSA_NISTP256_SHA256),
+        #[allow(unreachable_patterns)]
+        _ => Err(IdentityError::UnsupportedKey),
+    }
+}
+
 /// Signs [`POSSESSION_PROBE`] with the TLS 1.3 scheme for `key`'s type and
 /// verifies it with `ring` against the public key.
 fn prove_possession(
@@ -472,14 +496,9 @@ fn prove_possession(
     key: &tatami_ssh_keys::HostKey,
 ) -> Result<(), IdentityError> {
     use ring::signature as rs;
-    use rustls::SignatureScheme as S;
     use tatami_ssh_keys::HostKey;
     let reject = |why: &str| IdentityError::KeyRejected(String::from(why));
-    let scheme = match key.key_type() {
-        tatami_ssh_keys::KeyType::Ed25519 => S::ED25519,
-        tatami_ssh_keys::KeyType::Rsa => S::RSA_PSS_SHA256,
-        tatami_ssh_keys::KeyType::EcdsaP256 => S::ECDSA_NISTP256_SHA256,
-    };
+    let scheme = possession_scheme(key)?;
     let signer = signing
         .choose_scheme(&[scheme])
         .ok_or_else(|| reject("no TLS 1.3 signature scheme for this key"))?;
@@ -506,7 +525,7 @@ fn prove_possession(
         // A key type enabled in `tatami_ssh_keys` by another crate but not
         // in this one.
         #[allow(unreachable_patterns)]
-        _ => false,
+        _ => return Err(IdentityError::UnsupportedKey),
     };
     if ok {
         Ok(())
@@ -710,16 +729,10 @@ impl TestIdentity {
             path: dir.to_path_buf(),
             source,
         })?;
-        write_new(
-            &cert_path,
-            pem("CERTIFICATE", self.certificate_der()).as_bytes(),
-            false,
-        )?;
-        write_new(
-            &key_path,
-            pem("PRIVATE KEY", self.key.secret_pkcs8_der()).as_bytes(),
-            true,
-        )
+        let cert_pem = pem("CERTIFICATE", self.certificate_der());
+        write_new(&cert_path, cert_pem.as_bytes(), false)?;
+        let key_pem = pem("PRIVATE KEY", self.key.secret_pkcs8_der());
+        write_new(&key_path, key_pem.as_bytes(), true)
     }
 
     /// Loads `cert.pem` and `key.pem` from `dir`.
@@ -729,14 +742,8 @@ impl TestIdentity {
         if !cert_path.exists() && !key_path.exists() {
             return Err(IdentityError::NotFound(dir.to_path_buf()));
         }
-        let cert_pem = fs::read(&cert_path).map_err(|source| IdentityError::Io {
-            path: cert_path.clone(),
-            source,
-        })?;
-        let key_pem = fs::read(&key_path).map_err(|source| IdentityError::Io {
-            path: key_path.clone(),
-            source,
-        })?;
+        let cert_pem = read_pem_file(&cert_path, MAX_DIAG_PEM_BYTES)?;
+        let key_pem = read_private_pem_file(&key_path, MAX_DIAG_PEM_BYTES)?;
         let certificate =
             CertificateDer::from_pem_slice(&cert_pem).map_err(|e| IdentityError::Pem {
                 path: cert_path,
@@ -792,15 +799,105 @@ impl TestIdentity {
     }
 }
 
-fn pem(label: &str, der: &[u8]) -> String {
-    let mut body = String::with_capacity(der.len() * 4 / 3 + 4);
-    // base64ct pads; PEM uses padded base64 in 64-column lines.
-    let encoded = base64ct::Base64::encode_string(der);
-    for chunk in encoded.as_bytes().chunks(64) {
-        body.push_str(core::str::from_utf8(chunk).unwrap_or(""));
-        body.push('\n');
+fn open_regular_bounded(
+    path: &Path,
+    limit: usize,
+) -> Result<(fs::File, fs::Metadata), IdentityError> {
+    let file = fs::File::open(path).map_err(|source| IdentityError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| IdentityError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(IdentityError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+        });
     }
-    format!("-----BEGIN {label}-----\n{body}-----END {label}-----\n")
+    if meta.len() > u64::try_from(limit).unwrap_or(u64::MAX) {
+        return Err(IdentityError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("larger than {limit} bytes"),
+            ),
+        });
+    }
+    Ok((file, meta))
+}
+
+fn read_into_bounded(
+    reader: impl io::Read,
+    path: &Path,
+    limit: usize,
+    buf: &mut Vec<u8>,
+) -> Result<(), IdentityError> {
+    use std::io::Read as _;
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    reader
+        .take(cap)
+        .read_to_end(buf)
+        .map_err(|source| IdentityError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if buf.len() > limit {
+        return Err(IdentityError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("larger than {limit} bytes"),
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn read_pem_file(path: &Path, limit: usize) -> Result<Vec<u8>, IdentityError> {
+    let (file, meta) = open_regular_bounded(path, limit)?;
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(limit));
+    read_into_bounded(file, path, limit, &mut buf)?;
+    Ok(buf)
+}
+
+fn read_private_pem_file(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, IdentityError> {
+    let (file, _meta) = open_regular_bounded(path, limit)?;
+    // Reserve past the bound up front so `read_to_end` does not reallocate and
+    // leave an unguarded scratch copy behind; partial reads and errors drop the
+    // guard.
+    let mut buf = Zeroizing::new(Vec::with_capacity(limit.saturating_add(64)));
+    read_into_bounded(file, path, limit, &mut buf)?;
+    Ok(buf)
+}
+
+/// Encodes `der` as padded Base64 wrapped at 64 columns inside PEM headers.
+/// Keeps both the Base64 scratch buffer and the final PEM text inside
+/// `Zeroizing` wrappers so private-key text copies owned by Tatami are guarded
+/// on drop.
+fn pem(label: &str, der: &[u8]) -> Zeroizing<String> {
+    // base64ct pads; PEM uses padded base64 in 64-column lines.
+    let b64_len = base64ct::Base64::encoded_len(der);
+    let mut encoded = Zeroizing::new(std::vec![0u8; b64_len]);
+    let encoded_str = base64ct::Base64::encode(der, &mut encoded)
+        .expect("base64 scratch buffer sized with encoded_len");
+    let lines = encoded_str.len().div_ceil(64);
+    let total = 32 + 2 * label.len() + encoded_str.len() + lines;
+    let mut out = Zeroizing::new(String::with_capacity(total));
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for chunk in encoded_str.as_bytes().chunks(64) {
+        out.push_str(core::str::from_utf8(chunk).unwrap_or(""));
+        out.push('\n');
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    debug_assert_eq!(out.len(), total);
+    out
 }
 
 fn write_new(path: &Path, contents: &[u8], private: bool) -> Result<(), IdentityError> {
@@ -994,5 +1091,305 @@ mod tests {
         let id = TestIdentity::generate_ed25519_issued_by(&names(), &root).unwrap();
         assert_ne!(id.certificate_der(), root.certificate_der());
         assert!(std::format!("{root:?}").contains("certificate_sha256"));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(std::format!(
+            "tatami-quic-identity-{tag}-{}-{}-{seq}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bounded_pem_helpers_enforce_exact_limit_and_regular_file() {
+        let dir = temp_dir("bounded-helper");
+        let path = dir.join("sample.pem");
+        fs::write(&path, b"12345").unwrap();
+
+        // Exact boundary passes; one byte over fails on metadata.
+        assert_eq!(read_pem_file(&path, 5).unwrap(), b"12345");
+        assert_eq!(
+            read_private_pem_file(&path, 5).unwrap().as_slice(),
+            b"12345"
+        );
+        assert!(matches!(
+            read_pem_file(&path, 4),
+            Err(IdentityError::Io { ref source, .. }) if source.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            read_private_pem_file(&path, 4),
+            Err(IdentityError::Io { ref source, .. }) if source.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // Independent `take(limit + 1)` guard rejects excess without metadata.
+        let mut exact = Vec::new();
+        read_into_bounded(io::Cursor::new(b"12345"), &path, 5, &mut exact).unwrap();
+        assert_eq!(exact, b"12345");
+        let mut over = Zeroizing::new(Vec::with_capacity(16));
+        assert!(matches!(
+            read_into_bounded(io::Cursor::new(b"123456"), &path, 5, &mut over),
+            Err(IdentityError::Io { ref source, .. }) if source.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // Directories are rejected on the opened handle.
+        assert!(matches!(
+            read_pem_file(&dir, 64),
+            Err(IdentityError::Io { ref source, .. }) if source.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            read_private_pem_file(&dir, 64),
+            Err(IdentityError::Io { ref source, .. }) if source.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_pem_rejects_malformed_directory_oversize_and_single_file_without_regenerating() {
+        let valid = TestIdentity::generate_ed25519(&names()).unwrap();
+        let valid_cert = pem("CERTIFICATE", valid.certificate_der());
+        let valid_key = pem("PRIVATE KEY", valid.key.secret_pkcs8_der());
+
+        // Malformed cert.pem and malformed key.pem never trigger regeneration.
+        for (bad_cert, bad_key) in [(true, false), (false, true)] {
+            let dir = temp_dir("malformed");
+            let cert_bytes = if bad_cert {
+                b"not a pem".as_slice()
+            } else {
+                valid_cert.as_bytes()
+            };
+            let key_bytes = if bad_key {
+                b"not a pem".as_slice()
+            } else {
+                valid_key.as_bytes()
+            };
+            fs::write(dir.join(CERT_FILE), cert_bytes).unwrap();
+            fs::write(dir.join(KEY_FILE), key_bytes).unwrap();
+            assert!(matches!(
+                TestIdentity::load_pem(&dir),
+                Err(IdentityError::Pem { .. })
+            ));
+            assert!(matches!(
+                TestIdentity::load_or_generate(&dir, true, &names()),
+                Err(IdentityError::Pem { .. })
+            ));
+            assert_eq!(fs::read(dir.join(CERT_FILE)).unwrap(), cert_bytes);
+            assert_eq!(fs::read(dir.join(KEY_FILE)).unwrap(), key_bytes);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Directory in place of cert.pem or key.pem never triggers regeneration.
+        for dir_is_cert in [true, false] {
+            let dir = temp_dir("dir-entry");
+            if dir_is_cert {
+                fs::create_dir(dir.join(CERT_FILE)).unwrap();
+                fs::write(dir.join(KEY_FILE), valid_key.as_bytes()).unwrap();
+            } else {
+                fs::write(dir.join(CERT_FILE), valid_cert.as_bytes()).unwrap();
+                fs::create_dir(dir.join(KEY_FILE)).unwrap();
+            }
+            assert!(matches!(
+                TestIdentity::load_or_generate(&dir, true, &names()),
+                Err(IdentityError::Io { .. })
+            ));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Oversize cert.pem or key.pem (MAX_DIAG_PEM_BYTES + 1) is rejected
+        // before parsing and never triggers regeneration.
+        let oversize = std::vec![b'A'; MAX_DIAG_PEM_BYTES + 1];
+        for over_is_cert in [true, false] {
+            let dir = temp_dir("oversize");
+            if over_is_cert {
+                fs::write(dir.join(CERT_FILE), &oversize).unwrap();
+                fs::write(dir.join(KEY_FILE), valid_key.as_bytes()).unwrap();
+            } else {
+                fs::write(dir.join(CERT_FILE), valid_cert.as_bytes()).unwrap();
+                fs::write(dir.join(KEY_FILE), &oversize).unwrap();
+            }
+            assert!(matches!(
+                TestIdentity::load_pem(&dir),
+                Err(IdentityError::Io { ref source, .. }) if source.kind() == io::ErrorKind::InvalidData
+            ));
+            assert!(matches!(
+                TestIdentity::load_or_generate(&dir, true, &names()),
+                Err(IdentityError::Io { ref source, .. }) if source.kind() == io::ErrorKind::InvalidData
+            ));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Both single-file cases with generate=true fail without regenerating
+        // or modifying the existing file.
+        for only_cert in [true, false] {
+            let dir = temp_dir("single-file");
+            let (present, missing, sentinel) = if only_cert {
+                (
+                    dir.join(CERT_FILE),
+                    dir.join(KEY_FILE),
+                    b"keep-cert".as_slice(),
+                )
+            } else {
+                (
+                    dir.join(KEY_FILE),
+                    dir.join(CERT_FILE),
+                    b"keep-key".as_slice(),
+                )
+            };
+            fs::write(&present, sentinel).unwrap();
+            assert!(matches!(
+                TestIdentity::load_or_generate(&dir, true, &names()),
+                Err(IdentityError::Io { ref source, .. }) if source.kind() == io::ErrorKind::NotFound
+            ));
+            assert_eq!(fs::read(&present).unwrap(), sentinel);
+            assert!(!missing.exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn pem_wrapping_and_diagnostic_secret_redaction() {
+        // 49 raw bytes -> 68 Base64 chars (padded with `==`), wrapping 64 + 4.
+        let sample = [0x42u8; 49];
+        let encoded = pem("PRIVATE KEY", &sample);
+        let lines: Vec<&str> = encoded.lines().collect();
+        assert_eq!(lines[0], "-----BEGIN PRIVATE KEY-----");
+        assert_eq!(lines[1].len(), 64);
+        assert_eq!(lines[2].len(), 4);
+        assert!(lines[2].ends_with("=="));
+        assert_eq!(lines[3], "-----END PRIVATE KEY-----");
+        assert!(encoded.ends_with('\n'));
+        assert_eq!(
+            pem("EMPTY", &[]).as_str(),
+            "-----BEGIN EMPTY-----\n-----END EMPTY-----\n"
+        );
+        assert_eq!(
+            pem("EMPTY", &[]).as_str(),
+            "-----BEGIN EMPTY-----\n-----END EMPTY-----\n"
+        );
+
+        // A known synthetic secret marker inside an invalid key PEM or identity
+        // must never appear in formatted diagnostic output.
+        let secret = "TATAMI_SYNTHETIC_SECRET_9876543210";
+        let id = TestIdentity::generate_ed25519(&names()).unwrap();
+        let key_b64 = base64ct::Base64::encode_string(id.key.secret_pkcs8_der());
+        let id_dbg = std::format!("{id:?}");
+        assert!(!id_dbg.contains(&key_b64));
+        let dir = temp_dir("redact");
+        fs::write(
+            dir.join(CERT_FILE),
+            pem("CERTIFICATE", id.certificate_der()).as_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(KEY_FILE),
+            std::format!("-----BEGIN PRIVATE KEY-----\n{secret}\n-----END PRIVATE KEY-----\n"),
+        )
+        .unwrap();
+        let err = TestIdentity::load_pem(&dir).unwrap_err();
+        let formatted = std::format!("{err} | {err:?}");
+        assert!(!formatted.contains(secret));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Test-only `SigningKey` that panics if `choose_scheme` is invoked,
+    /// proving disabled key types are rejected before asking the signer.
+    #[cfg(not(all(feature = "rsa", feature = "ecdsa-p256")))]
+    #[derive(Debug)]
+    struct PanicSigningKey;
+
+    #[cfg(not(all(feature = "rsa", feature = "ecdsa-p256")))]
+    impl rustls::sign::SigningKey for PanicSigningKey {
+        fn choose_scheme(
+            &self,
+            _offered: &[rustls::SignatureScheme],
+        ) -> Option<std::boxed::Box<dyn rustls::sign::Signer>> {
+            panic!("choose_scheme must not be called for a disabled key type")
+        }
+
+        fn algorithm(&self) -> rustls::SignatureAlgorithm {
+            rustls::SignatureAlgorithm::Unknown(0)
+        }
+    }
+
+    #[test]
+    fn possession_rejects_locally_disabled_keys_as_unsupported() {
+        use base64ct::Base64;
+        // Disposable OpenSSH 10.2p1 test fixtures (matching tests/host_key_types.rs).
+        const P256_DER: &str = "MHcCAQEEILYUyJJ3H2634hSVlQKFu2gLJEWfBiDyCpd43t+LnLJOoAoGCCqGSM49AwEHoUQDQgAE95+pxfTjOLA3JK8xd4sR8N7wXRdILyDTTc07KZTA3S9vlSlnechc0klBp9PjXFDM9cf0MlFvLw0sS1EuBLbQ2g==";
+        const P256_PUB: &str = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBPefqcX04ziwNySvMXeLEfDe8F0XSC8g003NOymUwN0vb5UpZ3nIXNJJQafT41xQzPXH9DJRby8NLEtRLgS20No=";
+        const RSA_DER: &str = "MIIEogIBAAKCAQEAv6VEqSv26Q53FO+bmICfsULcbqiEx803fSFMxYDTZadWrbDIBvqZSoIAPd4zGj7knPzyq59EoSEnKNVFmWoynjV8jto3XLFrcIkVy0ES1hYE99PKcrp6TJnsEtN8SYO5wYZ3lkj2y4769z8QC7A2UqZU0wpdeSMrsL3KKteCafqDyduyc+97EUWKnMF6MqzKn4Djm+ZE3kvhBttOnX9c38FZCzZs04fjd3OZK3XOPXkI4NyShrM0I6SKLX8iUjsLQ0x63sRXK2CYFzT42srYDtzieVJwL17kApdmHg7t6cCVLopeaxhXyzZaGuaZkg9Gt+HP/CMVJey2VQm0lhhrXQIDAQABAoIBAAhlDial6x0m2c8ENundeoFKhzrerWBOLDfSOVlubPQnOhwGIiDyIbxaiPWs0cq8xgldaCjd42T2fY9jljaj6P82oxPj2ah5ChaGHrsGSPOxR7ruX1AavIg19toVQvy6ZSzlvb/KxurAQtyJOeP1Lk/9Arqy2cjYYk3N5njtc0Q+llahz8HF2kkRmJsEF+y+WI+e8GaO5QETcTnPbEE7J6FWFVhSuwDd5n9MWio5eUQUa9DzhjIHXAs7lNpcWVnN9uypDW1HcKmGANq+Uak8gH6/GlCV7mlF1Mgk3OjqtOEvxifyJqO4bD51rMtDWov3iUK1TKxnaAn6byUYwq3Gk4ECgYEA4HxmN818pH0dSdioNyqFZz/kQT4Q3xfECOeKSW4Ow2XtVeL675K5hDI9KB7yHN0yDwVHlPys1pV6xqFNVf2KGOkb7kO8COUMZEYID1kjacKHD6eYhQwmijp/zRzSqrhnvwAfndkEiypjjE+xWK18Xg0E81ZiqvZBsC2ACoUZf90CgYEA2oymBcz8Hk4TdajFYB4W0an76ogqYEWFYyV6horrYkyqBFMkKcEMfq/bgiQzTVx4ekJe6i7zHpEpYJF1zDpbOpK6lbdsohpOX1AIvN6JsUqQt+TPY0LEPVY/OzZIyZbna3Dvy04v5ImlJVMqNnP7jt5PwKaMDTsyRQrmDDNZoYECgYA9gHd0xFxoqEp05+G2M3UXA38ijMGMjXNMyTquwXNT/0HVrPj41+bxm937dvb4B3XmfZjN7afgplVbw+dvLqY+Cud3EKGcgjwx4KnmopI8MGpWVKFJmjmY10waQtJIqXrq7jq7QTCoe/WIBHFfDTCsh76aeElR82Otw9l3iF2jFQKBgAynxllhpFvQ45mVm1BUjbe4YykSl3mZrP6vxeeSlczMaa/0bIyqbCHN5yUjGYFqUGOsAjkHXPaxKzc3VR3tZyj+JCXVSEoewdkNFmRxcoG8sqKjckrqK9jtbJ3uJ8rcnSwAjzIzpdxTCCggJ7qdfryoLPAX9NYzTlbnKakdNByBAoGAaKSruN1CEJTTaZ86nMrTMvQmon7qj4BgJT/S+lhLdvZv0R7gy8QNyV7mxfryDMLbYLNMk2EGStN3hkCGMKNHDXhutCG7HqP9jEEubMZUad77O6bAndA3b6ycttA5qJ/y5EQg60/Dzd6+wI1sc9RHu+g+Wr+KaQ2PLOFDvUGIa2k=";
+        const RSA_PUB: &str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQC/pUSpK/bpDncU75uYgJ+xQtxuqITHzTd9IUzFgNNlp1atsMgG+plKggA93jMaPuSc/PKrn0ShISco1UWZajKeNXyO2jdcsWtwiRXLQRLWFgT308pyunpMmewS03xJg7nBhneWSPbLjvr3PxALsDZSplTTCl15Iyuwvcoq14Jp+oPJ27Jz73sRRYqcwXoyrMqfgOOb5kTeS+EG206df1zfwVkLNmzTh+N3c5krdc49eQjg3JKGszQjpIotfyJSOwtDTHrexFcrYJgXNPjaytgO3OJ5UnAvXuQCl2YeDu3pwJUuil5rGFfLNloa5pmSD0a34c/8IxUl7LZVCbSWGGtd";
+
+        // Ed25519 always succeeds.
+        let ed = TestIdentity::generate_ed25519(&names()).unwrap();
+        assert!(
+            HostKeyIdentity::from_pkcs8(ed.key.secret_pkcs8_der(), &ed.ssh_ed25519_blob(),).is_ok()
+        );
+
+        let p256_der = Base64::decode_vec(P256_DER).unwrap();
+        let p256_pub = Base64::decode_vec(P256_PUB).unwrap();
+        let p256_res =
+            HostKeyIdentity::from_private_key_der(PrivateKeyEncoding::Sec1, &p256_der, &p256_pub);
+        #[cfg(feature = "ecdsa-p256")]
+        assert!(p256_res.is_ok(), "ecdsa-p256 enabled: {p256_res:?}");
+        #[cfg(not(feature = "ecdsa-p256"))]
+        {
+            assert!(
+                matches!(p256_res, Err(IdentityError::UnsupportedKey)),
+                "expected UnsupportedKey when ecdsa-p256 is off, got {p256_res:?}"
+            );
+            // If `tatami_ssh_keys/ecdsa-p256` is unified on, verify
+            // `prove_possession` itself rejects before touching the signer.
+            if let Some(key) = tatami_ssh_keys::PublicKeyBlob::decode(&p256_pub)
+                .ok()
+                .and_then(|blob| tatami_ssh_keys::HostKey::from_blob(&blob).ok())
+            {
+                assert!(matches!(
+                    possession_scheme(&key),
+                    Err(IdentityError::UnsupportedKey)
+                ));
+                assert!(matches!(
+                    prove_possession(&PanicSigningKey, &key),
+                    Err(IdentityError::UnsupportedKey)
+                ));
+            }
+        }
+
+        let rsa_der = Base64::decode_vec(RSA_DER).unwrap();
+        let rsa_pub = Base64::decode_vec(RSA_PUB).unwrap();
+        let rsa_res =
+            HostKeyIdentity::from_private_key_der(PrivateKeyEncoding::Pkcs1, &rsa_der, &rsa_pub);
+        #[cfg(feature = "rsa")]
+        assert!(rsa_res.is_ok(), "rsa enabled: {rsa_res:?}");
+        #[cfg(not(feature = "rsa"))]
+        {
+            assert!(
+                matches!(rsa_res, Err(IdentityError::UnsupportedKey)),
+                "expected UnsupportedKey when rsa is off, got {rsa_res:?}"
+            );
+            if let Some(key) = tatami_ssh_keys::PublicKeyBlob::decode(&rsa_pub)
+                .ok()
+                .and_then(|blob| tatami_ssh_keys::HostKey::from_blob(&blob).ok())
+            {
+                assert!(matches!(
+                    possession_scheme(&key),
+                    Err(IdentityError::UnsupportedKey)
+                ));
+                assert!(matches!(
+                    prove_possession(&PanicSigningKey, &key),
+                    Err(IdentityError::UnsupportedKey)
+                ));
+            }
+        }
     }
 }

@@ -128,7 +128,7 @@ impl Object {
         self
     }
 
-    /// Adds a field only if `value` is `Some`.
+    /// Adds a field, emitting JSON `null` when `value` is `None`.
     #[must_use]
     pub fn opt(self, key: &str, value: Option<impl Into<Value>>) -> Self {
         match value {

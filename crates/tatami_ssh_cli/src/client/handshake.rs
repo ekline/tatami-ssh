@@ -15,11 +15,11 @@
 //!
 //! [`Report::is_complete`] is `true` only for
 //! [`HandshakeOutcome::Completed`]: negotiation succeeded, the host
-//! signature over the exchange hash verified, the presented host key's
-//! fingerprint equals the operator's pin, `NEWKEYS` was exchanged in both
-//! directions and the server accepted the requested service
-//! (`ssh-userauth`). Nothing is ever authenticated: the report's
-//! `user_authenticated` is always `false`, and re-exchange is not
+//! signature over the exchange hash verified, the presented host key was
+//! trusted by the operator's pin or explicit `known_hosts` policy, `NEWKEYS`
+//! was exchanged in both directions and the server accepted the requested
+//! service (`ssh-userauth`). Service acceptance does not authenticate a user:
+//! the report's `user_authenticated` is always `false`, and re-exchange is not
 //! supported.
 //!
 //! # Trust

@@ -409,14 +409,15 @@ impl ClientCore {
                 Event::Connected => {
                     self.read_handshake_data();
                     if let Some(probe) = &self.exporter {
-                        let mut material = std::vec![0u8; probe.len];
+                        // Guard Tatami's owned scratch buffer on drop (including
+                        // on error); exported bytes are never reported.
+                        let mut material = zeroize::Zeroizing::new(std::vec![0u8; probe.len]);
                         let available = self
                             .conn
                             .crypto_session()
                             .export_keying_material(&mut material, &probe.label, &probe.context)
                             .is_ok();
-                        // Best-effort hygiene; the bytes are never reported.
-                        material.iter_mut().for_each(|b| *b = 0);
+                        drop(material);
                         self.outcome.exporter = Some(ExporterResult {
                             available,
                             len: probe.len,

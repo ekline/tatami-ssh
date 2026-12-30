@@ -9,6 +9,21 @@ pub(super) enum Transport {
     Quic,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Dispatch {
+    Help,
+    Transport(Transport),
+}
+
+pub(super) fn escape_text(s: &str) -> String {
+    tatami_ssh_cli::text::escape_bytes(s.as_bytes())
+}
+
+#[allow(dead_code)]
+pub(super) fn escape_path(p: &std::path::Path) -> String {
+    tatami_ssh_cli::text::escape_bytes(p.display().to_string().as_bytes())
+}
+
 pub(super) fn parse_transport(v: &str) -> Result<Transport, UsageError> {
     match v {
         "tcp" => Ok(Transport::Tcp),
@@ -19,25 +34,44 @@ pub(super) fn parse_transport(v: &str) -> Result<Transport, UsageError> {
     }
 }
 
-/// Finds the `--transport` choice before the transport-specific parse,
-/// because each transport accepts a different option set. Repeats must
-/// agree.
-pub(super) fn select_transport(args: &[String]) -> Result<Transport, UsageError> {
+/// Scans command arguments using `value_options` (the union of value-taking
+/// options across both transports for this subcommand) so values beginning
+/// with `-` are consumed literally rather than misinterpreted as `--transport`
+/// or `--help`/`-h`.
+///
+/// Standalone `--help`/`-h` is recognized before feature-gated parser dispatch
+/// or file access. Transport validation (missing value, invalid transport,
+/// conflicting repeats) stays strict; specific parsers validate all other
+/// options.
+pub(super) fn dispatch_transport(
+    args: &[String],
+    value_options: &[&str],
+) -> Result<Dispatch, UsageError> {
     let mut selected: Option<Transport> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        if arg == "--transport" {
-            let v = it
-                .next()
-                .ok_or_else(|| UsageError(String::from("--transport requires a value")))?;
-            let t = parse_transport(v)?;
-            if selected.is_some_and(|s| s != t) {
-                return Err(UsageError(String::from("conflicting --transport values")));
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Dispatch::Help),
+            "--transport" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| UsageError(String::from("--transport requires a value")))?;
+                let t = parse_transport(v)?;
+                if selected.is_some_and(|s| s != t) {
+                    return Err(UsageError(String::from("conflicting --transport values")));
+                }
+                selected = Some(t);
             }
-            selected = Some(t);
+            opt if value_options.contains(&opt) => {
+                // Consume the required value literally (including values like
+                // `--transport` or `--help`); a missing value is reported by
+                // the command-specific parser.
+                let _ = it.next();
+            }
+            _ => {}
         }
     }
-    Ok(selected.unwrap_or(Transport::Tcp))
+    Ok(Dispatch::Transport(selected.unwrap_or(Transport::Tcp)))
 }
 
 #[cfg(feature = "quic-diag")]

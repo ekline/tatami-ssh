@@ -911,6 +911,7 @@ dependencies = [
  "tatami_ssh_keys",
  "tatami_ssh_quic",
  "tatami_ssh_wire",
+ "zeroize",
 ]
 
 [[package]]
