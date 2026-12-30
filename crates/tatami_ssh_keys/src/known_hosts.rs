@@ -58,7 +58,9 @@
 //! # Decision (all applicable entries are considered, in any order)
 //!
 //! 1. An applicable `@revoked` line listing the presented key → `Revoked`,
-//!    whatever else matches.
+//!    whatever else matches. For a `[host]:port` lookup, a portless `@revoked`
+//!    entry matching `host` also applies (positive trust and `@cert-authority`
+//!    lines still match only the exact lookup name).
 //! 2. An applicable plain line listing the presented key → trusted. Several
 //!    keys for one host (rotation) are fine; a stale one does not defeat a
 //!    separate valid match.
@@ -484,15 +486,24 @@ impl KnownHosts {
     ///
     /// The name is ASCII-lowercased, as [`lookup_name`] does. Patterns are
     /// stored lowercased, so a mixed-case name would otherwise miss an
-    /// `@revoked host` line while a `*` line still trusted the key.
+    /// `@revoked host` line while a `*` line still trusted the key. For a
+    /// `[host]:port` name, `@revoked` entries matching the bare `host` also
+    /// apply so a host-wide revocation cannot be bypassed on a non-default
+    /// port; positive trust and `@cert-authority` entries still match only
+    /// `name`.
     #[must_use]
     pub fn policy_for_name(&self, mut name: String) -> KnownHostsPolicy {
         name.make_ascii_lowercase();
         let too_long = name.len() > MAX_LOOKUP_NAME_BYTES;
+        let bare = bare_host_of_port_name(&name);
         let applicable = self
             .entries
             .iter()
-            .filter(|e| !too_long && e.applies_to(&name))
+            .filter(|e| {
+                !too_long
+                    && (e.applies_to(&name)
+                        || (e.marker == Marker::Revoked && bare.is_some_and(|h| e.applies_to(h))))
+            })
             .map(|e| Applicable {
                 line: e.line,
                 marker: e.marker,
@@ -505,6 +516,24 @@ impl KnownHosts {
             applicable,
         }
     }
+}
+
+/// Extracts `host` from a `[host]:port` lookup name (non-empty `host` without
+/// brackets and a valid `u16` decimal port) so portless `@revoked` entries
+/// apply on non-default ports.
+fn bare_host_of_port_name(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix('[')?;
+    let (host, port) = rest.split_once("]:")?;
+    if host.is_empty()
+        || host.contains('[')
+        || host.contains(']')
+        || port.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u16>().is_err()
+    {
+        return None;
+    }
+    Some(host)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -941,6 +970,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn portless_revocation_applies_to_non_default_ports() {
+        // Host-wide @revoked (plain, wildcard, IPv6, and tab-separated) overrides
+        // positive trust on non-default TCP and QUIC ports.
+        let kh = parse(&format!(
+            "@revoked\texample.com ssh-ed25519 {}\n\
+             [example.com]:2222 ssh-ed25519 {}\n\
+             [example.com]:4433 ssh-ed25519 {}\n\
+             @revoked *.sub.example ssh-ed25519 {}\n\
+             [api.sub.example]:2222 ssh-ed25519 {}\n\
+             @revoked ::1 ssh-ed25519 {}\n\
+             [::1]:2222 ssh-ed25519 {}\n",
+            b64(&TEST1_PUBLIC_KEY),
+            b64(&TEST1_PUBLIC_KEY),
+            b64(&TEST1_PUBLIC_KEY),
+            b64(&TEST1_PUBLIC_KEY),
+            b64(&TEST1_PUBLIC_KEY),
+            b64(&TEST1_PUBLIC_KEY),
+            b64(&TEST1_PUBLIC_KEY),
+        ));
+        assert_eq!(
+            decide(&kh, "Example.COM", 2222, &TEST1_PUBLIC_KEY),
+            untrusted(UntrustedReason::Revoked { line: 1 })
+        );
+        assert_eq!(
+            decide(&kh, "example.com", 4433, &TEST1_PUBLIC_KEY),
+            untrusted(UntrustedReason::Revoked { line: 1 })
+        );
+        assert_eq!(
+            decide(&kh, "api.sub.example", 2222, &TEST1_PUBLIC_KEY),
+            untrusted(UntrustedReason::Revoked { line: 4 })
+        );
+        assert_eq!(
+            decide(&kh, "::1", 2222, &TEST1_PUBLIC_KEY),
+            untrusted(UntrustedReason::Revoked { line: 6 })
+        );
+        // Lookup name reported by the policy remains `[host]:port`.
+        assert_eq!(
+            kh.policy_for("Example.COM", 2222).unwrap().lookup_name(),
+            "[example.com]:2222"
+        );
+
+        // Positive trust and @cert-authority on bare host do NOT widen to non-22 ports.
+        let positive_only = parse(&format!(
+            "{}@cert-authority ca.example ssh-ed25519 {}\n",
+            line("example.com", &TEST1_PUBLIC_KEY),
+            b64(&TEST1_PUBLIC_KEY),
+        ));
+        assert_eq!(
+            decide(&positive_only, "example.com", 2222, &TEST1_PUBLIC_KEY),
+            untrusted(UntrustedReason::UnknownHost)
+        );
+        assert_eq!(
+            decide(&positive_only, "ca.example", 2222, &TEST1_PUBLIC_KEY),
+            untrusted(UntrustedReason::UnknownHost)
+        );
+
+        // Port-specific @revoked stays scoped to that port.
+        let port_scoped = parse(&format!(
+            "@revoked [example.com]:2222 ssh-ed25519 {}\n{}\n[example.com]:2223 ssh-ed25519 {}\n",
+            b64(&TEST1_PUBLIC_KEY),
+            line("example.com", &TEST1_PUBLIC_KEY).trim_end(),
+            b64(&TEST1_PUBLIC_KEY),
+        ));
+        assert_eq!(
+            decide(&port_scoped, "example.com", 2222, &TEST1_PUBLIC_KEY),
+            untrusted(UntrustedReason::Revoked { line: 1 })
+        );
+        assert_eq!(
+            decide(&port_scoped, "example.com", 22, &TEST1_PUBLIC_KEY),
+            trusted(2)
+        );
+        assert_eq!(
+            decide(&port_scoped, "example.com", 2223, &TEST1_PUBLIC_KEY),
+            trusted(3)
+        );
+    }
+
     #[cfg(feature = "openssh-hashed-hosts")]
     mod hashed_supported {
         use super::*;
@@ -1012,6 +1119,16 @@ mod tests {
             assert_eq!(
                 decide(&kh, "host.example", 22, &TEST1_PUBLIC_KEY),
                 trusted(2)
+            );
+            // A hashed portless revocation also applies to non-default ports.
+            let kh = parse(&format!(
+                "@revoked {HASHED_HOST} ssh-ed25519 {}\n{}",
+                b64(&TEST1_PUBLIC_KEY),
+                line(HASHED_HOST_2222, &TEST1_PUBLIC_KEY)
+            ));
+            assert_eq!(
+                decide(&kh, "HOST.example", 2222, &TEST1_PUBLIC_KEY),
+                untrusted(UntrustedReason::Revoked { line: 1 })
             );
         }
 

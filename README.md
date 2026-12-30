@@ -523,3 +523,6 @@ A native agent daemon and agent forwarding remain separate future work.
 Also deferred: encrypted host keys, agent/HSM signing of server host keys, `@cert-authority`
 and host certificates, implicit `~/.ssh` files and enrollment, and SSHFP/DNSSEC
 verification.
+
+Before any early-access sharing or public announcement, Tatami must also complete the
+[OpenSSH CVE review](docs/openssh-cve-review.md).

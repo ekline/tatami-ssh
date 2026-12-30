@@ -250,6 +250,7 @@ conformance.
 | `crates/tatami_ssh_cli/src/bin/` | `tatami probe` and `tatamid observe` (`std,tcp`); `tatami handshake` on TCP with `kex`; `--transport quic` for `handshake` and `observe` with `quic-diag` (W-35) |
 | `crates/tatami_ssh_cli/tests/` | End-to-end binary tests; JSON validated with `serde_json` (dev-dependency only) |
 | `docs/specification-inventory.md` | Which specifications touch which layer, and their status |
+| `docs/openssh-cve-review.md` | Pre-release OpenSSH CVE review requirement and initial log |
 | `docs/quic-observer-readiness.md` | QUIC handshake observer: backend decision, implementation corrections, what remains for an SSH-over-QUIC observer |
 | `crates/tatami_ssh/src/host/` | Bounded file reads (`files`); future environment, process and PTY adapters |
 | `crates/tatami_ssh/src/{client,server}.rs` | Documentation-only scaffolds for reusable client/server composition |
