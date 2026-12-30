@@ -117,6 +117,12 @@ kh("trusted_question_mark", [pat(NONE, K0, V["h?st.example"])])
 kh("trusted_port_2222", [pat(NONE, K0, V["[host.example]:2222"])], lookup=2)
 kh("trusted_port_wildcard", [pat(NONE, K0, V["[*.example]:2222"])], lookup=2)
 kh("port22_entry_not_2222", [pat(NONE, K0, V["host.example"])], lookup=2)
+kh("revoked_wildcard_port_2222", [pat(REVOKED, K0, V["*.example"])], lookup=2)
+kh(
+    "revoked_hashed_over_port_pin",
+    [pat(NONE, K0, V["[host.example]:2222"]), hashed(REVOKED, K0, 0)],
+    lookup=2,
+)
 kh("negated", [pat(NONE, K0, V["*"], NEG | V["host.example"])])
 kh("negation_only", [pat(NONE, K0, NEG | V["other.example"])])
 kh("hashed_port22", [hashed(NONE, K0, 0)])

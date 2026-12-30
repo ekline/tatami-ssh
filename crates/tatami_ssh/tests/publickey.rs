@@ -189,6 +189,7 @@ fn cancellation_invalidates_a_real_signature_before_and_after_verification() {
 mod unix_agent {
     use super::*;
     use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::DirBuilderExt as _;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -252,19 +253,21 @@ mod unix_agent {
         assert_eq!(&sig_frame[..5], &[0x00, 0x00, 0x00, 0x58, 0x0e]);
 
         let (client_sock, mut peer_sock) = UnixStream::pair().unwrap();
-        let (list_done_tx, list_done_rx) = mpsc::channel();
-        let (allow_sign_tx, allow_sign_rx) = mpsc::channel();
+        let wait = Duration::from_secs(2);
+        let (query_tx, query_rx) = mpsc::channel();
+        let (checked_tx, checked_rx) = mpsc::channel();
 
         let peer = std::thread::spawn(move || {
+            peer_sock.set_read_timeout(Some(wait)).unwrap();
+            peer_sock.set_write_timeout(Some(wait)).unwrap();
             let mut req = [0u8; 5];
             peer_sock.read_exact(&mut req).unwrap();
             assert_eq!(req, [0x00, 0x00, 0x00, 0x01, 0x0b]);
             peer_sock.write_all(&single_ed25519_answer(&key)).unwrap();
-            list_done_tx.send(()).unwrap();
 
             // Wait until the client has emitted the unsigned query; assert no
             // signing request arrived before PK_OK.
-            allow_sign_rx.recv().unwrap();
+            query_rx.recv_timeout(wait).unwrap();
             peer_sock.set_nonblocking(true).unwrap();
             let mut probe = [0u8; 1];
             assert!(
@@ -272,9 +275,7 @@ mod unix_agent {
                 "agent received data before PK_OK"
             );
             peer_sock.set_nonblocking(false).unwrap();
-            peer_sock
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            checked_tx.send(()).unwrap();
 
             let mut got = vec![0u8; expected_req.len()];
             peer_sock.read_exact(&mut got).unwrap();
@@ -289,7 +290,6 @@ mod unix_agent {
         let list = agent
             .list_identities(Instant::now() + Duration::from_secs(2))
             .unwrap();
-        list_done_rx.recv().unwrap();
         let IdentityList::Supported { identities, total } = list else {
             panic!("expected supported Ed25519 identity");
         };
@@ -308,7 +308,9 @@ mod unix_agent {
         let n = attempt.poll_output(&mut out).unwrap().unwrap();
         assert_eq!(n, 111);
         assert!(&out[..n] == hex::<111>(QUERY).as_slice());
-        allow_sign_tx.send(()).unwrap();
+        query_tx.send(()).unwrap();
+        // Keep PK_OK pending until the peer has checked the socket.
+        checked_rx.recv_timeout(wait).unwrap();
 
         let Event::Sign(request) = attempt.receive(&hex::<71>(PK_OK)).unwrap() else {
             panic!("expected signing request");
@@ -505,9 +507,18 @@ mod unix_agent {
             Err(AgentError::Disabled)
         ));
 
-        let dir = std::env::temp_dir().join(format!("tatami-agent-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        // Only clean up paths created by this invocation, even after PID reuse.
+        let pid = std::process::id();
+        let dir = (0..64)
+            .find_map(|n| {
+                let path = std::env::temp_dir().join(format!("tatami-{pid}-{n}"));
+                match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => Some(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("cannot create agent test directory: {e}"),
+                }
+            })
+            .expect("no unused agent test directory");
         let missing = dir.join("missing.sock");
         assert!(matches!(
             UnixAgent::connect(&AgentSource::SocketPath(missing)),
@@ -524,13 +535,15 @@ mod unix_agent {
             assert_eq!(req, [0x00, 0x00, 0x00, 0x01, 0x0b]);
             conn.write_all(&single_ed25519_answer(&key)).unwrap();
         });
-        let mut agent = UnixAgent::connect(&AgentSource::SocketPath(sock_path)).unwrap();
+        let source = AgentSource::SocketPath(sock_path.clone());
+        let mut agent = UnixAgent::connect(&source).unwrap();
         let list = agent
             .list_identities(Instant::now() + Duration::from_secs(2))
             .unwrap();
         peer.join().unwrap();
         assert_eq!(list.identities().len(), 1);
         assert_eq!(list.identities()[0].key_blob(), &key);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_file(sock_path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }
