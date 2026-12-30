@@ -5,6 +5,8 @@
 //! belong here rather than in protocol packages. An OS-backed implementation
 //! is not portable and is not presented as such.
 
+#[cfg(all(unix, feature = "kex"))]
+pub mod agent;
 pub mod environment;
 pub mod files;
 pub mod process;

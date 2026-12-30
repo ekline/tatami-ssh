@@ -96,13 +96,17 @@ show a peer advertising `zlib`; reporting is not negotiation
 ([W-44](docs/decisions.md#w-44--no-ssh-transport-compression-2026-11-20)).
 
 With `kex`, Rust applications can drive one Ed25519 `publickey` attempt via
-`tatami_ssh::auth::PublicKeyAttempt` and a caller-supplied signer. The
-[scripted exchange](crates/tatami_ssh/tests/publickey.rs) tests the portable
-engine in memory. The live TCP diagnostic still stops at service acceptance.
+`tatami_ssh::auth::PublicKeyAttempt` and a caller-supplied signer; with
+`std,kex` on Unix, `tatami_ssh::host::agent` adds an explicit blocking client
+for an existing Unix SSH agent (identity listing and Ed25519 signing over a
+Unix socket, with explicit discovery and per-exchange deadlines). The
+[scripted exchange](crates/tatami_ssh/tests/publickey.rs) exercises both the
+portable engine and the Unix agent adapter against controlled local peers. The
+live TCP diagnostic (`tatami handshake`) still stops at service acceptance.
 See the [architecture guide](docs/architecture.md#embedding-tatami) for the
 boundary between the engine and the transport driver.
 
-Not implemented: live user login, agent access, a TCP SSH server handshake,
+Not implemented: live user login, CLI agent flags, a TCP SSH server handshake,
 writing or enrolling `known_hosts` (or reading `~/.ssh` implicitly),
 `@cert-authority` and host certificates, encrypted host keys, any SSH cipher
 other than `aes128-gcm@openssh.com`, live channels and data flow (only the
@@ -524,5 +528,6 @@ Also deferred: encrypted host keys, agent/HSM signing of server host keys, `@cer
 and host certificates, implicit `~/.ssh` files and enrollment, and SSHFP/DNSSEC
 verification.
 
-Before any early-access sharing or public announcement, Tatami must also complete the
-[OpenSSH CVE review](docs/openssh-cve-review.md).
+Before any early-access sharing or public announcement, complete the
+[historical OpenSSH CVE review](docs/openssh-cve-review.md) for the candidate
+revision.

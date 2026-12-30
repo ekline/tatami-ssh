@@ -1,6 +1,6 @@
 # SSH agents and key policy
 
-Round 9 aims to let an operator sign in using an existing SSH agent. The portable client attempt is implemented; Unix agent access and live login are planned. Tatami does not need to run an agent, forward its socket or read the user's private key to do that.
+Round 9 aims to let an operator sign in using an existing SSH agent. The portable client attempt (9A) and Unix agent adapter (9B) are implemented; live TCP login and stock OpenSSH acceptance (9C) remain planned. Tatami does not need to run an agent, forward its socket or read the user's private key to do that.
 
 ## Today: host trust, not user login
 
@@ -18,9 +18,13 @@ An [embedding application](architecture.md#embedding-tatami) can complete, decli
 
 ### 9B — Unix agent client
 
-Discover the agent through `SSH_AUTH_SOCK`, with an explicit socket override and a way to disable agent use. Start with identity listing and signature requests ([RFC 9987 §§5.5–6](https://www.rfc-editor.org/rfc/rfc9987.html#section-5.5)) and Ed25519. For later RSA support, request SHA-2 explicitly using the corresponding signature flags; never default to SHA-1.
+`tatami_ssh::host::agent` (Unix, `std` + `kex`) implements an explicit, caller-driven blocking client for an existing Unix SSH agent ([RFC 9987 §§5, 5.5–5.6](https://www.rfc-editor.org/rfc/rfc9987.html#section-5)) covering identity listing (types 11/12), Ed25519 signing (types 13/14, flags `0`), and `SSH_AGENT_FAILURE` (type 5).
 
-Bound message lengths before allocation, the number of identities considered and authentication attempts. Check the returned signature scheme and verify the signature against the requested public key and exact input before sending it. Private keys stay in the agent. Ordinary signing does not establish support for [OpenSSH destination restrictions](https://www.openssh.org/agent-restrict.html). Round 8B must [review the QUIC host proof](quic-bootstrap.md#agent-compatibility-question) separately. Never relax restrictions to obtain a signature.
+- **Discovery:** `AgentSource::{Disabled, SocketPath, Environment}`. Only `Environment` consults `SSH_AUTH_SOCK` (`var_os`, preserving native paths); an explicit path never falls back. Callers may also wrap an existing `UnixStream` via `UnixAgent::from_stream`.
+- **Limits and framing:** proposed local limits of 256 KiB per message body (`MAX_MESSAGE_BYTES`, excluding the 4-byte length prefix) and 256 identities (`MAX_IDENTITIES`). Lengths and counts are checked before allocation; trailing bytes, zero-length frames, and malformed Ed25519 blobs fail closed. Well-framed unsupported key formats are skipped while preserving agent order, and empty lists stay distinct from lists with no supported keys. Untrusted comments are discarded and never logged.
+- **Blocking I/O and call sequence:** `list_identities` and `sign(&SigningRequest, deadline)` enforce a finite caller-supplied `Instant` deadline across all reads and writes (note that `UnixStream::connect` itself is a blocking OS call not bounded by per-exchange read/write timeouts). Any truncated, timed-out, malformed, or I/O-failed exchange discards the stream so a late reply cannot satisfy another request. The caller can move the owned `SigningRequest` to a worker thread to await confirmation while servicing SSH events or cancelling, then pass the original handle and `SignerReply::Signature(sig.as_bytes())` (or `SignerReply::Failed` on agent error) to `PublicKeyAttempt::complete_signing` for verification. The [scripted Unix integration tests](../crates/tatami_ssh/tests/publickey.rs) verify this flow without touching a real agent.
+
+For later RSA support, request SHA-2 explicitly using the corresponding signature flags; never default to SHA-1. Private keys stay in the agent. Ordinary signing does not establish support for [OpenSSH destination restrictions](https://www.openssh.org/agent-restrict.html). Round 8B must [review the QUIC host proof](quic-bootstrap.md#agent-compatibility-question) separately. Never relax restrictions to obtain a signature.
 
 ### 9C — Acceptance test
 

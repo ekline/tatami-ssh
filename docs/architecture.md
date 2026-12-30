@@ -136,11 +136,14 @@ blocking driver for that pair. The caller must drive it even when idle so
 rekeying can progress. Acceptance of `ssh-userauth` is **not login**.
 
 With `kex` alone, `tatami_ssh::auth::PublicKeyAttempt` can drive a single
-Ed25519 client attempt with an application-supplied signer. The
-[public API test](../crates/tatami_ssh/tests/publickey.rs) uses a scripted
-peer, not a live transport. The facade's `client` and `server` composition
-remain scaffolds. `OpeningEngine` handles channel opening, not data transfer
-or window accounting. QUIC is diagnostic only; it carries no SSH records.
+Ed25519 client attempt with an application-supplied signer; with `std,kex` on
+Unix, `tatami_ssh::host::agent::UnixAgent` lists Ed25519 identities and answers
+a `SigningRequest` over a Unix socket. The
+[public API test](../crates/tatami_ssh/tests/publickey.rs) uses scripted peers,
+not a live SSH transport or real agent. The facade's `client` and `server`
+composition remain scaffolds. `OpeningEngine` handles channel opening, not data
+transfer or window accounting. QUIC is diagnostic only; it carries no SSH
+records.
 Diagnostic command wrappers and renderers live in `tatami_ssh_cli`. The
 following [W-50](decisions.md#w-50--library-first-ssh-capabilities-2026-12-20)
 goals do not imply a stable Rust API or a crates.io release.
@@ -252,7 +255,7 @@ conformance.
 | `docs/specification-inventory.md` | Which specifications touch which layer, and their status |
 | `docs/openssh-cve-review.md` | Pre-release OpenSSH CVE review requirement and initial log |
 | `docs/quic-observer-readiness.md` | QUIC handshake observer: backend decision, implementation corrections, what remains for an SSH-over-QUIC observer |
-| `crates/tatami_ssh/src/host/` | Bounded file reads (`files`); future environment, process and PTY adapters |
+| `crates/tatami_ssh/src/host/` | Bounded file reads (`files`), Unix SSH agent client (`agent`, Unix + `kex`, 9B); future environment, process and PTY adapters |
 | `crates/tatami_ssh/src/{client,server}.rs` | Documentation-only scaffolds for reusable client/server composition |
 | `docs/` | Architecture, decisions, protocol checkpoint and existing Draft 00 |
 | `scripts/check-workspace.sh` | Local and CI build/feature verification |
@@ -445,7 +448,16 @@ while confirmation is pending. `complete_signing` checks the SSH signature
 against the stored input before `poll_output` releases a signed request.
 Only a subsequent `USERAUTH_SUCCESS` authenticates. Rejection and partial
 success end this attempt without choosing another method.
-(Round 5 moved SPKI conversion here and added `known_hosts`; see below.)
+
+**Unix SSH agent adapter (9B).** `tatami_ssh::host::agent` (Unix, `std` +
+`kex`) implements the RFC 9987 identity-list and Ed25519 signing subset over a
+Unix-domain socket (`UnixAgent::connect` with explicit `AgentSource` discovery
+or `UnixAgent::from_stream`). Message bodies and identity counts are bounded
+before allocation (`MAX_MESSAGE_BYTES = 256 KiB`, `MAX_IDENTITIES = 256`),
+untrusted comments are discarded, per-exchange deadlines govern blocking reads
+and writes (and drop the stream on failure), and callers pass the unwrapped
+`AgentSignature` back to `PublicKeyAttempt::complete_signing` for verification.
+(Round 5 moved SPKI conversion to `tatami_ssh_keys` and added `known_hosts`; see below.)
 
 **Connection (round 4 fix).** `OpeningEngine::handle_open_confirmation`
 now rejects a peer `sender_channel` already in use by a pending or
@@ -528,10 +540,10 @@ after user authentication, or in the proposed QUIC record layer.
    search domains, split DNS; explicit DNSSEC/SSHFP policy (an AD bit from an
    arbitrary resolver is not validation); DNS I/O outside the portable core;
    a pure-Rust stub resolver evaluated, none selected.
-4. **First authenticated command:** [Round 9](agent-and-key-policy.md) starts
-   with the portable `publickey` attempt (9A). A Unix adapter for the
-   operator's agent (9B), live TCP composition and acceptance against stock
-   OpenSSH (9C) remain planned.
+4. **First authenticated command:** [Round 9](agent-and-key-policy.md) has the
+   portable `publickey` attempt (9A) and Unix agent adapter (9B) implemented.
+   Live TCP composition and acceptance against stock OpenSSH (9C) remain
+   planned.
    The [proposed server session policy](server-session-security.md) defines
    launch and cleanup conditions for a same-account fixture before multi-user
    privilege separation. After login, test one non-PTY `session` channel with

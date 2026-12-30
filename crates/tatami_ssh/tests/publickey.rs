@@ -184,3 +184,353 @@ fn cancellation_invalidates_a_real_signature_before_and_after_verification() {
     attempt.cancel().unwrap();
     assert_eq!(attempt.poll_output(&mut [0; MAX_REQUEST_LEN]), Ok(None));
 }
+
+#[cfg(all(unix, feature = "std"))]
+mod unix_agent {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use tatami_ssh::host::agent::{AgentError, AgentSource, IdentityList, UnixAgent};
+
+    const BANNER: &[u8] = b"\x35\0\0\0\x05hello\0\0\0\x02en";
+
+    fn push_ssh_string(dst: &mut Vec<u8>, bytes: &[u8]) {
+        dst.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+        dst.extend_from_slice(bytes);
+    }
+
+    fn key_blob() -> [u8; blob::ED25519_BLOB_LEN] {
+        let mut key = [0u8; blob::ED25519_BLOB_LEN];
+        blob::encode_ed25519_blob(&hex(USER_KEY), &mut key).unwrap();
+        key
+    }
+
+    fn single_ed25519_answer(key: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0x40u32.to_be_bytes());
+        frame.push(0x0c);
+        frame.extend_from_slice(&1u32.to_be_bytes());
+        push_ssh_string(&mut frame, key);
+        push_ssh_string(&mut frame, b"");
+        assert_eq!(frame.len(), 68);
+        assert_eq!(&frame[..5], &[0x00, 0x00, 0x00, 0x40, 0x0c]);
+        frame
+    }
+
+    fn expected_sign_request(key: &[u8]) -> Vec<u8> {
+        let input = hex::<147>(INPUT);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0xd3u32.to_be_bytes());
+        frame.push(0x0d);
+        push_ssh_string(&mut frame, key);
+        push_ssh_string(&mut frame, &input);
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(frame.len(), 215);
+        assert_eq!(&frame[..5], &[0x00, 0x00, 0x00, 0xd3, 0x0d]);
+        frame
+    }
+
+    fn sign_reply_frame(sig_blob: &[u8]) -> Vec<u8> {
+        let body_len = u32::try_from(1 + 4 + sig_blob.len()).unwrap();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&body_len.to_be_bytes());
+        frame.push(0x0e);
+        push_ssh_string(&mut frame, sig_blob);
+        frame
+    }
+
+    #[test]
+    fn lists_identity_waits_for_pk_ok_and_completes_exact_exchange() {
+        let key = key_blob();
+        let expected_req = expected_sign_request(&key);
+        let sig_blob = signature();
+        let sig_frame = sign_reply_frame(&sig_blob);
+        assert_eq!(sig_frame.len(), 92);
+        assert_eq!(&sig_frame[..5], &[0x00, 0x00, 0x00, 0x58, 0x0e]);
+
+        let (client_sock, mut peer_sock) = UnixStream::pair().unwrap();
+        let (list_done_tx, list_done_rx) = mpsc::channel();
+        let (allow_sign_tx, allow_sign_rx) = mpsc::channel();
+
+        let peer = std::thread::spawn(move || {
+            let mut req = [0u8; 5];
+            peer_sock.read_exact(&mut req).unwrap();
+            assert_eq!(req, [0x00, 0x00, 0x00, 0x01, 0x0b]);
+            peer_sock.write_all(&single_ed25519_answer(&key)).unwrap();
+            list_done_tx.send(()).unwrap();
+
+            // Wait until the client has emitted the unsigned query; assert no
+            // signing request arrived before PK_OK.
+            allow_sign_rx.recv().unwrap();
+            peer_sock.set_nonblocking(true).unwrap();
+            let mut probe = [0u8; 1];
+            assert!(
+                matches!(peer_sock.read(&mut probe), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "agent received data before PK_OK"
+            );
+            peer_sock.set_nonblocking(false).unwrap();
+            peer_sock
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+
+            let mut got = vec![0u8; expected_req.len()];
+            peer_sock.read_exact(&mut got).unwrap();
+            assert!(got == expected_req, "agent sign request bytes differ");
+            // Fragment the reply across header and body.
+            peer_sock.write_all(&sig_frame[..2]).unwrap();
+            peer_sock.write_all(&sig_frame[2..10]).unwrap();
+            peer_sock.write_all(&sig_frame[10..]).unwrap();
+        });
+
+        let mut agent = UnixAgent::from_stream(client_sock);
+        let list = agent
+            .list_identities(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        list_done_rx.recv().unwrap();
+        let IdentityList::Supported { identities, total } = list else {
+            panic!("expected supported Ed25519 identity");
+        };
+        assert_eq!(total, 1);
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].key_blob(), &key);
+
+        let mut attempt = PublicKeyAttempt::new(
+            SessionOrigin::TcpExchangeHash,
+            &session_id(),
+            "test",
+            identities[0].key_blob(),
+        )
+        .unwrap();
+        let mut out = [0u8; MAX_REQUEST_LEN];
+        let n = attempt.poll_output(&mut out).unwrap().unwrap();
+        assert_eq!(n, 111);
+        assert!(&out[..n] == hex::<111>(QUERY).as_slice());
+        allow_sign_tx.send(()).unwrap();
+
+        let Event::Sign(request) = attempt.receive(&hex::<71>(PK_OK)).unwrap() else {
+            panic!("expected signing request");
+        };
+        let sig = agent
+            .sign(&request, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        peer.join().unwrap();
+
+        attempt
+            .complete_signing(request, SignerReply::Signature(sig.as_bytes()))
+            .unwrap();
+        let n = attempt.poll_output(&mut out).unwrap().unwrap();
+        assert_eq!(n, 198);
+        assert!(&out[..n] == hex::<198>(SIGNED).as_slice());
+        assert_eq!(attempt.poll_output(&mut out), Ok(None));
+        assert!(!attempt.is_authenticated());
+        assert!(matches!(attempt.receive(&[0x34]), Ok(Event::Authenticated)));
+        assert!(attempt.is_authenticated());
+    }
+
+    #[test]
+    fn mixed_list_with_unsupported_key_still_selects_later_ed25519() {
+        let key = key_blob();
+        let mut rsa_blob = Vec::new();
+        push_ssh_string(&mut rsa_blob, b"ssh-rsa");
+        push_ssh_string(&mut rsa_blob, b"\x01\x00\x01");
+        let mut body = vec![0x0c, 0, 0, 0, 2];
+        push_ssh_string(&mut body, &rsa_blob);
+        push_ssh_string(&mut body, b"rsa-comment");
+        push_ssh_string(&mut body, &key);
+        push_ssh_string(&mut body, b"ed-comment");
+        let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+
+        let (client_sock, mut peer_sock) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut req = [0u8; 5];
+            peer_sock.read_exact(&mut req).unwrap();
+            peer_sock.write_all(&frame).unwrap();
+        });
+        let mut agent = UnixAgent::from_stream(client_sock);
+        let list = agent
+            .list_identities(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        peer.join().unwrap();
+        assert_eq!(list.total(), 2);
+        assert_eq!(list.identities().len(), 1);
+        assert_eq!(list.identities()[0].key_blob(), &key);
+    }
+
+    #[test]
+    fn agent_failure_wrong_scheme_and_invalid_signature_emit_no_signed_payload() {
+        // 1. Agent failure (type 5) -> complete with SignerReply::Failed.
+        let (mut attempt, request) = pending(&session_id());
+        let (client_sock, mut peer_sock) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 215];
+            peer_sock.read_exact(&mut buf).unwrap();
+            peer_sock
+                .write_all(&[0x00, 0x00, 0x00, 0x01, 0x05])
+                .unwrap();
+        });
+        let mut agent = UnixAgent::from_stream(client_sock);
+        let err = agent
+            .sign(&request, Instant::now() + Duration::from_secs(2))
+            .unwrap_err();
+        peer.join().unwrap();
+        assert!(matches!(err, AgentError::AgentFailure));
+        assert_eq!(
+            attempt.complete_signing(request, SignerReply::Failed),
+            Err(Error::SignerFailed)
+        );
+        assert_eq!(attempt.poll_output(&mut [0; MAX_REQUEST_LEN]), Ok(None));
+        assert!(attempt.is_finished() && !attempt.is_authenticated());
+
+        // 2. Wrong signature scheme in agent reply -> rejected by complete_signing.
+        let mut wrong_scheme = signature();
+        wrong_scheme[14] = b'8'; // "ssh-ed25518"
+        let (mut attempt, request) = pending(&session_id());
+        let (client_sock, mut peer_sock) = UnixStream::pair().unwrap();
+        let reply = sign_reply_frame(&wrong_scheme);
+        let peer = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 215];
+            peer_sock.read_exact(&mut buf).unwrap();
+            peer_sock.write_all(&reply).unwrap();
+        });
+        let mut agent = UnixAgent::from_stream(client_sock);
+        let sig = agent
+            .sign(&request, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        peer.join().unwrap();
+        assert_eq!(
+            attempt.complete_signing(request, SignerReply::Signature(sig.as_bytes())),
+            Err(Error::MalformedSignature)
+        );
+        assert_eq!(attempt.poll_output(&mut [0; MAX_REQUEST_LEN]), Ok(None));
+
+        // 3. Invalid Ed25519 signature bytes -> rejected by complete_signing.
+        let mut bad_sig = signature();
+        bad_sig[82] ^= 1;
+        let (mut attempt, request) = pending(&session_id());
+        let (client_sock, mut peer_sock) = UnixStream::pair().unwrap();
+        let reply = sign_reply_frame(&bad_sig);
+        let peer = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 215];
+            peer_sock.read_exact(&mut buf).unwrap();
+            peer_sock.write_all(&reply).unwrap();
+        });
+        let mut agent = UnixAgent::from_stream(client_sock);
+        let sig = agent
+            .sign(&request, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        peer.join().unwrap();
+        assert_eq!(
+            attempt.complete_signing(request, SignerReply::Signature(sig.as_bytes())),
+            Err(Error::InvalidSignature)
+        );
+        assert_eq!(attempt.poll_output(&mut [0; MAX_REQUEST_LEN]), Ok(None));
+    }
+
+    #[test]
+    fn worker_signing_allows_banners_and_cancellation_before_late_reply() {
+        let sig_frame = sign_reply_frame(&signature());
+
+        // (a) Main thread services banners while worker waits for confirmation,
+        // then completes signing when the reply arrives.
+        let (mut attempt, request) = pending(&session_id());
+        let (client_sock, mut peer_sock) = UnixStream::pair().unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reply = sig_frame.clone();
+        let peer = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 215];
+            peer_sock.read_exact(&mut buf).unwrap();
+            seen_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            peer_sock.write_all(&reply).unwrap();
+        });
+        let worker = std::thread::spawn(move || {
+            let mut agent = UnixAgent::from_stream(client_sock);
+            let res = agent.sign(&request, Instant::now() + Duration::from_secs(2));
+            (request, res)
+        });
+        seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(attempt.poll_output(&mut [0; MAX_REQUEST_LEN]), Ok(None));
+        assert!(matches!(attempt.receive(BANNER), Ok(Event::Banner(_))));
+        release_tx.send(()).unwrap();
+        let (request, sig) = worker.join().unwrap();
+        peer.join().unwrap();
+        attempt
+            .complete_signing(request, SignerReply::Signature(sig.unwrap().as_bytes()))
+            .unwrap();
+        let mut out = [0u8; MAX_REQUEST_LEN];
+        let n = attempt.poll_output(&mut out).unwrap().unwrap();
+        assert_eq!(n, 198);
+        assert!(&out[..n] == hex::<198>(SIGNED).as_slice());
+
+        // (b) Main thread cancels while worker is waiting; late valid reply is
+        // rejected as stale and emits no signed payload.
+        let (mut attempt, request) = pending(&session_id());
+        let (client_sock, mut peer_sock) = UnixStream::pair().unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 215];
+            peer_sock.read_exact(&mut buf).unwrap();
+            seen_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            peer_sock.write_all(&sig_frame).unwrap();
+        });
+        let worker = std::thread::spawn(move || {
+            let mut agent = UnixAgent::from_stream(client_sock);
+            let res = agent.sign(&request, Instant::now() + Duration::from_secs(2));
+            (request, res)
+        });
+        seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        attempt.cancel().unwrap();
+        release_tx.send(()).unwrap();
+        let (request, sig) = worker.join().unwrap();
+        peer.join().unwrap();
+        assert_eq!(
+            attempt.complete_signing(request, SignerReply::Signature(sig.unwrap().as_bytes())),
+            Err(Error::StaleSigningRequest)
+        );
+        assert_eq!(attempt.poll_output(&mut out), Ok(None));
+        assert!(matches!(attempt.receive(&[0x34]), Err(Error::Finished)));
+    }
+
+    #[test]
+    fn connect_by_explicit_path_and_disabled_never_touch_operator_agent() {
+        assert!(matches!(
+            UnixAgent::connect(&AgentSource::Disabled),
+            Err(AgentError::Disabled)
+        ));
+
+        let dir = std::env::temp_dir().join(format!("tatami-agent-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.sock");
+        assert!(matches!(
+            UnixAgent::connect(&AgentSource::SocketPath(missing)),
+            Err(AgentError::Io(_))
+        ));
+
+        let sock_path = dir.join("agent.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let key = key_blob();
+        let peer = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = [0u8; 5];
+            conn.read_exact(&mut req).unwrap();
+            assert_eq!(req, [0x00, 0x00, 0x00, 0x01, 0x0b]);
+            conn.write_all(&single_ed25519_answer(&key)).unwrap();
+        });
+        let mut agent = UnixAgent::connect(&AgentSource::SocketPath(sock_path)).unwrap();
+        let list = agent
+            .list_identities(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        peer.join().unwrap();
+        assert_eq!(list.identities().len(), 1);
+        assert_eq!(list.identities()[0].key_blob(), &key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
