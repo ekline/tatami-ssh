@@ -4,6 +4,8 @@
 
 **Evidence today.** The [QUIC handshake observer](quic-observer-readiness.md) demonstrates QUIC v1, TLS 1.3, ALPN negotiation, raw server keys, shared SSH trust decisions and availability of the regular TLS exporter. It opens no application stream and sends no SSH bytes. Its example ALPN `tatami-diag/0`, UDP 4433 default and discarded exporter probe do not bootstrap SSH. The [workspace decisions](decisions.md) on identification (W-12), identity (W-36–W-43) and compression (W-44) remain in force. Everything below about the new wire profile is proposed.
 
+[Future PKIX authentication](tatami-ssh-long-term-goals.md#2-explore-pkix-server-authentication-for-ssh-over-quic) is a separate research question. The profile below still requires a raw public key.
+
 ## 1. Transport and trust gate
 
 - Use QUIC v1 directly over UDP, without HTTP/3. Default to configurable port **22**. [IANA assigns UDP/22 to SSH](https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.xhtml?page=1); that does not standardize this binding.

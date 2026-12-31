@@ -48,6 +48,25 @@ portability layers and feature policy, and `docs/decisions.md` for workspace
 decisions. Protocol design state lives in
 `docs/tatami-ssh-design-state-checkpoint.md`.
 
+## Developer quick start
+
+GNU Make is optional. From the repository root, run `make` to list targets
+or `make -n build` to see the underlying command.
+
+```sh
+make build                 # target/debug/{tatami,tatamid}
+make test                  # workspace tests with default features
+make fmt-check clippy      # check formatting and lint without editing
+make test-login            # require disposable OpenSSH login on Unix
+make ci                    # scripts/check-workspace.sh
+```
+
+Use `make release` for optimized binaries. Cargo settings work as usual,
+for example `make build CARGO_BUILD_JOBS=2`. `make check-msrv` uses an
+installed Rust 1.85.0 via rustup. See [Checks](#checks) for OpenSSH
+prerequisites and [Fuzzing](#fuzzing) for toolchain setup. For example,
+`make fuzz-run TARGET=known_hosts SECONDS=60` runs a bounded campaign.
+
 ## Status
 
 Round 6 established shared server identity over SSH/TCP and QUIC/TLS. The

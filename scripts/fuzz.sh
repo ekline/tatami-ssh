@@ -3,7 +3,7 @@
 #
 # Usage:
 #   scripts/fuzz.sh list
-#   scripts/fuzz.sh build
+#   scripts/fuzz.sh build [TARGET]
 #   scripts/fuzz.sh lint          (fmt, clippy -D warnings, harness unit tests)
 #   scripts/fuzz.sh replay [TARGET...]
 #   scripts/fuzz.sh smoke [SECONDS]
@@ -111,6 +111,14 @@ cmd_list() {
 }
 
 cmd_build() {
+    [ $# -le 1 ] || usage
+    if [ $# -eq 1 ]; then
+        ws=$(workspace_of "$1")
+        print_config
+        # shellcheck disable=SC2046
+        run_cargo_fuzz build $(fuzz_dir_args "$ws") "$1"
+        return
+    fi
     print_config
     for ws in $workspaces; do
         echo "==> build fuzz/$ws"
