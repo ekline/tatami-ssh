@@ -11,6 +11,7 @@ use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -180,14 +181,17 @@ enum SignerFailure {
     Declined,
 }
 
-#[test]
-fn tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key() {
-    let Some(fx) = RunningFixture::setup(
-        "tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key",
-    ) else {
-        return;
-    };
+#[derive(Default)]
+struct AttemptCounts {
+    agent_setups: usize,
+    signer_calls: Arc<AtomicUsize>,
+}
 
+fn login_with_stock_agent(
+    fx: &RunningFixture,
+    pin: Sha256Fingerprint,
+    counts: &mut AttemptCounts,
+) -> Result<AuthenticatedTcpClient, EstablishError> {
     // Private key was deleted before connecting.
     assert!(
         matches!(
@@ -201,18 +205,12 @@ fn tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key() {
     let deadline = Instant::now() + Duration::from_secs(10);
 
     // 1. Establish verified ssh-userauth session against real OpenSSH sshd.
-    let session = TcpSession::connect(
-        "127.0.0.1",
-        fx.sshd.port,
-        &PinnedSha256(fx.host_pin),
-        None,
-        &cfg,
-    )
-    .expect("establish verified ssh-userauth TCP session");
+    let session = TcpSession::connect("127.0.0.1", fx.sshd.port, &PinnedSha256(pin), None, &cfg)?;
 
     // 2. Only after verified service acceptance, connect to the disposable
     // stock ssh-agent by explicit socket path, list identities, and select the
     // exact expected user Ed25519 key blob.
+    counts.agent_setups += 1;
     let source = AgentSource::SocketPath(fx.agent.socket_path().to_path_buf());
     let mut agent = UnixAgent::connect(&source).expect("connect to disposable ssh-agent");
     let identities = agent
@@ -224,8 +222,7 @@ fn tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key() {
         .to_vec();
 
     // 3. Drive authentication using exactly one signature from stock ssh-agent.
-    static SIGN_COUNT: AtomicUsize = AtomicUsize::new(0);
-    SIGN_COUNT.store(0, Ordering::SeqCst);
+    let signer_calls = Arc::clone(&counts.signer_calls);
 
     let client = drive_with_worker_signer(
         session,
@@ -233,7 +230,7 @@ fn tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key() {
         &selected,
         deadline,
         move |req, dl| {
-            SIGN_COUNT.fetch_add(1, Ordering::SeqCst);
+            signer_calls.fetch_add(1, Ordering::SeqCst);
             agent
                 .sign(req, dl)
                 .map(|sig| sig.as_bytes().to_vec())
@@ -242,8 +239,23 @@ fn tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key() {
     )
     .expect("authenticate over TCP with stock ssh-agent");
 
+    Ok(client)
+}
+
+#[test]
+fn tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key() {
+    let Some(fx) = RunningFixture::setup(
+        "tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key",
+    ) else {
+        return;
+    };
+
+    let mut counts = AttemptCounts::default();
+    let client = login_with_stock_agent(&fx, fx.host_pin, &mut counts)
+        .expect("establish verified ssh-userauth TCP session");
+    assert_eq!(counts.agent_setups, 1);
     assert_eq!(
-        SIGN_COUNT.load(Ordering::SeqCst),
+        counts.signer_calls.load(Ordering::SeqCst),
         1,
         "exactly one agent signature must be requested"
     );
@@ -288,18 +300,10 @@ fn negative_cases_reject_cleanly_without_fallback_or_premature_signing() {
 
     // ---- Case 1: Wrong host pin fails handshake before any userauth or signing ----
     let wrong_pin: Sha256Fingerprint = flip_pin(&fx.host_pin.to_string()).parse().unwrap();
-    let signer_calls = AtomicUsize::new(0);
-    let establish_res = TcpSession::connect(
-        "127.0.0.1",
-        fx.sshd.port,
-        &PinnedSha256(wrong_pin),
-        None,
-        &cfg,
-    );
-    if establish_res.is_ok() {
-        signer_calls.fetch_add(1, Ordering::SeqCst);
-    }
-    assert_eq!(signer_calls.load(Ordering::SeqCst), 0);
+    let mut counts = AttemptCounts::default();
+    let establish_res = login_with_stock_agent(&fx, wrong_pin, &mut counts);
+    assert_eq!(counts.agent_setups, 0);
+    assert_eq!(counts.signer_calls.load(Ordering::SeqCst), 0);
     assert!(
         matches!(
             establish_res,

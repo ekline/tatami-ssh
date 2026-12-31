@@ -563,6 +563,24 @@ fn strict_reset_does_not_replenish_the_send_budget_or_reopen_extensions() {
 }
 
 #[test]
+fn unarmed_success_permanently_closes_late_ext_info() {
+    for rekey in [false, true] {
+        let mut live = Live::new(strict(), 64);
+        live.feed(&[msg::USERAUTH_SUCCESS]);
+        live.payload(&[msg::USERAUTH_SUCCESS]);
+        if rekey {
+            let (reply, next) = live.start(Start::Peer, &plain().i_s, 1, &HOST);
+            live.feed(&reply);
+            live.writes(1);
+            live.feed(&[msg::NEWKEYS]);
+            assert_eq!(live.step(), ServiceStep::Rekeyed);
+            live.keys = next;
+        }
+        assert!(live.client.allow_late_ext_info().is_err());
+    }
+}
+
+#[test]
 fn late_ext_info_requires_armed_signed_reply_and_immediate_success() {
     fn custom_ext_info(algs: &[u8], extra_name: &[u8]) -> Vec<u8> {
         let mut p = alloc::vec![msg::EXT_INFO, 0, 0, 0, 2];

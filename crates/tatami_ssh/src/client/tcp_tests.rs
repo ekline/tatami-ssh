@@ -106,6 +106,9 @@ struct ScriptedDriver {
     late_armed_count: usize,
     rekey_count: usize,
     sent: Vec<Vec<u8>>,
+    writes: Rc<Cell<usize>>,
+    buffered: VecDeque<ScriptStep>,
+    after_write: VecDeque<(usize, ScriptStep)>,
     inbound: VecDeque<ScriptStep>,
 }
 
@@ -120,8 +123,16 @@ impl ScriptedDriver {
             late_armed_count: 0,
             rekey_count: 0,
             sent: Vec::new(),
+            writes: Rc::default(),
+            buffered: VecDeque::new(),
+            after_write: VecDeque::new(),
             inbound: VecDeque::new(),
         }
+    }
+
+    fn reply_after_write(&mut self, write: usize, bytes: &[u8]) {
+        self.after_write
+            .push_back((write, ScriptStep::Packet(bytes.to_vec())));
     }
 
     fn push_packet(&mut self, bytes: &[u8]) {
@@ -146,6 +157,15 @@ impl DriverConn for ScriptedDriver {
             return Err(ServiceIoError::Busy);
         }
         self.sent.push(payload.to_vec());
+        self.writes.set(self.sent.len());
+        while self
+            .after_write
+            .front()
+            .is_some_and(|(n, _)| *n == self.sent.len())
+        {
+            self.buffered
+                .push_back(self.after_write.pop_front().unwrap().1);
+        }
         Ok(())
     }
 
@@ -175,7 +195,15 @@ impl DriverConn for ScriptedDriver {
             if self.clock.now() >= deadline {
                 return Err(ServiceIoError::TimedOut);
             }
-            let Some(step) = self.inbound.pop_front() else {
+            // An expired poll can drain a previous read, but cannot start a new one.
+            let step = self.buffered.pop_front().or_else(|| {
+                if self.clock.now() < poll_until {
+                    self.inbound.pop_front()
+                } else {
+                    None
+                }
+            });
+            let Some(step) = step else {
                 let target = poll_until.min(deadline);
                 if target > self.clock.now() {
                     self.clock.now.set(target);
@@ -271,12 +299,12 @@ impl DriverConn for ScriptedDriver {
                         });
                         continue;
                     }
-                    if self.late_window == LateWindow::Armed {
-                        self.late_window = match number {
-                            msg::USERAUTH_BANNER => LateWindow::Armed,
-                            msg::USERAUTH_SUCCESS => LateWindow::Done,
-                            _ => LateWindow::Closed,
-                        };
+                    if p == [msg::USERAUTH_SUCCESS] {
+                        self.late_window = LateWindow::Done;
+                    } else if self.late_window == LateWindow::Armed
+                        && number != msg::USERAUTH_BANNER
+                    {
+                        self.late_window = LateWindow::Closed;
                     }
                     return Ok(DriveOutcome::Event(ServiceEvent::Payload(p)));
                 }
@@ -316,6 +344,86 @@ fn ext_info_bytes(sig_algs: &[u8], extra: Option<(&[u8], &[u8])>) -> Vec<u8> {
         push(&mut out, v);
     }
     out
+}
+
+#[test]
+fn buffered_pk_ok_at_handoff_is_rejected_before_query() {
+    let clock = ControlledClock::new();
+    let mut driver = ScriptedDriver::new(clock.clone(), None);
+    driver
+        .buffered
+        .push_back(ScriptStep::Packet(hex::<71>(PK_OK).to_vec()));
+    let writes = driver.writes.clone();
+    let mut core = new_core(clock.clone(), driver, Duration::from_secs(10));
+    assert!(matches!(
+        core.step(clock.now() + Duration::from_secs(1)),
+        Err(LoginError::Auth(crate::auth::Error::UnexpectedMessage(
+            msg::USERAUTH_PK_OK
+        )))
+    ));
+    assert_eq!(writes.get(), 0);
+}
+
+#[test]
+fn buffered_success_with_pk_ok_cannot_count_as_signed_reply() {
+    for immediate in [false, true] {
+        let clock = ControlledClock::new();
+        let mut driver = ScriptedDriver::new(clock.clone(), None);
+        driver.reply_after_write(1, &hex::<71>(PK_OK));
+        driver.reply_after_write(1, &[msg::USERAUTH_SUCCESS]);
+        let writes = driver.writes.clone();
+        let mut core = new_core(clock.clone(), driver, Duration::from_secs(10));
+        let poll = clock.now() + Duration::from_secs(1);
+        let Ok(CoreProgress::Sign(req)) = core.step(poll) else {
+            panic!("expected Sign")
+        };
+        if immediate {
+            core.complete_signing(req, SignerReply::Signature(&signature_blob()))
+                .unwrap();
+        }
+        assert!(matches!(
+            core.step(poll),
+            Err(LoginError::Auth(crate::auth::Error::UnexpectedMessage(
+                msg::USERAUTH_SUCCESS
+            )))
+        ));
+        assert_eq!(writes.get(), 1);
+        assert!(core.connection.is_none());
+    }
+}
+
+#[test]
+fn buffered_banner_and_rekey_preserve_pending_sends() {
+    let clock = ControlledClock::new();
+    let mut driver = ScriptedDriver::new(clock.clone(), None);
+    driver
+        .buffered
+        .push_back(ScriptStep::Packet(b"\x35\0\0\0\x02hi\0\0\0\0".to_vec()));
+    driver.reply_after_write(1, &hex::<71>(PK_OK));
+    driver.reply_after_write(2, &[msg::USERAUTH_SUCCESS]);
+    let mut core = new_core(clock.clone(), driver, Duration::from_secs(10));
+    let poll = clock.now() + Duration::from_secs(1);
+    assert!(matches!(core.step(poll), Ok(CoreProgress::Banner { .. })));
+    assert!(core.connection.as_ref().unwrap().sent.is_empty());
+    let Ok(CoreProgress::Sign(req)) = core.step(poll) else {
+        panic!("expected Sign")
+    };
+    assert!(req.input() == hex::<147>(INPUT));
+    core.connection
+        .as_mut()
+        .unwrap()
+        .buffered
+        .push_back(ScriptStep::Rekeyed);
+    core.complete_signing(req, SignerReply::Signature(&signature_blob()))
+        .unwrap();
+    let Ok(CoreProgress::Authenticated(conn)) = core.step(poll) else {
+        panic!("expected success")
+    };
+    assert_eq!(conn.rekey_count, 1);
+    assert_eq!(conn.late_armed_count, 1);
+    assert_eq!(conn.sent.len(), 2);
+    assert!(conn.sent[0] == hex::<111>(QUERY));
+    assert!(conn.sent[1] == hex::<198>(SIGNED));
 }
 
 #[test]
@@ -673,8 +781,8 @@ fn success_and_following_protected_packet_in_one_batch_preserves_next_packet() {
     let next_packet = b"\x50\0\0\0\x0efirst-postauth".to_vec();
     {
         let conn = core.connection.as_mut().unwrap();
-        conn.push_packet(&[0x34]);
-        conn.push_packet(&next_packet);
+        conn.reply_after_write(2, &[0x34]);
+        conn.reply_after_write(2, &next_packet);
     }
     let deadline = core.deadline;
     let Ok(CoreProgress::Authenticated(mut conn)) = core.step(clock.now() + Duration::from_secs(1))

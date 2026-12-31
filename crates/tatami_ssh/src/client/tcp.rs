@@ -738,6 +738,18 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
         Ok(())
     }
 
+    fn drive(&mut self, wake: Instant) -> Result<DriveOutcome, LoginError> {
+        match self
+            .connection
+            .as_mut()
+            .expect("checked active")
+            .drive_until(wake, self.deadline)
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(e) => self.terminate_transport(e),
+        }
+    }
+
     fn step(&mut self, poll_until: Instant) -> Result<CoreProgress<C>, LoginError> {
         loop {
             self.check_active()?;
@@ -763,7 +775,16 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
                 }
             }
 
-            if let Some(pending) = &self.pending_out {
+            // poll_output advanced the attempt, but a complete packet left by
+            // an earlier read cannot answer this write. Drain without waiting
+            // for fresh input, keeping the original hard deadline.
+            let wake = poll_until.min(self.deadline);
+            let mut outcome = if self.pending_out.is_some() {
+                self.drive(self.clock.now())?
+            } else {
+                self.drive(wake)?
+            };
+            if let (DriveOutcome::Idle, Some(pending)) = (&outcome, &self.pending_out) {
                 let kind = pending.kind;
                 let send_res = self
                     .connection
@@ -790,18 +811,8 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
                     }
                     Err(e) => return self.terminate_transport(e),
                 }
+                outcome = self.drive(wake)?;
             }
-
-            let wake = poll_until.min(self.deadline);
-            let outcome = match self
-                .connection
-                .as_mut()
-                .expect("checked active")
-                .drive_until(wake, self.deadline)
-            {
-                Ok(o) => o,
-                Err(e) => return self.terminate_transport(e),
-            };
 
             match outcome {
                 DriveOutcome::Idle => {

@@ -377,12 +377,13 @@ impl ServiceTransport {
             // Before the peer proposal, messages sent before it saw our
             // KEXINIT may still arrive. Deliver one at a time, never queue.
             50..=255 if matches!(core.phase, Phase::Established | Phase::ServerKexInit) => {
-                if self.late_ext == LateExtInfo::Armed {
-                    self.late_ext = match number {
-                        msg::USERAUTH_BANNER => LateExtInfo::Armed,
-                        msg::USERAUTH_SUCCESS => LateExtInfo::Done,
-                        _ => LateExtInfo::Closed,
-                    };
+                if core.config.service == algorithms::SSH_USERAUTH
+                    && number == msg::USERAUTH_SUCCESS
+                    && Success::decode(&p).is_ok()
+                {
+                    self.late_ext = LateExtInfo::Done;
+                } else if self.late_ext == LateExtInfo::Armed && number != msg::USERAUTH_BANNER {
+                    self.late_ext = LateExtInfo::Closed;
                 }
                 return Ok(Some(ServiceStep::Payload(p)));
             }

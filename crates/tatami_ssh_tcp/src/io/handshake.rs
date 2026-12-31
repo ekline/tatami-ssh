@@ -1621,6 +1621,27 @@ mod tests {
     }
 
     #[test]
+    fn immediate_poll_delivers_coalesced_success_without_a_second_read() {
+        let mut sealer = Sealer::new(&strict().key_d, &strict().iv_b);
+        let _ = sealer.seal(&ext_info_payload());
+        let _ = sealer.seal(&service_accept_payload(b"ssh-userauth"));
+        let mut batch = sealer.seal(&[60]); // Opaque to the service transport.
+        batch.extend(sealer.seal(&[52]));
+        let (mut live, _) = scheduled(&[], std::vec![data(&batch)], std::vec![]);
+        let hard = live.started + ms(100);
+        assert_eq!(
+            live.drive(hard, &mut client_rng()).unwrap(),
+            ServiceEvent::Payload(std::vec![60])
+        );
+        assert_eq!(
+            live.drive_until(live.clock.now(), hard, &mut client_rng())
+                .unwrap(),
+            DriveOutcome::Event(ServiceEvent::Payload(std::vec![52]))
+        );
+        assert_eq!(live.conn.read_timeouts.len(), 1);
+    }
+
+    #[test]
     fn drive_until_wakes_nonterminally_honors_earlier_rekey_and_drains_buffered_packets() {
         let mut sealer = Sealer::new(&strict().key_d, &strict().iv_b);
         let _ = sealer.seal(&ext_info_payload());

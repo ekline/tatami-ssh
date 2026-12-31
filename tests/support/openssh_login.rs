@@ -8,11 +8,13 @@
 //! environment variables.
 
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write as _};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::TcpListener;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,6 +25,104 @@ pub const SSH_ADD: &str = "/usr/bin/ssh-add";
 
 const SSHD_CANDIDATES: &[&str] = &["/usr/sbin/sshd", "/usr/bin/sshd"];
 const ID_BIN: &str = "/usr/bin/id";
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Only the parent ends are nonblocking. Unlike blocking pipe readers, these
+// never need to wait for EOF from a descriptor inherited by another process.
+fn capture_stream() -> io::Result<(UnixStream, Stdio)> {
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    Ok((reader, Stdio::from(OwnedFd::from(writer))))
+}
+
+fn drain(stream: &mut UnixStream, bytes: &mut Vec<u8>) -> io::Result<()> {
+    let mut buf = [0; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                // Bound memory and polling latency even for a continuous writer.
+                if bytes.len() + n > 1024 * 1024 {
+                    return Err(io::Error::other("fixture command output exceeded 1 MiB"));
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+// Never format the command: ssh-keygen arguments include the passphrase.
+fn run_short(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let (mut out, stdout_fd) = capture_stream()?;
+    let (mut err, stderr_fd) = capture_stream()?;
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout_fd)
+        .stderr(stderr_fd)
+        .spawn()?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let result = (|| loop {
+        // Check exit before draining so the final writes are always collected.
+        let status = child.try_wait()?;
+        drain(&mut out, &mut stdout)?;
+        drain(&mut err, &mut stderr)?;
+        if let Some(status) = status {
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("fixture command timed out after {timeout:?}"),
+            ));
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        child.wait()?;
+    }
+    result
+}
+
+#[test]
+fn short_command_captures_both_streams() {
+    let out = run_short(
+        Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", "printf '%0262144d' 0; printf '%0262144d' 1 >&2"]),
+        COMMAND_TIMEOUT,
+    )
+    .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, vec![b'0'; 262144]);
+    assert_eq!(out.stderr.len(), 262144);
+    assert_eq!(out.stderr.last(), Some(&b'1'));
+}
+
+#[test]
+fn short_command_times_out() {
+    let start = Instant::now();
+    let error = run_short(
+        Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", "exec /bin/sleep 10", "not-for-logs"]),
+        Duration::from_millis(100),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert!(!error.to_string().contains("not-for-logs"));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
 
 fn is_executable(path: &str) -> bool {
     fs::metadata(path)
@@ -44,11 +144,14 @@ fn current_unprivileged_account() -> Result<TestAccount, String> {
     if !is_executable(ID_BIN) {
         return Err(format!("{ID_BIN} is not executable"));
     }
-    let uid_out = Command::new(ID_BIN)
-        .arg("-u")
-        .env("LC_ALL", "C")
-        .output()
-        .map_err(|e| format!("failed to run `{ID_BIN} -u`: {e}"))?;
+    let uid_out = run_short(
+        Command::new(ID_BIN)
+            .env_clear()
+            .arg("-u")
+            .env("LC_ALL", "C"),
+        COMMAND_TIMEOUT,
+    )
+    .map_err(|e| format!("failed to run `{ID_BIN} -u`: {e}"))?;
     if !uid_out.status.success() {
         return Err(format!("`{ID_BIN} -u` exited with {}", uid_out.status));
     }
@@ -62,11 +165,14 @@ fn current_unprivileged_account() -> Result<TestAccount, String> {
         ));
     }
 
-    let name_out = Command::new(ID_BIN)
-        .arg("-un")
-        .env("LC_ALL", "C")
-        .output()
-        .map_err(|e| format!("failed to run `{ID_BIN} -un`: {e}"))?;
+    let name_out = run_short(
+        Command::new(ID_BIN)
+            .env_clear()
+            .arg("-un")
+            .env("LC_ALL", "C"),
+        COMMAND_TIMEOUT,
+    )
+    .map_err(|e| format!("failed to run `{ID_BIN} -un`: {e}"))?;
     if !name_out.status.success() {
         return Err(format!("`{ID_BIN} -un` exited with {}", name_out.status));
     }
@@ -163,22 +269,18 @@ pub fn generate_ed25519_key(
     passphrase: &str,
     comment: &str,
 ) -> PublicIdentity {
-    let out = Command::new(SSH_KEYGEN)
-        .env_clear()
-        .env("HOME", home_dir)
-        .env("PATH", "/usr/bin:/bin")
-        .env("LC_ALL", "C")
-        .args(["-q", "-t", "ed25519", "-N", passphrase, "-C", comment, "-f"])
-        .arg(private_path)
-        .stdin(Stdio::null())
-        .output()
-        .expect("spawn ssh-keygen");
-    assert!(
-        out.status.success(),
-        "ssh-keygen failed ({}): {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = run_short(
+        Command::new(SSH_KEYGEN)
+            .env_clear()
+            .env("HOME", home_dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .args(["-q", "-t", "ed25519", "-N", passphrase, "-C", comment, "-f"])
+            .arg(private_path),
+        COMMAND_TIMEOUT,
+    )
+    .expect("run ssh-keygen");
+    assert!(out.status.success(), "ssh-keygen failed ({})", out.status);
 
     let pub_path = private_path.with_extension("pub");
     let pub_line = fs::read_to_string(&pub_path).expect("read generated .pub file");
@@ -187,16 +289,17 @@ pub fn generate_ed25519_key(
     assert_eq!(alg, "ssh-ed25519");
     let pub_b64 = parts.next().expect("base64 blob in .pub").to_string();
 
-    let fp_out = Command::new(SSH_KEYGEN)
-        .env_clear()
-        .env("HOME", home_dir)
-        .env("PATH", "/usr/bin:/bin")
-        .env("LC_ALL", "C")
-        .arg("-lf")
-        .arg(&pub_path)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run ssh-keygen -lf");
+    let fp_out = run_short(
+        Command::new(SSH_KEYGEN)
+            .env_clear()
+            .env("HOME", home_dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .arg("-lf")
+            .arg(&pub_path),
+        COMMAND_TIMEOUT,
+    )
+    .expect("run ssh-keygen -lf");
     assert!(fp_out.status.success(), "ssh-keygen -lf failed");
     let fp_text = String::from_utf8_lossy(&fp_out.stdout);
     let fingerprint = fp_text
@@ -377,23 +480,24 @@ impl DisposableAgent {
             f.sync_all().expect("sync askpass helper");
         }
 
-        let add_out = Command::new(SSH_ADD)
-            .env_clear()
-            .env("HOME", home_dir)
-            .env("PATH", "/usr/bin:/bin")
-            .env("LC_ALL", "C")
-            .env("SSH_AUTH_SOCK", &self.socket_path)
-            .env("SSH_ASKPASS", &askpass_path)
-            .env("SSH_ASKPASS_REQUIRE", "force")
-            .arg(private_key_path)
-            .stdin(Stdio::null())
-            .output()
-            .expect("spawn ssh-add");
+        let add_out = run_short(
+            Command::new(SSH_ADD)
+                .env_clear()
+                .env("HOME", home_dir)
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C")
+                .env("SSH_AUTH_SOCK", &self.socket_path)
+                .env("SSH_ASKPASS", &askpass_path)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .arg(private_key_path),
+            COMMAND_TIMEOUT,
+        );
 
         // Always remove sensitive files before asserting command status.
         fs::remove_file(&askpass_path).expect("delete askpass helper");
         fs::remove_file(private_key_path).expect("delete user private key");
 
+        let add_out = add_out.expect("run ssh-add");
         assert!(
             add_out.status.success(),
             "ssh-add failed ({})",
@@ -438,16 +542,17 @@ fn sshd_config_value<'a>(config: &'a str, directive: &str) -> Option<&'a str> {
 }
 
 fn supports_per_source_penalties(sshd: &str, home_dir: &Path, host_key: &Path) -> bool {
-    let out = Command::new(sshd)
-        .env_clear()
-        .env("HOME", home_dir)
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("LC_ALL", "C")
-        .args(["-T", "-f", "/dev/null", "-h"])
-        .arg(host_key)
-        .stdin(Stdio::null())
-        .output()
-        .expect("probe sshd -T");
+    let out = run_short(
+        Command::new(sshd)
+            .env_clear()
+            .env("HOME", home_dir)
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("LC_ALL", "C")
+            .args(["-T", "-f", "/dev/null", "-h"])
+            .arg(host_key),
+        COMMAND_TIMEOUT,
+    )
+    .expect("probe sshd -T");
     assert!(
         out.status.success(),
         "sshd -T probe failed ({}): {}",
@@ -538,16 +643,17 @@ impl LoginSshd {
 
             // Validate effective configuration with `sshd -T` using the same
             // arguments before launching the daemon.
-            let check_out = Command::new(sshd)
-                .env_clear()
-                .env("HOME", home_dir)
-                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-                .env("LC_ALL", "C")
-                .arg("-T")
-                .args(&common_args)
-                .stdin(Stdio::null())
-                .output()
-                .expect("run sshd -T validation");
+            let check_out = run_short(
+                Command::new(sshd)
+                    .env_clear()
+                    .env("HOME", home_dir)
+                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                    .env("LC_ALL", "C")
+                    .arg("-T")
+                    .args(&common_args),
+                COMMAND_TIMEOUT,
+            )
+            .expect("run sshd -T validation");
             assert!(
                 check_out.status.success(),
                 "sshd -T rejected login fixture config ({}): {}",
