@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 use tatami_ssh_keys::trust::TrustDecision;
 use tatami_ssh_wire::msg;
 
-use crate::negotiate::{KexPolicy, NegotiationError};
+use crate::negotiate::{KexMethod, KexPolicy, NegotiationError};
+use tatami_ssh_keys::SignatureScheme;
 
 const HYBRID: &[u8] = b"mlkem768x25519-sha256";
 const CLASSICAL: &[u8] = b"curve25519-sha256";
@@ -159,7 +160,7 @@ fn write(service: &mut ServiceTransport, rng: &mut QueueRng, peer: &mut Peer) ->
 }
 
 fn traffic(service: &mut ServiceTransport, peer: &mut Peer, round: u8) {
-    assert_eq!(service.session_id().as_bytes(), &peer.session);
+    assert!(service.session_id().as_bytes() == &peer.session);
     assert_eq!(service.host_identity().blob, rsa_host_key());
     let wire = service.send(&[192, round]).unwrap();
     assert_eq!(peer.open.open(&wire), (alloc::vec![192, round], wire.len()));
@@ -172,8 +173,14 @@ fn traffic(service: &mut ServiceTransport, peer: &mut Peer, round: u8) {
 #[test]
 fn classical_to_hybrid_then_fresh_hybrid_with_retained_rsa_provider() {
     let (mut service, mut peer) = establish(KexPolicy::PreferHybrid, CLASSICAL);
+    let initial = service.initial_exchange();
+    assert_eq!(initial.kex_method(), KexMethod::Curve25519);
+    assert_eq!(initial.host_key_scheme(), SignatureScheme::RsaSha2_512);
+    assert_eq!(service.last_rekey(), None);
+    assert_eq!(service.current_exchange(), initial);
     traffic(&mut service, &mut peer, 1);
     for round in [11, 21, 31, 41] {
+        let previous = service.last_rekey();
         let mut rng = QueueRng::new(&[
             &[round; 16],
             &[round + 1; 32],
@@ -201,13 +208,27 @@ fn classical_to_hybrid_then_fresh_hybrid_with_retained_rsa_provider() {
                 service.step(&mut rng),
                 Err(ServiceError::Transport(HandshakeOutcome::SignatureInvalid))
             ));
+            assert_eq!(service.initial_exchange(), initial);
+            assert_eq!(service.last_rekey(), previous);
             assert!(service.send(&[192]).is_err());
             return;
         }
         service.feed(&peer.seal.seal(&reply)).unwrap();
         assert_eq!(write(&mut service, &mut rng, &mut peer), [21]);
+        assert_eq!(service.last_rekey(), previous);
+        assert_eq!(service.current_exchange(), previous.unwrap_or(initial));
         service.feed(&peer.seal.seal(&[21])).unwrap();
         assert!(matches!(service.step(&mut rng), Ok(ServiceStep::Rekeyed)));
+        let completed = service.last_rekey().unwrap();
+        let expected = if method == HYBRID {
+            KexMethod::MlKem768X25519
+        } else {
+            KexMethod::Curve25519
+        };
+        assert_eq!(completed.kex_method(), expected);
+        assert_eq!(completed.host_key_scheme(), SignatureScheme::RsaSha2_512);
+        assert_eq!(service.initial_exchange(), initial);
+        assert_eq!(service.current_exchange(), completed);
         peer = next;
         traffic(&mut service, &mut peer, round);
     }
@@ -225,6 +246,11 @@ fn automatic_hybrid_rekey_counts_large_method_packets() {
     let mut c = service
         .schedule(policy, LifetimeQuota::Unlimited, now, now)
         .unwrap();
+    let initial = c.initial_exchange();
+    assert_eq!(initial.kex_method(), KexMethod::MlKem768X25519);
+    assert_eq!(initial.host_key_scheme(), SignatureScheme::RsaSha2_512);
+    assert_eq!(c.current_exchange(), initial);
+    assert_eq!(c.last_rekey(), None);
     let wire = c.send(now, &[192, 1]).unwrap();
     assert_eq!(peer.open.open(&wire), (alloc::vec![192, 1], wire.len()));
     assert!(c.is_rekeying());
@@ -251,6 +277,8 @@ fn automatic_hybrid_rekey_counts_large_method_packets() {
     let reply = peer.seal.seal(&reply);
     c.feed(now, &reply).unwrap();
     assert_eq!(write(&mut c).0, [21]);
+    assert_eq!(c.last_rekey(), None);
+    assert_eq!(c.current_exchange(), initial);
     assert_eq!((c.sent().packets, c.sent().bytes), (0, 0));
     assert_eq!(
         (c.received().packets, c.received().bytes),
@@ -258,7 +286,10 @@ fn automatic_hybrid_rekey_counts_large_method_packets() {
     );
     c.feed(now, &peer.seal.seal(&[21])).unwrap();
     assert_eq!(c.step(now, &mut rng).unwrap(), ServiceStep::Rekeyed);
-    assert_eq!(c.session_id().as_bytes(), &next.session);
+    assert_eq!(c.initial_exchange(), initial);
+    assert_eq!(c.last_rekey(), Some(initial));
+    assert_eq!(c.current_exchange(), initial);
+    assert!(c.session_id().as_bytes() == &next.session);
     assert_eq!(c.host_identity().blob, rsa_host_key());
     let wire = c.send(now, &[192, 2]).unwrap();
     assert_eq!(next.open.open(&wire), (alloc::vec![192, 2], wire.len()));
@@ -298,4 +329,14 @@ fn require_hybrid_refuses_classical_rekey() {
     ));
     assert!(service.step(&mut rng).is_err());
     assert!(service.send(&[192]).is_err());
+    assert_eq!(
+        service.initial_exchange().kex_method(),
+        KexMethod::MlKem768X25519
+    );
+    assert_eq!(
+        service.initial_exchange().host_key_scheme(),
+        SignatureScheme::RsaSha2_512
+    );
+    assert_eq!(service.last_rekey(), None);
+    assert_eq!(service.current_exchange(), service.initial_exchange());
 }

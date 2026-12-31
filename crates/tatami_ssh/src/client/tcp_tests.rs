@@ -416,7 +416,7 @@ fn buffered_banner_and_rekey_preserve_pending_sends() {
         .push_back(ScriptStep::Rekeyed);
     core.complete_signing(req, SignerReply::Signature(&signature_blob()))
         .unwrap();
-    let Ok(CoreProgress::Authenticated(conn)) = core.step(poll) else {
+    let Ok(CoreProgress::Authenticated(conn, SignatureScheme::Ed25519)) = core.step(poll) else {
         panic!("expected success")
     };
     assert_eq!(conn.rekey_count, 1);
@@ -467,7 +467,7 @@ fn busy_at_query_or_signed_request_retries_identical_bytes_once_and_rejects_prem
     // Late EXT_INFO must NOT be armed before the signed request is sent.
     assert_eq!(core.connection.as_ref().unwrap().late_armed_count, 0);
 
-    let Ok(CoreProgress::Authenticated(conn)) = core.step(poll) else {
+    let Ok(CoreProgress::Authenticated(conn, SignatureScheme::Ed25519)) = core.step(poll) else {
         panic!("expected Authenticated after second Rekeyed");
     };
     assert_eq!(conn.rekey_count, 2);
@@ -561,7 +561,8 @@ fn confirmation_held_while_banner_and_rekey_arrive_uses_original_sid_and_one_sig
         .unwrap();
     core.connection.as_mut().unwrap().push_packet(&[0x34]);
 
-    let Ok(CoreProgress::Authenticated(conn)) = core.step(clock.now() + Duration::from_millis(50))
+    let Ok(CoreProgress::Authenticated(conn, SignatureScheme::Ed25519)) =
+        core.step(clock.now() + Duration::from_millis(50))
     else {
         panic!("expected Authenticated");
     };
@@ -704,7 +705,8 @@ fn early_late_both_and_neither_ext_info_succeed_while_invalid_placements_fail() 
             core.connection.as_mut().unwrap().push_packet(&late_wire);
         }
         core.connection.as_mut().unwrap().push_packet(&[0x34]);
-        let Ok(CoreProgress::Authenticated(conn)) = core.step(clock.now() + Duration::from_secs(1))
+        let Ok(CoreProgress::Authenticated(conn, SignatureScheme::Ed25519)) =
+            core.step(clock.now() + Duration::from_secs(1))
         else {
             panic!("expected Authenticated for ({has_early}, {has_late})");
         };
@@ -785,7 +787,8 @@ fn success_and_following_protected_packet_in_one_batch_preserves_next_packet() {
         conn.reply_after_write(2, &next_packet);
     }
     let deadline = core.deadline;
-    let Ok(CoreProgress::Authenticated(mut conn)) = core.step(clock.now() + Duration::from_secs(1))
+    let Ok(CoreProgress::Authenticated(mut conn, SignatureScheme::Ed25519)) =
+        core.step(clock.now() + Duration::from_secs(1))
     else {
         panic!("expected Authenticated");
     };

@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use rand_core::CryptoRngCore;
+use tatami_ssh_keys::SignatureScheme;
 use tatami_ssh_keys::trust::HostIdentity;
 use tatami_ssh_wire::transport::{
     Debug as DebugMsg, Disconnect, Ignore, Unimplemented, disconnect_reason,
@@ -15,7 +16,36 @@ use tatami_ssh_wire::{algorithms, msg};
 use super::engine::Core;
 use super::outcome::{HandshakeOutcome, Phase, ProtocolViolation};
 use super::report::{ExtInfoSummary, HostIdentityOwned};
+use crate::negotiate::KexMethod;
 use crate::transcript::SessionId;
+
+/// Algorithms used by a completed, host-verified TCP key exchange.
+/// This describes neither a proposal nor the user's authentication signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompletedExchange {
+    method: KexMethod,
+    host_scheme: SignatureScheme,
+}
+
+impl CompletedExchange {
+    pub(super) fn from_core(core: &Core) -> Option<Self> {
+        let selected = core.exchange.negotiated()?;
+        Some(Self {
+            method: selected.kex_method()?,
+            host_scheme: selected.host_key_scheme()?,
+        })
+    }
+
+    /// The negotiated key exchange method.
+    pub fn kex_method(self) -> KexMethod {
+        self.method
+    }
+
+    /// The verified host signature scheme, not just the public key format.
+    pub fn host_key_scheme(self) -> SignatureScheme {
+        self.host_scheme
+    }
+}
 
 /// One action for the owner of an established service. After handling any
 /// action, step again before reading the socket.
@@ -95,6 +125,7 @@ impl core::error::Error for ServiceError {
 pub struct ServiceTransport {
     pub(super) core: Core,
     session: Session,
+    last_rekey: Option<CompletedExchange>,
     requested: bool,
     late_ext: LateExtInfo,
     failure: Option<ServiceError>,
@@ -111,11 +142,9 @@ enum LateExtInfo {
     Done,
 }
 
-/// What the initial exchange fixed for the lifetime of the connection. The
-/// handshake holds each of these as an `Option` while it runs; a transport
-/// is only ever built from all three, so nothing after the handoff has to
-/// ask whether they exist.
+/// Verified facts retained across replacement of the working exchange.
 pub(super) struct Session {
+    pub(super) initial: CompletedExchange,
     /// `H` of the first exchange. A rekey never replaces it.
     pub(super) id: SessionId,
     /// The host key the caller's trust policy accepted. Every rekey must
@@ -143,10 +172,26 @@ impl ServiceTransport {
         Self {
             core,
             session,
+            last_rekey: None,
             requested: false,
             late_ext: LateExtInfo::Closed,
             failure: None,
         }
+    }
+
+    /// The verified initial exchange, unchanged by rekeying.
+    pub fn initial_exchange(&self) -> CompletedExchange {
+        self.session.initial
+    }
+
+    /// Last completed rekey, or `None` until the first [`ServiceStep::Rekeyed`].
+    pub fn last_rekey(&self) -> Option<CompletedExchange> {
+        self.last_rekey
+    }
+
+    /// Latest completed exchange, excluding any rekey in progress.
+    pub fn current_exchange(&self) -> CompletedExchange {
+        self.last_rekey.unwrap_or(self.session.initial)
     }
 
     /// Identifier from the initial key exchange, for the upper-layer protocol.
@@ -235,9 +280,27 @@ impl ServiceTransport {
     pub fn step(&mut self, rng: &mut dyn CryptoRngCore) -> Result<ServiceStep, ServiceError> {
         loop {
             if let Some(event) = self.step_one(rng)? {
+                if matches!(event, ServiceStep::Rekeyed) {
+                    self.commit_rekey()?;
+                }
                 return Ok(event);
             }
         }
+    }
+
+    // Publish only when returning Rekeyed: the scheduler can still reject
+    // the exchange after peer NEWKEYS (for example, an expired sending key).
+    pub(super) fn commit_rekey(&mut self) -> Result<(), ServiceError> {
+        self.live(|s| {
+            let exchange = CompletedExchange::from_core(&s.core).ok_or(
+                HandshakeOutcome::UnexpectedMessage {
+                    number: msg::NEWKEYS,
+                    phase: s.core.phase,
+                },
+            )?;
+            s.last_rekey = Some(exchange);
+            Ok(())
+        })
     }
 
     // Yield even on generic transport traffic so the scheduler can evaluate

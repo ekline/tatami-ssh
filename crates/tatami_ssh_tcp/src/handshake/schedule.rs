@@ -11,7 +11,7 @@ use tatami_ssh_keys::trust::HostIdentity;
 use super::engine::Core;
 use super::outcome::Phase;
 use super::report::ExtInfoSummary;
-use super::service::{ServiceError, ServiceStep, ServiceTransport};
+use super::service::{CompletedExchange, ServiceError, ServiceStep, ServiceTransport};
 use crate::gcm::{LENGTH_LEN, MAX_KEY_BYTES, MAX_KEY_PACKETS, TAG_LEN};
 use crate::transcript::SessionId;
 
@@ -207,6 +207,18 @@ impl ScheduledTransport {
     pub fn received(&self) -> KeyUsage {
         self.received
     }
+    /// Verified algorithms from the initial exchange, unchanged by rekey.
+    pub fn initial_exchange(&self) -> CompletedExchange {
+        self.inner.initial_exchange()
+    }
+    /// Most recent completed rekey, or `None` before one completes.
+    pub fn last_rekey(&self) -> Option<CompletedExchange> {
+        self.inner.last_rekey()
+    }
+    /// Last completed rekey or, if none, the initial exchange.
+    pub fn current_exchange(&self) -> CompletedExchange {
+        self.inner.current_exchange()
+    }
     /// Original session identifier, unchanged by rekey.
     pub fn session_id(&self) -> &SessionId {
         self.inner.session_id()
@@ -311,6 +323,9 @@ impl ScheduledTransport {
                 s.wakeup = deadline(now, s.policy.completion_timeout)?;
             }
             s.evaluate(now)?;
+            if matches!(action, Some(ServiceStep::Rekeyed)) {
+                s.inner.commit_rekey()?;
+            }
             Ok(action)
         })
     }

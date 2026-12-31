@@ -143,7 +143,7 @@ pub use report::{
 };
 pub use schedule::{KeyUsage, LifetimeQuota, RekeyPolicy, ScheduleError, ScheduledTransport};
 use service::Session;
-pub use service::{ServiceError, ServiceStep, ServiceTransport};
+pub use service::{CompletedExchange, ServiceError, ServiceStep, ServiceTransport};
 
 pub(super) fn decode_ext_info(
     payload: &[u8],
@@ -460,11 +460,13 @@ impl ClientHandshake {
         ) else {
             return None;
         };
+        let initial = CompletedExchange::from_core(&self.core)?;
         let mut core = self.core;
         core.phase = Phase::Established;
         Some(ServiceTransport::new(
             core,
             Session {
+                initial,
                 id,
                 identity,
                 ext_info,

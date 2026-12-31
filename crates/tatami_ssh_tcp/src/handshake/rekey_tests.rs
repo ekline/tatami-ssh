@@ -1211,6 +1211,8 @@ mod scheduled {
         assert_eq!(open(&mut keys, &write(&mut c, ZERO, &mut rng)), [21]);
         c.feed(SECOND, &keys.s2c.seal(&[21])).unwrap();
         assert_eq!(c.step(SECOND, &mut rng), Err(ScheduleError::TimedOut));
+        assert_eq!(c.last_rekey(), None);
+        assert_eq!(c.current_exchange(), c.initial_exchange());
         assert_eq!(c.send(SECOND, RETRY), Err(ScheduleError::TimedOut));
     }
 

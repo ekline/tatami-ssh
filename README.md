@@ -482,7 +482,14 @@ hybrid support fail that job. To request the same check locally:
 ```sh
 TATAMI_REQUIRE_OPENSSH_HYBRID=1 cargo test --locked -p tatami_ssh_tcp \
   --features std,kex --test openssh_handshake
+TATAMI_REQUIRE_OPENSSH_HYBRID=1 make test-login
 ```
+
+**[Round 9D.0](docs/agent-and-key-policy.md#9d--post-quantum-signatures):**
+The TCP library completed a stock-agent login against OpenSSH 10.6p1 with
+mandatory `mlkem768x25519-sha256` and classical Ed25519 host and user
+signatures. A classical-only peer failed with `NoCommonKex` before the client
+contacted the agent. This is not composite authentication or a CLI login.
 
 **Hybrid KEX validation (2026-12-05):** The Rust 1.100.0 host gate passed
 923 test executions across feature sets with both OpenSSH requirements set.

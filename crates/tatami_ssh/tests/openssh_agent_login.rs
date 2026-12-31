@@ -1,4 +1,4 @@
-//! Round 9C acceptance tests: live Ed25519 TCP user authentication against a
+//! Classical and hybrid KEX with live Ed25519 TCP user authentication against a
 //! disposable stock OpenSSH `sshd` and `ssh-agent` using only the `tatami_ssh`
 //! public facade, with the user's private key file deleted before connecting.
 
@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use base64ct::{Base64, Encoding as _};
 use openssh_login::{
-    DisposableAgent, LoginSshd, PrivateDir, PublicIdentity, flip_pin, generate_ed25519_key,
-    prerequisites,
+    DisposableAgent, LoginSshd, PrivateDir, PublicIdentity, ServerKex, flip_pin,
+    generate_ed25519_key, prerequisites,
 };
 
 use tatami_ssh::auth::{Error as AuthError, SignerReply, SigningRequest};
@@ -28,18 +28,18 @@ use tatami_ssh::client::{
     TcpClientConfig, TcpSession, select_agent_identity,
 };
 use tatami_ssh::host::agent::{AgentError, AgentSource, IdentityList, UnixAgent};
-use tatami_ssh::keys::Sha256Fingerprint;
 use tatami_ssh::keys::trust::{PinnedSha256, UntrustedReason};
-use tatami_ssh::tcp::handshake::{HandshakeConfig, HandshakeOutcome};
+use tatami_ssh::keys::{Sha256Fingerprint, SignatureScheme};
+use tatami_ssh::tcp::handshake::{HandshakeConfig, HandshakeOutcome, ScheduledTransport};
 use tatami_ssh::tcp::io::handshake::{HandshakeEnd, HandshakeIo};
-use tatami_ssh::tcp::negotiate::KexPolicy;
+use tatami_ssh::tcp::negotiate::{KexMethod, KexPolicy, NegotiationError};
 
 const DISPOSABLE_PASSPHRASE: &str = "tatami-9c-disposable-test-passphrase-42";
 
-fn classical_client_config() -> TcpClientConfig {
+fn client_config(kex_policy: KexPolicy) -> TcpClientConfig {
     TcpClientConfig {
         handshake: HandshakeConfig {
-            kex_policy: KexPolicy::ClassicalOnly,
+            kex_policy,
             ..HandshakeConfig::default()
         },
         io: HandshakeIo {
@@ -60,11 +60,12 @@ struct RunningFixture {
     user_priv_path: std::path::PathBuf,
     agent: DisposableAgent,
     sshd: LoginSshd,
+    server_kex: ServerKex,
 }
 
 impl RunningFixture {
-    fn setup(test_name: &str) -> Option<Self> {
-        let (sshd_bin, account) = prerequisites(test_name)?;
+    fn setup(test_name: &str, server_kex: ServerKex) -> Option<Self> {
+        let (sshd_bin, account) = prerequisites(test_name, server_kex)?;
         assert_ne!(account.uid, 0, "fixture must not run as root");
         let dir = PrivateDir::claim("t9c");
 
@@ -104,7 +105,8 @@ impl RunningFixture {
             &host_key_path,
             &auth_keys_path,
             &account.username,
-        );
+            server_kex,
+        )?;
 
         Some(Self {
             dir,
@@ -115,7 +117,21 @@ impl RunningFixture {
             user_priv_path,
             agent,
             sshd,
+            server_kex,
         })
+    }
+
+    fn assert_initial_exchange(&self, transport: &ScheduledTransport) {
+        let expected = match self.server_kex {
+            ServerKex::ClassicalOnly => KexMethod::Curve25519,
+            ServerKex::HybridOnly => KexMethod::MlKem768X25519,
+        };
+        let initial = transport.initial_exchange();
+        assert_eq!(initial.kex_method(), expected);
+        assert_eq!(initial.host_key_scheme(), SignatureScheme::Ed25519);
+        assert_eq!(transport.host_identity().sha256, self.host_pin);
+        assert!(transport.last_rekey().is_none());
+        assert_eq!(transport.current_exchange(), initial);
     }
 }
 
@@ -190,6 +206,7 @@ struct AttemptCounts {
 fn login_with_stock_agent(
     fx: &RunningFixture,
     pin: Sha256Fingerprint,
+    cfg: &TcpClientConfig,
     counts: &mut AttemptCounts,
 ) -> Result<AuthenticatedTcpClient, EstablishError> {
     // Private key was deleted before connecting.
@@ -201,11 +218,11 @@ fn login_with_stock_agent(
         "user private key file must already be deleted before Tatami connects"
     );
 
-    let cfg = classical_client_config();
     let deadline = Instant::now() + Duration::from_secs(10);
 
     // 1. Establish verified ssh-userauth session against real OpenSSH sshd.
-    let session = TcpSession::connect("127.0.0.1", fx.sshd.port, &PinnedSha256(pin), None, &cfg)?;
+    let session = TcpSession::connect("127.0.0.1", fx.sshd.port, &PinnedSha256(pin), None, cfg)?;
+    fx.assert_initial_exchange(session.transport().expect("live verified TCP transport"));
 
     // 2. Only after verified service acceptance, connect to the disposable
     // stock ssh-agent by explicit socket path, list identities, and select the
@@ -216,10 +233,11 @@ fn login_with_stock_agent(
     let identities = agent
         .list_identities(deadline)
         .expect("list identities from disposable ssh-agent");
+    assert_eq!(identities.total(), 1);
     let selected = select_agent_identity(&identities, &fx.user_key_blob)
-        .expect("select expected Ed25519 identity")
-        .key_blob()
-        .to_vec();
+        .expect("select expected Ed25519 identity");
+    assert_eq!(selected.scheme(), SignatureScheme::Ed25519);
+    assert!(selected.key_blob() == fx.user_key_blob.as_slice());
 
     // 3. Drive authentication using exactly one signature from stock ssh-agent.
     let signer_calls = Arc::clone(&counts.signer_calls);
@@ -227,7 +245,7 @@ fn login_with_stock_agent(
     let client = drive_with_worker_signer(
         session,
         &fx.username,
-        &selected,
+        selected.key_blob(),
         deadline,
         move |req, dl| {
             signer_calls.fetch_add(1, Ordering::SeqCst);
@@ -246,12 +264,28 @@ fn login_with_stock_agent(
 fn tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key() {
     let Some(fx) = RunningFixture::setup(
         "tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key",
+        ServerKex::ClassicalOnly,
     ) else {
         return;
     };
+    assert_stock_agent_login(&fx, KexPolicy::ClassicalOnly);
+}
 
+#[test]
+fn require_hybrid_login_with_stock_openssh_agent() {
+    let Some(fx) = RunningFixture::setup(
+        "require_hybrid_login_with_stock_openssh_agent",
+        ServerKex::HybridOnly,
+    ) else {
+        return;
+    };
+    assert_stock_agent_login(&fx, KexPolicy::RequireHybrid);
+    eprintln!("9D.0 HYBRID LOGIN OK");
+}
+
+fn assert_stock_agent_login(fx: &RunningFixture, policy: KexPolicy) {
     let mut counts = AttemptCounts::default();
-    let client = login_with_stock_agent(&fx, fx.host_pin, &mut counts)
+    let client = login_with_stock_agent(fx, fx.host_pin, &client_config(policy), &mut counts)
         .expect("establish verified ssh-userauth TCP session");
     assert_eq!(counts.agent_setups, 1);
     assert_eq!(
@@ -262,7 +296,13 @@ fn tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key() {
     let transport = client
         .transport()
         .expect("authenticated TCP transport remains live");
-    assert_eq!(transport.host_identity().sha256, fx.host_pin);
+    fx.assert_initial_exchange(transport);
+    assert_eq!(client.user_signature_scheme(), SignatureScheme::Ed25519);
+    assert!(
+        !fx.user_priv_path
+            .try_exists()
+            .expect("check private key absence")
+    );
 
     // 4. Close the authenticated connection cleanly without opening a channel.
     client
@@ -271,21 +311,45 @@ fn tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key() {
 
     // 5. Corroborate in sshd's log that the intended user and Ed25519 key
     // fingerprint were accepted.
-    let expected_log = format!("Accepted publickey for {}", fx.username);
+    let expected_log = format!("Accepted publickey for {} from 127.0.0.1 ", fx.username);
     let (found, log) = fx.sshd.wait_for_log(&expected_log, Duration::from_secs(5));
     assert!(
-        found,
-        "sshd log did not record accepted publickey login:\n{log}"
+        found
+            && log.lines().any(|line| {
+                line.contains(&expected_log)
+                    && line
+                        .split_whitespace()
+                        .any(|word| word == fx.user_pub.fingerprint)
+            }),
+        "sshd did not accept the expected username and key on the same log entry"
     );
-    assert!(
-        log.contains(&fx.user_pub.fingerprint),
-        "sshd log did not record expected user key fingerprint {}:\n{log}",
-        fx.user_pub.fingerprint
-    );
+}
 
-    eprintln!(
-        "Round 9C OK: authenticated user `{}` against loopback sshd (port {}) via stock ssh-agent (private key absent, 1 Ed25519 signature, user key {})",
-        fx.username, fx.sshd.port, fx.user_pub.fingerprint
+#[test]
+fn require_hybrid_rejects_classical_only_peer_before_agent_setup() {
+    let Some(fx) = RunningFixture::setup(
+        "require_hybrid_rejects_classical_only_peer_before_agent_setup",
+        ServerKex::ClassicalOnly,
+    ) else {
+        return;
+    };
+    let mut counts = AttemptCounts::default();
+    let result = login_with_stock_agent(
+        &fx,
+        fx.host_pin,
+        &client_config(KexPolicy::RequireHybrid),
+        &mut counts,
+    );
+    assert_eq!(counts.agent_setups, 0);
+    assert_eq!(counts.signer_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(
+            result,
+            Err(EstablishError::Handshake(HandshakeEnd::Finished(
+                HandshakeOutcome::NegotiationFailed(NegotiationError::NoCommonKex)
+            )))
+        ),
+        "expected NoCommonKex before userauth"
     );
 }
 
@@ -293,15 +357,16 @@ fn tcp_login_succeeds_with_stock_openssh_agent_and_deleted_private_key() {
 fn negative_cases_reject_cleanly_without_fallback_or_premature_signing() {
     let Some(fx) = RunningFixture::setup(
         "negative_cases_reject_cleanly_without_fallback_or_premature_signing",
+        ServerKex::ClassicalOnly,
     ) else {
         return;
     };
-    let cfg = classical_client_config();
+    let cfg = client_config(KexPolicy::ClassicalOnly);
 
     // ---- Case 1: Wrong host pin fails handshake before any userauth or signing ----
     let wrong_pin: Sha256Fingerprint = flip_pin(&fx.host_pin.to_string()).parse().unwrap();
     let mut counts = AttemptCounts::default();
-    let establish_res = login_with_stock_agent(&fx, wrong_pin, &mut counts);
+    let establish_res = login_with_stock_agent(&fx, wrong_pin, &cfg, &mut counts);
     assert_eq!(counts.agent_setups, 0);
     assert_eq!(counts.signer_calls.load(Ordering::SeqCst), 0);
     assert!(
@@ -313,7 +378,7 @@ fn negative_cases_reject_cleanly_without_fallback_or_premature_signing() {
                 }
             )))
         ),
-        "expected FingerprintMismatch before userauth, got {establish_res:?}"
+        "expected FingerprintMismatch before userauth"
     );
 
     // ---- Case 2: Missing socket, empty agent, and no selected identity ----
@@ -396,7 +461,7 @@ fn negative_cases_reject_cleanly_without_fallback_or_premature_signing() {
     );
     assert!(
         matches!(unauth_res, Err(LoginError::Rejected { .. })),
-        "expected LoginError::Rejected for unauthorized key, got {unauth_res:?}"
+        "expected LoginError::Rejected for unauthorized key"
     );
 
     // ---- Case 4: Agent returns failure type 5 after real sshd PK_OK ----
@@ -430,9 +495,11 @@ fn negative_cases_reject_cleanly_without_fallback_or_premature_signing() {
         s_fail.write_all(&[0, 0, 0, 1, 5]).unwrap();
     });
     let mut fail_agent = UnixAgent::from_stream(c_fail);
-    let agent_err = fail_agent.sign(&req, dl).unwrap_err();
+    assert!(matches!(
+        fail_agent.sign(&req, dl),
+        Err(AgentError::AgentFailure)
+    ));
     t_fail.join().unwrap();
-    assert!(matches!(agent_err, AgentError::AgentFailure));
     let complete_err = login
         .complete_signing(req, SignerReply::Failed)
         .unwrap_err();
@@ -536,6 +603,6 @@ fn negative_cases_reject_cleanly_without_fallback_or_premature_signing() {
     let log = fx.sshd.log_text();
     assert!(
         !log.contains("Accepted publickey"),
-        "no negative case may authenticate:\n{log}"
+        "no negative case may authenticate"
     );
 }

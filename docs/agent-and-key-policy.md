@@ -39,8 +39,27 @@ For later RSA support, request SHA-2 explicitly using the corresponding signatur
 
 ### 9D — Post-quantum signatures
 
-Follow the [proposed PQC migration stages](tatami-ssh-pqc-roadmap.md). First prove
-the 9C login with mandatory hybrid KEX. Add `ssh-mldsa44-ed25519` and
+**9D.0 — hybrid KEX with classical Ed25519 host and user signatures.**
+Before `TcpSession::connect` or `establish`, set `config.handshake.kex_policy`
+on `tatami_ssh::client::TcpClientConfig` to
+`tatami_ssh::tcp::negotiate::KexPolicy::RequireHybrid`. This applies to the
+initial exchange and every rekey. The default remains `PreferHybrid`.
+
+On `TcpSession`, `TcpPublicKeyLogin` or `AuthenticatedTcpClient`, use
+`transport()` while the connection is open. `initial_exchange()` and
+`current_exchange()` return `tatami_ssh::tcp::handshake::CompletedExchange`;
+`last_rekey()` returns `None` until the first completed rekey. Read
+`kex_method()` and `host_key_scheme()` from these values, not from the
+proposal or the key format. Only `AuthenticatedTcpClient` reports
+`user_signature_scheme()`; rekeying does not change that login result.
+
+The disposable OpenSSH 10.6p1 tests reached `USERAUTH_SUCCESS` with both
+`curve25519-sha256` (classical control) and `mlkem768x25519-sha256` (required
+hybrid), each with one stock-agent signature. With the correct pin but only
+classical KEX available, `RequireHybrid` returned `NoCommonKex` before client
+agent setup or signing. Rekey evidence is scripted, not a live OpenSSH rekey.
+
+**Later [PQC migration stages](tatami-ssh-pqc-roadmap.md).** Add `ssh-mldsa44-ed25519` and
 `ssh-mldsa87-p384` as distinct SSH key and signature schemes. Track [the SSHM composite signatures draft](https://datatracker.ietf.org/doc/draft-ietf-sshm-composite-sigs/)
 and record the revision tested. Evaluate Rust providers for verification,
 `no_std` support, dependency cost, and the workspace MSRV. Keep shared

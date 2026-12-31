@@ -100,9 +100,9 @@ use std::time::Instant;
 use crate::auth::{
     Event, MAX_REQUEST_LEN, PublicKeyAttempt, SessionOrigin, SignerReply, SigningRequest,
 };
-use crate::keys::SignatureProvider;
 use crate::keys::trust::HostTrustPolicy;
 use crate::keys::wire::{algorithms, msg};
+use crate::keys::{SignatureProvider, SignatureScheme};
 use crate::tcp::handshake::{HandshakeConfig, LifetimeQuota, RekeyPolicy, ScheduledTransport};
 use crate::tcp::io::ConnectError;
 use crate::tcp::io::handshake::{
@@ -404,6 +404,7 @@ impl std::error::Error for LoginError {
 /// protected packets already buffered after `SSH_MSG_USERAUTH_SUCCESS`.
 pub struct AuthenticatedTcpClient {
     connection: Box<ServiceConnection>,
+    user_scheme: SignatureScheme,
 }
 
 impl fmt::Debug for AuthenticatedTcpClient {
@@ -415,6 +416,13 @@ impl fmt::Debug for AuthenticatedTcpClient {
 }
 
 impl AuthenticatedTcpClient {
+    /// The locally verified user signature scheme accepted by the server.
+    /// Transport rekeys do not change the successful login's scheme.
+    #[must_use]
+    pub fn user_signature_scheme(&self) -> SignatureScheme {
+        self.user_scheme
+    }
+
     /// Borrows the underlying [`ServiceConnection`].
     #[must_use]
     pub fn connection(&self) -> &ServiceConnection {
@@ -519,9 +527,10 @@ impl TcpPublicKeyLogin {
             }),
             CoreProgress::Sign(req) => Ok(LoginProgress::Sign(req)),
             CoreProgress::Idle => Ok(LoginProgress::Idle),
-            CoreProgress::Authenticated(connection) => {
+            CoreProgress::Authenticated(connection, user_scheme) => {
                 Ok(LoginProgress::Authenticated(AuthenticatedTcpClient {
                     connection: Box::new(connection),
+                    user_scheme,
                 }))
             }
         }
@@ -670,7 +679,7 @@ enum CoreProgress<C> {
     },
     Sign(SigningRequest),
     Idle,
-    Authenticated(C),
+    Authenticated(C, SignatureScheme),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -686,7 +695,7 @@ struct LoginCore<C, K> {
     attempt: PublicKeyAttempt,
     deadline: Instant,
     pending_out: Option<PendingOut>,
-    signed_verified: bool,
+    verified_scheme: Option<SignatureScheme>,
     terminal: Option<TerminalState>,
 }
 
@@ -698,7 +707,7 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
             attempt,
             deadline,
             pending_out: None,
-            signed_verified: false,
+            verified_scheme: None,
             terminal: None,
         }
     }
@@ -758,7 +767,7 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
                 let mut buf = [0u8; MAX_REQUEST_LEN];
                 match self.attempt.poll_output(&mut buf) {
                     Ok(Some(len)) => {
-                        let kind = if self.signed_verified {
+                        let kind = if self.verified_scheme.is_some() {
                             OutgoingKind::Signed
                         } else {
                             OutgoingKind::Query
@@ -862,9 +871,17 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
                             )
                         }
                         Ok(Event::Authenticated) => {
+                            let Some(scheme) = self.verified_scheme else {
+                                return self.terminate(
+                                    TerminalState::Failed,
+                                    LoginError::Auth(crate::auth::Error::UnexpectedMessage(
+                                        msg::USERAUTH_SUCCESS,
+                                    )),
+                                );
+                            };
                             let conn = self.connection.take().expect("checked active");
                             self.terminal = Some(TerminalState::Failed);
-                            Ok(CoreProgress::Authenticated(conn))
+                            Ok(CoreProgress::Authenticated(conn, scheme))
                         }
                         Err(e) => self.terminate(TerminalState::Failed, LoginError::Auth(e)),
                     };
@@ -879,9 +896,10 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
         reply: SignerReply<'_>,
     ) -> Result<(), LoginError> {
         self.check_active()?;
+        let scheme = request.scheme();
         match self.attempt.complete_signing(request, reply) {
             Ok(()) => {
-                self.signed_verified = true;
+                self.verified_scheme = Some(scheme);
                 Ok(())
             }
             Err(crate::auth::Error::SignerDeclined) => {

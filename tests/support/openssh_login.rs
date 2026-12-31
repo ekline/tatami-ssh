@@ -1,5 +1,5 @@
 //! Disposable OpenSSH login fixture (`sshd`, `ssh-agent`, `ssh-add`,
-//! `ssh-keygen`) for Round 9C acceptance tests.
+//! `ssh-keygen`) for classical and hybrid login acceptance tests.
 //!
 //! Separate from `tests/support/openssh.rs`, which enforces `DenyUsers=*` for
 //! diagnostic-only tests. All directories, sockets, temporary keys, askpass
@@ -161,7 +161,7 @@ fn current_unprivileged_account() -> Result<TestAccount, String> {
         .map_err(|e| format!("cannot parse UID: {e}"))?;
     if uid == 0 {
         return Err(String::from(
-            "running as root (UID 0); Round 9C fixture requires an unprivileged test account",
+            "running as root (UID 0); login fixture requires an unprivileged test account",
         ));
     }
 
@@ -190,18 +190,34 @@ fn current_unprivileged_account() -> Result<TestAccount, String> {
     Ok(TestAccount { username, uid })
 }
 
-/// Checks `sshd`, `ssh-keygen`, `ssh-agent`, `ssh-add`, and an eligible
-/// unprivileged test account. Panics when `TATAMI_REQUIRE_OPENSSH` is set and a
-/// prerequisite is unavailable; otherwise prints a skip notice and returns
-/// `None`.
-pub fn prerequisites(test: &str) -> Option<(&'static str, TestAccount)> {
-    let required = std::env::var_os("TATAMI_REQUIRE_OPENSSH").is_some();
+/// Requirements follow daemon capability, not the client's KEX policy.
+#[derive(Clone, Copy)]
+pub enum ServerKex {
+    ClassicalOnly,
+    HybridOnly,
+}
+
+impl ServerKex {
+    fn method(self) -> &'static str {
+        match self {
+            Self::ClassicalOnly => "curve25519-sha256",
+            Self::HybridOnly => "mlkem768x25519-sha256",
+        }
+    }
+
+    fn unavailable(self, why: &str) {
+        let flag = match self {
+            Self::ClassicalOnly => "TATAMI_REQUIRE_OPENSSH",
+            Self::HybridOnly => "TATAMI_REQUIRE_OPENSSH_HYBRID",
+        };
+        assert!(std::env::var_os(flag).is_none(), "{why} ({flag} is set)");
+        eprintln!("SKIP {why}");
+    }
+}
+
+pub fn prerequisites(test: &str, kex: ServerKex) -> Option<(&'static str, TestAccount)> {
     let skip_or_fail = |why: String| -> Option<(&'static str, TestAccount)> {
-        assert!(
-            !required,
-            "{test}: {why} (mandatory because TATAMI_REQUIRE_OPENSSH is set)"
-        );
-        eprintln!("SKIP {test}: {why}");
+        kex.unavailable(&format!("{test}: {why}"));
         None
     };
 
@@ -581,7 +597,8 @@ impl LoginSshd {
         host_key: &Path,
         authorized_keys: &Path,
         username: &str,
-    ) -> Self {
+        kex: ServerKex,
+    ) -> Option<Self> {
         assert!(
             authorized_keys.is_absolute(),
             "AuthorizedKeysFile must be absolute"
@@ -630,7 +647,7 @@ impl LoginSshd {
                 String::from("-o"),
                 String::from("AuthenticationMethods=publickey"),
                 String::from("-o"),
-                String::from("KexAlgorithms=curve25519-sha256"),
+                format!("KexAlgorithms={}", kex.method()),
                 String::from("-o"),
                 format!("AllowUsers={username}"),
                 String::from("-o"),
@@ -654,6 +671,13 @@ impl LoginSshd {
                 COMMAND_TIMEOUT,
             )
             .expect("run sshd -T validation");
+            if !check_out.status.success() && matches!(kex, ServerKex::HybridOnly) {
+                let rejection = format!("Unsupported KEX algorithm \"{}\"", kex.method());
+                if String::from_utf8_lossy(&check_out.stderr).contains(&rejection) {
+                    kex.unavailable(&format!("hybrid login: sshd: {rejection}"));
+                    return None;
+                }
+            }
             assert!(
                 check_out.status.success(),
                 "sshd -T rejected login fixture config ({}): {}",
@@ -661,6 +685,24 @@ impl LoginSshd {
                 String::from_utf8_lossy(&check_out.stderr)
             );
             let effective = String::from_utf8_lossy(&check_out.stdout);
+            assert_eq!(
+                sshd_config_value(&effective, "kexalgorithms"),
+                Some(kex.method())
+            );
+            let listen = format!("127.0.0.1:{port}");
+            assert_eq!(
+                sshd_config_value(&effective, "listenaddress"),
+                Some(listen.as_str())
+            );
+            assert_eq!(
+                sshd_config_value(&effective, "hostkey"),
+                Some(host_key.to_str().expect("UTF-8 path"))
+            );
+            assert_eq!(sshd_config_value(&effective, "usepam"), Some("no"));
+            assert_eq!(
+                sshd_config_value(&effective, "hostbasedauthentication"),
+                Some("no")
+            );
             assert_eq!(sshd_config_value(&effective, "permitrootlogin"), Some("no"));
             assert_eq!(sshd_config_value(&effective, "maxsessions"), Some("0"));
             assert_eq!(
@@ -716,7 +758,7 @@ impl LoginSshd {
                 lines.iter().any(|l| l.contains("Server listening on"))
             });
             if listening {
-                return daemon;
+                return Some(daemon);
             }
             let status = daemon.child.try_wait().ok().flatten();
             if text.contains("Address already in use") {
