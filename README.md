@@ -540,7 +540,8 @@ Ordinary `cargo test` never depends on nightly, cargo-fuzz or the corpora.
    and windows, stdout/stderr, `EOF`/`CLOSE` and exit status against OpenSSH,
    then over QUIC.
    [Round 9D](docs/agent-and-key-policy.md#9d--post-quantum-signatures)
-   will test `ssh-mldsa44-ed25519` for user and host authentication.
+   will test `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` for user and host
+   authentication with [mandatory hybrid key exchange](docs/tatami-ssh-pqc-roadmap.md).
 5. **[Git server and SSHFS interoperability](docs/architecture.md#git-server-and-sshfs-interoperability):**
    test clone, fetch and push via non-PTY `exec`, and real SSHFS mounts via
    SFTP v3 (W-25). Test OpenSSH as both client and server over TCP, and

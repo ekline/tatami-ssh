@@ -1,0 +1,48 @@
+# Tatami SSH · Accelerating post-quantum migration
+
+**Roadmap proposal · 30 December 2026 · reviewed at [9ebde15](https://github.com/ekline/tatami-ssh/tree/9ebde155650aac4c5a59f1a44763e912223ed9c6)**
+
+Keep Round 9C as the working compatibility baseline. Make the next milestone a TCP login in which the application can require a hybrid exchange, a composite server signature, and a composite user signature together. Prove each property independently. Keep the OpenSSH interoperability work moving while evaluating a second profile that avoids smaller classical curves entirely.
+
+## What changed
+
+The [joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4687735/usg-follow-up-joint-statement-on-post-quantum-cryptography/) prioritizes rapid migration away from smaller prime-field curves, explicitly including Ed25519 and P-256. It places DSA, deprecated DH groups, and pairing-based systems in its most urgent group. Those three are absent from Tatami’s current negotiated TCP profile. Traditional DSA and ML-DSA are different algorithms.
+
+The [NIST transition schedule](https://csrc.nist.gov/projects/crypto-transitions) deprecates smaller curves now. After 31 December 2027 it disallows the specified standalone uses apart from legacy processing. A fresh SSH login creates new signatures. RSA and larger classical curves enter deprecation after 2028, with general disallowance of quantum-vulnerable public-key algorithms planned after 2032. Use these dates for planning. Tatami has no stated National Security Systems deployment requirement. A claim of CNSA or FIPS conformance would require separate assessment.
+
+**The distinction that matters for Tatami.** The [detailed NIST tables](https://csrc.nist.gov/projects/crypto-transitions/timelines) allow a disallowed signer to remain in a dual signature with another component approved for signature generation. They also describe conditions for approved hybrid key establishment. Keep the ML-DSA-44/Ed25519 and ML-KEM-768/X25519 interoperability paths. Do not infer approval of any specific wire construction, provider, or build. The statement names Ed25519. Treat standalone X25519 as a migration priority under its broader curve category.
+
+## Proposed stages
+
+| Stage | Work | Evidence needed to advance |
+|---|---|---|
+| **9D.0 · Policy and evidence** | Exercise the existing hybrid method through live authentication. Expose selected algorithms in the library. | One stock-agent login with mandatory hybrid KEX, plus a negative test against a classical-only server. |
+| **9D.1 · Shared infrastructure** | Design for both SSH composites, review providers, and remove hard-coded limits tied to Ed25519. | Bounded positive and negative fixtures for both sizes. Document Rust 1.85, portable build, memory, and feature costs. |
+| **9D.2 · TCP authentication** | Start with `ssh-mldsa44-ed25519` for interoperability. Include `ssh-mldsa87-p384` in the same milestone. For each, implement host verification first, then user login with an existing agent. | Per-role results and a combined success against a capable OpenSSH peer. Report any missing provider or agent capability explicitly. |
+| **9D.3 · Policy enforcement and rotation** | Make an explicit policy requiring all three properties usable end to end. Exercise staged migration from existing trust files. | Fail closed when any required property is absent, including during rekey. Verify rotation, removal, and revocation. |
+| **Next TCP extension** | Evaluate `mlkem1024nistp384-sha384` under [RFC 10042 §2.3.2](https://www.rfc-editor.org/rfc/rfc10042.html#section-2.3.2). | Generalize the fixed 32-byte hashes and session ID in `transcript.rs` for SHA-384. Verify rekey with an independent peer or fixture. Keep this separate from the OpenSSH 9D exit criteria. |
+| **QUIC feasibility during 9D** | Test TLS groups and server signatures before fixing the SSH-over-QUIC profile. | Record actual group, peer authentication, exporter availability, and unsupported cases. Repeat SSH userauth when the binding exists. |
+
+### 9D.0 · First Zed task
+
+1. Preserve the classical test in `crates/tatami_ssh/tests/openssh_agent_login.rs`. Its `classical_client_config()` deliberately selects `KexPolicy::ClassicalOnly`. The existing hybrid job in `.github/workflows/ci.yml` runs `openssh_handshake`. These two tests separately prove different capabilities.
+2. Parameterize the disposable fixture and add a required hybrid login test using `HandshakeConfig::kex_policy = KexPolicy::RequireHybrid`. Require the negotiated method `mlkem768x25519-sha256`, trusted host, one agent signature, absent private key file, and server success. Keep the login account unprivileged. Run it in a capable CI environment and fail on a skipped required test. Preserve the earlier OpenSSH job.
+3. Carry the selected KEX method and host signature scheme through the verified handoff. Expose typed, read-only results through `tatami_ssh`, including the user scheme after success. Distinguish initial exchange from subsequent rekeys. Record what was used, independent of what the client offered. Never log private data, session identifiers, or signatures.
+4. Require a classical-only peer to fail before any signer call. Exercise successful hybrid rekey and refusal of a classical-only rekey with the existing scripted transport harness. The current TCP engine already passes the KEX policy into rekey. Preserve the original session identifier and host continuity. Leave the global default unchanged in this step.
+5. Report the live test as **hybrid KEX with classical host and user signatures**. Stop after this checkpoint for review. Preserve the diagnostic CLI, portable builds, and existing tests.
+
+### 9D.1–9D.3 · Implementation constraints
+
+- **Version the evidence.** [OpenSSH 10.7](https://www.openssh.org/txt/release-10.7) supports both composites and cites draft-01 for the P-384 addition. The [SSHM draft reviewed here](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-04.html) is revision 04. Test exact encodings with published vectors and a pinned capable peer. Record actual tool and draft versions. Version strings alone cannot establish interoperability.
+- **Check sizes end to end.** `tatami_ssh_auth/src/client.rs` has a 512-byte outgoing request limit also used by the live TCP driver. `tatami_ssh_tcp/src/negotiate.rs` assumes at most four host signature schemes. The Unix agent adapter stores fixed Ed25519 identities. Use bounded, scheme-specific storage. Check agent enumeration, public-key blobs, pins, known-host lines, the signed request, host verification during rekey, stack use, and fragmentation. Use established implementations. Require both component signatures and prohibit reuse of component keys.
+- **Separate compatibility from requirements.** Retain the existing preference mode for interoperability and make any classical selection visible. For sensitive deployments, require hybrid KEX from the first exchange onward. Require both composite roles as soon as supported. Reject missing capabilities before connection where known. Do not reconnect with a weaker policy or treat a plain component key as the same identity. If a deployment forbids small curves in any component, require an explicit allowlist for all three roles and report when no common profile exists.
+- **Migrate trust deliberately.** Distribute the new composite host pin through an authenticated channel before enforcing it. Test coexistence, a required composite identity, and retirement of old keys. Retain host-wide revocations across managed files and transports. Apply the same policy to future server offers and user authorization. Avoid permanent exceptions for legacy peers.
+- **Keep scope focused.** A P-384-only path can help a specific legacy deployment, but adds little to the long-term target on its own. Avoid expanding classical methods solely for algorithm count. The statement gives no reason to put an AES rewrite ahead of authentication. Keep the separate historical OpenSSH CVE review before early access or announcement.
+
+## QUIC and the Internet-Draft
+
+Test the pinned `quinn-proto` / `rustls` / `ring` configuration before choosing a provider change. Compare [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) groups `X25519MLKEM768` and `SecP384r1MLKEM1024`. Record TLS server authentication separately from SSH user authentication. SSH composite identifiers do not select TLS signature schemes. For optional PKIX, evaluate the certificate path, leaf, and TLS handshake signature separately. A TLS exporter can supply a session binding without changing which algorithms authenticated the server.
+
+The current [bootstrap proposal](quic-bootstrap.md) recommends 4,096 bytes of initial control-stream and connection credit. An ML-DSA-87 signature alone takes 4,627 bytes ([RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html)). A proposed SSH host proof using that signature would need additional credit. Test incremental progress and bounded buffering before revising the recommendation. This calculation concerns SSH application records. QUIC carries TLS handshake bytes separately.
+
+In [Appendix A.2](ssh-over-quic-draft-00.md#a2-implementation-experience), report measured results for each transport, KEX or TLS group, host authentication method, user signature, agent, and rekey or key update. Distinguish unsupported, untested, and failed cases. Keep policy dates out of the protocol specification.

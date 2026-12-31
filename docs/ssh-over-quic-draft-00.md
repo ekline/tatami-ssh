@@ -538,8 +538,9 @@ Concrete findings from round 4 that bear on the design text:
 - **Validation is three facts.** QUIC address validation (Retry token or NEW_TOKEN), the Retry mechanism itself, and TLS peer identity are independent; a report or a policy that collapses them is wrong. quinn-proto sends NEW_TOKEN frames only with its optional `bloom` feature.
 
 <!-- Editor’s note for Round 9D. Replace this note with implementation
-experience for ssh-mldsa44-ed25519. Record the specification revision,
-peer and provider versions, and which algorithms the peers actually used.
+experience for ssh-mldsa44-ed25519 and ssh-mldsa87-p384. Record the
+specification revision, peer and provider versions, actual TCP key exchange
+(including rekeys), QUIC TLS group, and server signature scheme.
 Report SSH user authentication and host authentication separately for
 TCP and QUIC. State whether the same host identity worked with TLS raw
 public keys and whether agent-backed login succeeded. Distinguish failed
