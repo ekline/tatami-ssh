@@ -4,7 +4,7 @@
 
 **Evidence today.** The [QUIC handshake observer](quic-observer-readiness.md) demonstrates QUIC v1, TLS 1.3, ALPN negotiation, raw server keys, shared SSH trust decisions and availability of the regular TLS exporter. It opens no application stream and sends no SSH bytes. Its example ALPN `tatami-diag/0`, UDP 4433 default and discarded exporter probe do not bootstrap SSH. The [workspace decisions](decisions.md) on identification (W-12), identity (W-36–W-43) and compression (W-44) remain in force. Everything below about the new wire profile is proposed.
 
-[Future PKIX authentication](tatami-ssh-long-term-goals.md#2-explore-pkix-server-authentication-for-ssh-over-quic) is a separate research question. The profile below still requires a raw public key.
+[Future PKIX authentication](tatami-ssh-long-term-goals.md#2-explore-pkix-server-authentication-for-ssh-over-quic) is a separate research question. The profile below still requires a raw public key. See the [PKIX experiment plan](quic-pkix-experiment.md) for the separate certificate trial and its evidence requirements.
 
 ## 1. Transport and trust gate
 

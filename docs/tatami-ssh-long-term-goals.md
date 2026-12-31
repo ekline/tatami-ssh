@@ -31,7 +31,9 @@ Evaluate two questions independently.
 
 The SSH userauth signature covers the session identifier ([RFC 4252 §7](https://www.rfc-editor.org/rfc/rfc4252.html#section-7)). Possession of the identifier grants no access. Require a stable identifier across QUIC migration and key updates, and a fresh one on reconnect. Start with full handshakes and no early data. Evaluate resumption and destination-restricted agents separately. A certificate-backed signer may be unable to supply the [additional SSH host proof](quic-bootstrap.md#agent-compatibility-question) required by an agent.
 
-**First experiment.** Demonstrate user login with a valid certificate, reject a wrong name or untrusted issuer before userauth, renew the leaf with a new key, and verify that a signature from an earlier connection cannot authenticate the new one. Record tested behavior and limitations in [the Internet-Draft’s implementation experience](ssh-over-quic-draft-00.md#a2-implementation-experience) before proposing wire changes.
+Start with the [PKIX experiment plan](quic-pkix-experiment.md). It separates the existing TLS tests from future SSH login evidence and tracks native X.509 use in SSH independently.
+
+**End-to-end goal.** Demonstrate user login with a valid certificate, reject a wrong name or untrusted issuer before userauth, renew the leaf with a new key, and verify that a signature from an earlier connection cannot authenticate the new one. Record tested behavior and limitations in [the Internet-Draft’s implementation experience](ssh-over-quic-draft-00.md#a2-implementation-experience) before proposing wire changes.
 
 ## 3. Defer TLS 1.3 over TCP
 
