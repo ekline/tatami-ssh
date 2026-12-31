@@ -38,6 +38,7 @@
 //! message body, excluding the 4-byte length prefix) and [`MAX_IDENTITIES`]
 //! (256 identities per reply).
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -48,7 +49,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::auth::SigningRequest;
-use crate::keys::blob::ED25519_BLOB_LEN;
 use crate::keys::{Ed25519PublicKey, KeyType, PublicKeyBlob, Sha256Fingerprint, SignatureScheme};
 
 /// Environment variable consulted only by [`AgentSource::Environment`].
@@ -121,7 +121,8 @@ impl AgentSource {
 /// or used to select keys.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AgentIdentity {
-    key_blob: [u8; ED25519_BLOB_LEN],
+    scheme: SignatureScheme,
+    key_blob: Box<[u8]>,
 }
 
 impl AgentIdentity {
@@ -134,7 +135,7 @@ impl AgentIdentity {
     /// Signature scheme supported for this identity.
     #[must_use]
     pub const fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::Ed25519
+        self.scheme
     }
 
     /// OpenSSH `SHA256:` fingerprint of the public-key blob.
@@ -548,6 +549,15 @@ mod codec {
         Ok(out)
     }
 
+    fn validate_identity(key_blob: &[u8]) -> Result<Option<SignatureScheme>, AgentError> {
+        let parsed = PublicKeyBlob::decode(key_blob).map_err(|_| AgentError::InvalidFrame)?;
+        if KeyType::from_name(parsed.algorithm) != Some(KeyType::Ed25519) {
+            return Ok(None);
+        }
+        Ed25519PublicKey::from_blob(&parsed).map_err(|_| AgentError::InvalidFrame)?;
+        Ok(Some(SignatureScheme::Ed25519))
+    }
+
     pub(super) fn decode_identities_answer(
         body: &[u8],
         limits: Limits,
@@ -595,12 +605,12 @@ mod codec {
         for _ in 0..count {
             let key_blob = r.read_string().map_err(|_| AgentError::InvalidFrame)?;
             let _comment = r.read_string().map_err(|_| AgentError::InvalidFrame)?;
-            let parsed = PublicKeyBlob::decode(key_blob).map_err(|_| AgentError::InvalidFrame)?;
-            if KeyType::from_name(parsed.algorithm) == Some(KeyType::Ed25519) {
-                Ed25519PublicKey::from_blob(&parsed).map_err(|_| AgentError::InvalidFrame)?;
-                let exact: [u8; ED25519_BLOB_LEN] =
-                    key_blob.try_into().map_err(|_| AgentError::InvalidFrame)?;
-                supported.push(AgentIdentity { key_blob: exact });
+            if let Some(scheme) = validate_identity(key_blob)? {
+                // Disjoint strings in the bounded body also bound total retained key bytes.
+                supported.push(AgentIdentity {
+                    scheme,
+                    key_blob: key_blob.into(),
+                });
             }
         }
         r.finish().map_err(|_| AgentError::InvalidFrame)?;
@@ -646,6 +656,8 @@ mod codec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::blob::ED25519_BLOB_LEN;
+    use crate::keys::composite::Composite;
     use std::os::unix::ffi::OsStringExt as _;
 
     // Independent Round 9A / 9B fixture values (public key, signing input,
@@ -678,6 +690,159 @@ mod tests {
     fn push_ssh_string(dst: &mut Vec<u8>, bytes: &[u8]) {
         dst.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
         dst.extend_from_slice(bytes);
+    }
+
+    // Offline framing fixtures only: label, key blob, signing input, signature blob.
+    const COMPOSITE_SIZES: [(Composite, usize, usize, usize); 2] = [
+        (Composite::MlDsa44Ed25519, 1371, 2719, 2511),
+        (Composite::MlDsa87P384, 2717, 4062, 4757),
+    ];
+
+    fn synthetic_blob(scheme: Composite, len: usize) -> Vec<u8> {
+        let mut blob = Vec::new();
+        push_ssh_string(&mut blob, scheme.name());
+        blob.resize(len, 0xa5);
+        blob
+    }
+
+    #[test]
+    fn large_identities_are_skipped_only_when_fully_framed() {
+        for (scheme, key_len, _, _) in COMPOSITE_SIZES {
+            let large = synthetic_blob(scheme, key_len);
+            let mut body = vec![12, 0, 0, 0, 1];
+            push_ssh_string(&mut body, &large);
+            push_ssh_string(&mut body, b"ignored");
+            assert_eq!(
+                codec::decode_identities_answer(&body, DEFAULT_LIMITS).unwrap(),
+                IdentityList::NoSupportedKeys { total: 1 }
+            );
+
+            body[4] = 3;
+            let ed = key_blob();
+            push_ssh_string(&mut body, &ed);
+            push_ssh_string(&mut body, b"");
+            push_ssh_string(&mut body, &large);
+            let key_end = body.len();
+            push_ssh_string(&mut body, b"ignored");
+            for end in [key_end - 1, key_end + 3, body.len() - 1] {
+                assert!(matches!(
+                    codec::decode_identities_answer(&body[..end], DEFAULT_LIMITS),
+                    Err(AgentError::InvalidFrame)
+                ));
+            }
+            let list = codec::decode_identities_answer(&body, DEFAULT_LIMITS).unwrap();
+            assert_eq!(list.total(), 3);
+            assert_eq!(list.identities().len(), 1);
+            let identity = &list.identities()[0];
+            assert_eq!(identity.scheme(), SignatureScheme::Ed25519);
+            assert_eq!(identity.key_blob(), ed);
+            assert_eq!(identity.fingerprint(), Sha256Fingerprint::of_blob(&ed));
+        }
+    }
+
+    #[test]
+    fn identity_limits_include_skipped_keys_and_comments() {
+        for (scheme, key_len, _, _) in COMPOSITE_SIZES {
+            let key = synthetic_blob(scheme, key_len);
+            let count = (MAX_MESSAGE_BYTES - 5) / (key_len + 8);
+            assert!(count < MAX_IDENTITIES);
+            let mut body = vec![12];
+            body.extend_from_slice(&u32::try_from(count).unwrap().to_be_bytes());
+            for _ in 1..count {
+                push_ssh_string(&mut body, &key);
+                push_ssh_string(&mut body, b"");
+            }
+            push_ssh_string(&mut body, &key);
+            let comment_start = body.len();
+            let padding = MAX_MESSAGE_BYTES - comment_start - 4;
+            push_ssh_string(&mut body, &vec![0; padding]);
+            assert_eq!(
+                codec::decode_identities_answer(&body, DEFAULT_LIMITS).unwrap(),
+                IdentityList::NoSupportedKeys { total: count }
+            );
+            body.truncate(comment_start);
+            push_ssh_string(&mut body, &vec![0; padding + 1]);
+            assert!(matches!(
+                codec::decode_identities_answer(&body, DEFAULT_LIMITS),
+                Err(AgentError::MessageTooLarge {
+                    len: 262145,
+                    limit: 262144
+                })
+            ));
+        }
+
+        let mut body = vec![12, 0, 0, 1, 0];
+        for _ in 0..256 {
+            push_ssh_string(&mut body, b"\0\0\0\x07ssh-rsa");
+            push_ssh_string(&mut body, b"");
+        }
+        assert_eq!(
+            codec::decode_identities_answer(&body, DEFAULT_LIMITS).unwrap(),
+            IdentityList::NoSupportedKeys { total: 256 }
+        );
+        body[4] = 1;
+        assert!(matches!(
+            codec::decode_identities_answer(&body, DEFAULT_LIMITS),
+            Err(AgentError::TooManyIdentities {
+                count: 257,
+                limit: 256
+            })
+        ));
+    }
+
+    #[test]
+    fn large_sign_requests_and_replies_preserve_opaque_strings() {
+        for (scheme, key_len, input_len, sig_len) in COMPOSITE_SIZES {
+            let key = synthetic_blob(scheme, key_len);
+            let input = vec![0x5a; input_len];
+            let request_len = 13 + key_len + input_len;
+            let mut expected = u32::try_from(request_len).unwrap().to_be_bytes().to_vec();
+            expected.push(13);
+            push_ssh_string(&mut expected, &key);
+            push_ssh_string(&mut expected, &input);
+            expected.extend_from_slice(&0u32.to_be_bytes());
+            let limits = Limits {
+                max_message_bytes: request_len,
+                ..DEFAULT_LIMITS
+            };
+            let frame = codec::encode_sign_request(&key, &input, 0, limits).unwrap();
+            assert_eq!(frame.len(), request_len + 4);
+            assert!(frame == expected);
+            let short = Limits {
+                max_message_bytes: request_len - 1,
+                ..DEFAULT_LIMITS
+            };
+            assert!(matches!(
+                codec::encode_sign_request(&key, &input, 0, short),
+                Err(AgentError::MessageTooLarge { len, .. }) if len == request_len
+            ));
+
+            let sig = synthetic_blob(scheme, sig_len);
+            let mut reply = vec![14];
+            push_ssh_string(&mut reply, &sig);
+            assert_eq!(reply.len(), 5 + sig_len);
+            let decoded = codec::decode_sign_response(&reply, DEFAULT_LIMITS).unwrap();
+            assert!(decoded.as_bytes() == sig);
+            let short = Limits {
+                max_message_bytes: reply.len() - 1,
+                ..DEFAULT_LIMITS
+            };
+            assert!(matches!(
+                codec::decode_sign_response(&reply, short),
+                Err(AgentError::MessageTooLarge { len, .. }) if len == reply.len()
+            ));
+            for end in [4, reply.len() - 1] {
+                assert!(matches!(
+                    codec::decode_sign_response(&reply[..end], DEFAULT_LIMITS),
+                    Err(AgentError::InvalidFrame)
+                ));
+            }
+            reply.push(0);
+            assert!(matches!(
+                codec::decode_sign_response(&reply, DEFAULT_LIMITS),
+                Err(AgentError::InvalidFrame)
+            ));
+        }
     }
 
     #[test]

@@ -56,6 +56,8 @@ pub use tatami_ssh_quic as quic;
 pub use tatami_ssh_tcp as tcp;
 
 pub mod client;
+#[cfg(feature = "kex")]
+pub mod policy;
 pub mod server;
 #[cfg(all(feature = "std", any(feature = "kex", feature = "quic-diag")))]
 pub mod trust;

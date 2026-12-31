@@ -92,7 +92,15 @@ pub enum SignatureScheme {
 }
 
 impl SignatureScheme {
-    /// Every scheme in Tatami's client preference order: Ed25519 first,
+    /// All recognized signature schemes, independent of offer policy and features.
+    pub const ALL: &'static [Self] = &[
+        Self::Ed25519,
+        Self::EcdsaP256Sha256,
+        Self::RsaSha2_512,
+        Self::RsaSha2_256,
+    ];
+
+    /// Tatami's default client preference order: Ed25519 first,
     /// then ECDSA P-256, then RSA with SHA-512 before SHA-256. This follows
     /// OpenSSH's default `HostKeyAlgorithms` order for these entries.
     pub const PREFERENCE: [SignatureScheme; 4] = [
@@ -117,7 +125,7 @@ impl SignatureScheme {
     /// (RSA/SHA-1) and every other name return `None`.
     #[must_use]
     pub fn from_name(name: &[u8]) -> Option<Self> {
-        Self::PREFERENCE.into_iter().find(|s| s.name() == name)
+        Self::ALL.iter().copied().find(|s| s.name() == name)
     }
 
     /// The key type this scheme signs with.
@@ -163,7 +171,7 @@ mod tests {
 
     #[test]
     fn names_round_trip_and_sha1_has_no_scheme() {
-        for s in SignatureScheme::PREFERENCE {
+        for &s in SignatureScheme::ALL {
             assert_eq!(SignatureScheme::from_name(s.name()), Some(s));
             assert_eq!(s.to_string().as_bytes(), s.name());
         }

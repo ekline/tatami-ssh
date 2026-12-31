@@ -333,6 +333,149 @@ scalar) is refused as malformed. ECDSA P-384/P-521, DSA, `sk-*` keys and
 certificates remain unsupported. Point validity is left to the provider:
 an off-curve P-256 key parses but can never verify.
 
+## SSH composite verification (9D.1 B3, 2026-12-30)
+
+**Offline decision:** prefer `fips204` 0.5.2 for further Rust 1.85 evaluation,
+reuse strict dalek verification, and keep P-384/SHA-384 behind the existing
+host provider boundary. `ml-dsa` 0.1.3 also passed the vectors but exceeds
+our MSRV. Neither candidate is approved for live use. In particular, a
+portable build is not evidence that verification fits a device stack.
+No workspace dependency, offer, trust decision or signing path changes.
+
+### What must verify
+
+[SSHM draft-04 §§4.1–4.2 and 7](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-04.html#section-4.2)
+requires **both** checks for the same scheme, key and message. Bind both
+outer SSH type strings to the expected algorithm, consume exactly the two
+SSH strings in each blob and reject malformed input, missing providers or
+either failure. Never retry as a standalone algorithm. Do not reuse either
+component key standalone or in another composite. Provisioning and agent
+policy must enforce this; a valid signature cannot establish key history.
+
+For the original SSH message `M`, construct
+`M' = ASCII("CompositeAlgorithmSignatures2025") || Label || 0x00 || SHA-512(M)`.
+The SSH composite context is empty: **one** zero length octet and no
+context bytes. No SSH string framing, terminators or hex encoding inside
+`M'`. Use pure ML-DSA on `M'` with **`ctx = Label`**, not empty context,
+HashML-DSA or a second application prehash. The classical verifier gets
+`M'` directly, without the ML-DSA context parameter.
+
+| Scheme and exact ASCII Label | Public-key payload | Signature payload | Classical check |
+|---|---|---|---|
+| `ssh-mldsa44-ed25519` · `COMPSIG-MLDSA44-Ed25519-SHA512` | 1312 bytes then 32 raw bytes | 2420 bytes then 64 raw bytes | Ed25519, not Ed25519ph; `M'` = 127 bytes |
+| `ssh-mldsa87-p384` · `COMPSIG-MLDSA87-ECDSA-P384-SHA512` | 2592 bytes then SSH `string Q` (97-byte uncompressed SEC1 point) | 4627 bytes then SSH `mpint r`, `mpint s` | ECDSA P-384; provider hashes the 130-byte `M'` with SHA-384 |
+
+**Peer source check, not interop.** OpenSSH 10.7 cites draft-01 for P-384.
+The portable `V_10_7_P1` [Ed25519](https://github.com/openssh/openssh-portable/blob/V_10_7_P1/ssh-mldsa-eddsa.c)
+and [P-384](https://github.com/openssh/openssh-portable/blob/V_10_7_P1/ssh-mldsa-ecdsa.c)
+serializers and verification paths agree on these labels, empty SSH context,
+ML-DSA context, nested key encoding and P-384 integer framing. No discrepancy
+identified in those fields; peer acceptance and agent support remain untested.
+See [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html) for component
+sizes and [RFC 4251 §5](https://www.rfc-editor.org/rfc/rfc4251.html#section-5)
+for SSH strings and integers.
+
+For `ring` fixed format, require canonical positive SSH integers, remove
+only required sign padding, reject magnitudes over 48 bytes and left-pad
+each to 48 bytes for `r || s`. Let the provider validate the point and
+scalar ranges. Neither DER nor two fixed-width fields are the SSH input.
+
+### Candidates and build evidence
+
+Exact direct pins, **defaults off** throughout. Licenses and Rust floors
+are from published manifests unless noted. The ML-DSA releases were the
+latest non-yanked versions seen in the crates.io index on the review date.
+
+| Provider | Enabled features; license; MSRV | Maintenance and verification boundary |
+|---|---|---|
+| [fips204 0.5.2](https://docs.rs/fips204/0.5.2/) | `ml-dsa-44`, `ml-dsa-87` only; MIT OR Apache-2.0; 1.85 | IntegrityChain, released Dec 20 after two December fixes. `SerDes::try_from_bytes` and `Verifier::verify(message, signature, ctx)`. `no_std`, no `alloc`, no default RNG or level 65. No independent assurance inferred from the name. |
+| [ml-dsa 0.1.3](https://docs.rs/ml-dsa/0.1.3/) | none; Apache-2.0 OR MIT; **1.87** | RustCrypto/signatures, released Dec 9; README explicitly warns of no independent audit. `VerifyingKey::decode`, `Signature::try_from`, `verify_with_context(message, ctx, signature)`. `no_std`, no `alloc`, `getrandom` or PKCS#8; expanded matrix cached inline. |
+| `ed25519-dalek` 2.2.0 | `zeroize`; BSD-3-Clause; 1.81 | Existing maintained dalek 2.x API in `tatami_ssh_keys/src/ed25519.rs`: `verify_strict`, no relaxed verification or provider allocation. Check the curve dependency below. |
+| `sha2` 0.10.9 | none; MIT OR Apache-2.0; manifest unset | Existing RustCrypto 0.10 line, not newest major API series; `Sha512` works without `std` or `alloc`. |
+| [ring 0.17.14](https://docs.rs/ring/0.17.14/ring/signature/static.ECDSA_P384_SHA384_FIXED.html) | `alloc` as in the facade; Apache-2.0 AND ISC; 1.66 | Maintained 0.17 line; `UnparsedPublicKey` with `ECDSA_P384_SHA384_FIXED`. No separate P-384 or SHA-384 dependency. Native C/assembly and `getrandom` dependency even though verification needs no entropy. Host only here; not standalone SSH P-384 support. |
+
+**Isolated builds.** A scratch workspace under ignored `target/` used
+Cargo 1.85.0 `build --release --lib --locked --target thumbv7em-none-eabi`
+with a `#![no_std]` re-export library for `fips204` (both levels), dalek
+and `sha2`: passed, no `std`, `alloc` or `getrandom` in the normal target
+graph. This did not link or execute firmware. On that target `cargo check`
+rejected `ml-dsa`, `module-lattice` 0.2.7 and `ctutils` 0.4.9 at the 1.87
+floor; the separate `ring` check failed in `getrandom` 0.2.17 (unsupported
+target). No newer-toolchain bare-metal result or portable P-384 selection.
+
+**Measured dependency cost.** On `x86_64-unknown-linux-gnu`, count unique
+name/version pairs from scratch `cargo tree --locked --prefix none -e normal`
+and `-e normal,build`, including proc macros, excluding the root. The
+`ed25519-dalek` + `sha2` baseline was 19/22. Adding each independently:
+
+| Addition | Alone normal / with build | Increment over baseline | Main extra edges |
+|---|---:|---:|---|
+| `fips204` | 15 / 16 | +5 / +5 | itself, `sha3` 0.10.9, `keccak` 0.1.6, `rand_core` 0.6.4 and `zeroize_derive` 1.5.0 |
+| `ml-dsa` | 14 / 15 | +12 / +13 | `module-lattice`, `shake` 0.1.0, `keccak` 0.2.2, parallel `digest` 0.11 and `signature` 3 families |
+| `ring` | 5 / 8 | +4 / +7 | itself, `untrusted`, `getrandom`, `libc`; `cc` toolchain |
+
+These are not workspace deltas or binary sizes. All four supporting
+`fips204` additions already appear in the workspace lock, as does `ring`;
+actual feature unification and linked code cost remain unmeasured.
+
+### Advisory review
+
+Manually matched scratch lock package names and version ranges against
+[RustSec advisory-db at 3231c62](https://github.com/RustSec/advisory-db/tree/3231c6234257742c4c9db43aa07cf9eaad7f9279/crates).
+No applicable outstanding entry found for that resolution. This was not
+`cargo audit`, a security proof or clearance of the workspace lock.
+
+- [RUSTSEC-2026-0682](https://rustsec.org/advisories/RUSTSEC-2026-0682.html): possible 32-bit overflow during `fips204` verification of untrusted inputs, no known trigger; patched **≥0.5.1**. Directly relevant to verification.
+- [RUSTSEC-2026-0707](https://rustsec.org/advisories/RUSTSEC-2026-0707.html): target/compiler-dependent branches on secret coefficients in private operations; patched **≥0.5.2**. Keep this floor even for public verification.
+- [RUSTSEC-2025-0144](https://rustsec.org/advisories/RUSTSEC-2025-0144.html): RustCrypto `ml-dsa` signing-time decomposition leak; patched **≥0.1.0-rc.3**, covered by 0.1.3.
+- `ed25519-dalek` 2.2.0 clears RUSTSEC-2022-0093. **Workspace difference:** `curve25519-dalek` 4.1.3 clears RUSTSEC-2024-0344 but is in range for [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) (on this line, nightly x86-64 AVX-512 backend; stable tests do not exercise it). Scratch resolved patched 4.1.4. Review/update the lock separately before adoption.
+- `ring` 0.17.14 clears RUSTSEC-2025-0009 (≥0.17.12); RUSTSEC-2025-0007 was withdrawn and RUSTSEC-2025-0010 concerns pre-0.17. `sha2` clears RUSTSEC-2021-0100; both `keccak` versions clear RUSTSEC-2026-0012. RustCrypto's `cmov` 0.5.4 and `ctutils` 0.4.9 clear RUSTSEC-2026-0003 and -0385 respectively.
+
+### Public example results and memory limits
+
+Used only the **Public key** and signature hex dumps in the
+[draft-04 examples](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-04.txt),
+checking offsets and outer lengths. Complete key/signature blobs were
+1371/2511 and 2717/4755 bytes respectively. Both sign the same 42 ASCII
+bytes `Was I sleeping, while the others suffered?` without a newline.
+The P-384 example has two 48-byte magnitudes. The scratch harness used
+only library cryptography, no private inputs, generation or signing.
+
+`cargo run --release --locked` on x86-64 Linux passed for **both examples**
+with each ML-DSA provider on Rust 1.100.1 and again with `fips204` on
+1.85.0. Each row ran independently from the original, asserting both
+component results before combining them:
+
+| Input | ML-DSA | Classical | Composite |
+|---|---|---|---|
+| Published | pass | pass | pass |
+| XOR 1 into first message byte, rebuild `M'` | fail | fail | fail |
+| XOR 1 into first ML-DSA signature byte | fail | pass | fail |
+| XOR 1 into final Ed25519 or ECDSA `s` byte | pass | fail | fail |
+| ML-DSA context empty instead of Label, unchanged `M'` | fail | pass | fail |
+
+**Measured, not stack budgets.** Rust 1.100.1 release host `size_of` in
+bytes and requested worker stack KiB (last overflow → first success in a
+coarse sweep, fresh process per size, key decode plus the five checks):
+
+| Provider | Decoded ML key 44 / 87 | Decoded ML signature 44 / 87 | 44 worker KiB | 87 worker KiB |
+|---|---:|---:|---:|---:|
+| `fips204` | 4192 / 8288 | API takes encoded arrays 2420 / 4627 | 96 → 128 | 192 → 256 |
+| `ml-dsa` | 24672 / 73824 | 5152 / 9280 | 96 → 128 | 320 → 384 |
+
+On Rust 1.85.0 `fips204` gave 96 → 128 and **256 → 320** KiB. Dalek
+key/signature objects were 192/64 bytes; the P-384 adapter used a 96-byte
+fixed signature. These sizes exclude provider temporaries. The worker
+includes harness copies, classical verification and runtime overhead;
+requested sizes are not high-water measurements or safe minima. No heap
+needed by the no-alloc provider subset by design; host allocator calls,
+`ring` scratch space and peak heap were not instrumented. Budget separately
+for retained wire data, concurrent sessions and caller frames. Measure on
+actual targets before integration. These fixed public examples do not test
+general `mpint` handling, the project parser, live SSH transcripts, rekey,
+agent behavior or peer interoperability. Repeat advisory and resource
+checks against the proposed integrated lock and build profiles.
+
 ## Secret handling rules applied
 
 - TCP draws from the caller's `rand_core::CryptoRngCore` at **setup**, via

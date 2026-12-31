@@ -97,11 +97,9 @@ use core::fmt;
 use std::net::TcpStream;
 use std::time::Instant;
 
-use crate::auth::{
-    Event, MAX_REQUEST_LEN, PublicKeyAttempt, SessionOrigin, SignerReply, SigningRequest,
-};
+use crate::auth::{Event, PublicKeyAttempt, SessionOrigin, SignerReply, SigningRequest};
 use crate::keys::trust::HostTrustPolicy;
-use crate::keys::wire::{algorithms, msg};
+use crate::keys::wire::{EncodeError, algorithms, msg};
 use crate::keys::{SignatureProvider, SignatureScheme};
 use crate::tcp::handshake::{HandshakeConfig, LifetimeQuota, RekeyPolicy, ScheduledTransport};
 use crate::tcp::io::ConnectError;
@@ -667,9 +665,27 @@ enum OutgoingKind {
 }
 
 struct PendingOut {
-    buf: [u8; MAX_REQUEST_LEN],
-    len: usize,
+    buf: Box<[u8]>,
     kind: OutgoingKind,
+}
+
+impl PendingOut {
+    fn stage(
+        kind: OutgoingKind,
+        len: usize,
+        encode: impl FnOnce(&mut [u8]) -> Result<Option<usize>, EncodeError>,
+    ) -> Result<Option<Self>, EncodeError> {
+        let mut buf = alloc::vec![0; len];
+        let Some(written) = encode(&mut buf)? else {
+            return Ok(None);
+        };
+        debug_assert_eq!(written, len);
+        buf.truncate(written);
+        Ok(Some(Self {
+            buf: buf.into_boxed_slice(),
+            kind,
+        }))
+    }
 }
 
 enum CoreProgress<C> {
@@ -764,23 +780,22 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
             self.check_active()?;
 
             if self.pending_out.is_none() {
-                let mut buf = [0u8; MAX_REQUEST_LEN];
-                match self.attempt.poll_output(&mut buf) {
-                    Ok(Some(len)) => {
-                        let kind = if self.verified_scheme.is_some() {
-                            OutgoingKind::Signed
-                        } else {
-                            OutgoingKind::Query
+                if let Some(len) = self.attempt.output_len() {
+                    let kind = if self.verified_scheme.is_some() {
+                        OutgoingKind::Signed
+                    } else {
+                        OutgoingKind::Query
+                    };
+                    self.pending_out =
+                        match PendingOut::stage(kind, len, |buf| self.attempt.poll_output(buf)) {
+                            Ok(pending) => pending,
+                            Err(e) => {
+                                return self.terminate(
+                                    TerminalState::Failed,
+                                    LoginError::Auth(crate::auth::Error::Encoding(e)),
+                                );
+                            }
                         };
-                        self.pending_out = Some(PendingOut { buf, len, kind });
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        return self.terminate(
-                            TerminalState::Failed,
-                            LoginError::Auth(crate::auth::Error::Encoding(e)),
-                        );
-                    }
                 }
             }
 
@@ -799,7 +814,7 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
                     .connection
                     .as_mut()
                     .expect("checked active")
-                    .send(&pending.buf[..pending.len], self.deadline);
+                    .send(&pending.buf, self.deadline);
                 match send_res {
                     Ok(()) => {
                         self.pending_out = None;

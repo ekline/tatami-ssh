@@ -102,6 +102,7 @@ struct ScriptedDriver {
     session_id: [u8; 32],
     ext_info: ExtInfoSummary,
     busy: bool,
+    busy_payload: Option<Vec<u8>>,
     late_window: LateWindow,
     late_armed_count: usize,
     rekey_count: usize,
@@ -119,6 +120,7 @@ impl ScriptedDriver {
             session_id: session_id(),
             ext_info: early_ext.unwrap_or_default(),
             busy: false,
+            busy_payload: None,
             late_window: LateWindow::Closed,
             late_armed_count: 0,
             rekey_count: 0,
@@ -154,6 +156,7 @@ impl DriverConn for ScriptedDriver {
             return Err(ServiceIoError::TimedOut);
         }
         if self.busy {
+            self.busy_payload = Some(payload.to_vec());
             return Err(ServiceIoError::Busy);
         }
         self.sent.push(payload.to_vec());
@@ -424,6 +427,62 @@ fn buffered_banner_and_rekey_preserve_pending_sends() {
     assert_eq!(conn.sent.len(), 2);
     assert!(conn.sent[0] == hex::<111>(QUERY));
     assert!(conn.sent[1] == hex::<198>(SIGNED));
+}
+
+#[test]
+fn offline_composite_staging_retries_the_same_payload_after_busy() {
+    use crate::keys::composite::Composite::{MlDsa44Ed25519, MlDsa87P384};
+    use crate::keys::wire::userauth::PublicKeyRequest;
+
+    for (scheme, key_len, sig_len, query, signed) in [
+        (MlDsa44Ed25519, 1371, 2511, 1691, 4206),
+        (MlDsa87P384, 2717, 4757, 3034, 7795),
+    ] {
+        let key = alloc::vec![0xaa; key_len];
+        let sig = alloc::vec![0xbb; sig_len];
+        let request = PublicKeyRequest {
+            username: &[b'u'; crate::auth::MAX_USERNAME_LEN],
+            service: algorithms::SSH_CONNECTION,
+            algorithm: scheme.name(),
+            key_blob: &key,
+        };
+        for (kind, signature, len) in [
+            (OutgoingKind::Query, None, query),
+            (OutgoingKind::Signed, Some(sig.as_slice()), signed),
+        ] {
+            let encode = |out: &mut [u8]| request.encode(out, signature).map(Some);
+            assert!(matches!(
+                PendingOut::stage(kind, len - 1, encode),
+                Err(EncodeError::InsufficientCapacity { .. })
+            ));
+            let pending = PendingOut::stage(kind, len, encode).unwrap().unwrap();
+            assert_eq!(pending.buf.len(), len);
+            let expected = pending.buf.clone();
+            let clock = ControlledClock::new();
+            let mut driver = ScriptedDriver::new(clock.clone(), None);
+            driver.busy = true;
+            driver.push_packet(b"\x35\0\0\0\x04wait\0\0\0\x02en");
+            driver.push_rekeyed();
+            let mut core = new_core(clock.clone(), driver, Duration::from_secs(10));
+            // Exercise only the pending-write machinery, not key selection or signing.
+            core.pending_out = Some(pending);
+            let poll = clock.now() + Duration::from_secs(1);
+            assert!(matches!(core.step(poll), Ok(CoreProgress::Banner { .. })));
+            assert!(core.pending_out.as_ref().unwrap().buf == expected);
+            assert!(core.connection.as_ref().unwrap().sent.is_empty());
+            assert!(matches!(core.step(poll), Ok(CoreProgress::Idle)));
+            assert!(core.pending_out.is_none());
+            let driver = core.connection.as_ref().unwrap();
+            assert_eq!(driver.rekey_count, 1);
+            assert_eq!(driver.sent.len(), 1);
+            assert!(driver.busy_payload.as_deref() == Some(expected.as_ref()));
+            assert!(driver.sent[0].as_slice() == expected.as_ref());
+            assert_eq!(
+                driver.late_armed_count,
+                usize::from(kind == OutgoingKind::Signed)
+            );
+        }
+    }
 }
 
 #[test]

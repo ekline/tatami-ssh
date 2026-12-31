@@ -90,6 +90,14 @@ when the binding permits it. Record results and limitations in
 of the Internet-Draft. Report the actual TLS group and server signature
 separately from the SSH user signature.
 
+### 9D.1 — advisory TCP algorithm policy
+
+`tatami_ssh::policy` (`kex`, no I/O) reviews one exact TCP endpoint, role and algorithm at a time. Supply the effective classification and constraints separately from the ordered candidates and actual provider or signer availability. Recommended and ordinary allowed choices are eligible; prefer recommendations without promoting exceptions. Only actual deprecated use produces a structured finding. Explicit-only requires a current matching grant. No grant overrides an administrator denial, prohibition, revocation or mandatory hybrid requirement. Recognition is not capability; capability is not trust. Review each completed exchange, including each rekey, and the accepted user signature separately. No eligible match means failure. This model is advisory only; live enforcement belongs to 9D.3.
+
+In a reviewed release adopting a hybrid-only default, move standalone `curve25519-sha256` to explicit-only. Stage standalone Ed25519 and P-256 through deprecation before explicit-only; retain the sole working user scheme until its replacement is tested. RSA/SHA-2 is not deprecated merely for being classical. Keep RSA/SHA-1 and DSA signatures prohibited. A ban on standalone small curves need not exclude a named composite; a component ban also excludes hybrids containing a small curve.
+
+Future `~/.config/tatami/ssh_config.d/` exceptions should record exact host, endpoint, transport, role, algorithm, reason, optional expiration and source file. Expired grants confer no permission. Apply mandatory administrative policy first, report conflicting sources, and assess TLS groups, TLS signatures and PKIX independently. No file loading or account-wide enforcement is implemented here.
+
 ## Independent later milestones
 
 - Evaluate an optional Rust `tatami-agent` that works with stock `ssh` and `ssh-add`. Consider a portable `tatami_ssh_agent` codec crate only when implementation warrants it. Track key lifetime, locking, confirmation, destination restrictions, hardware signers and daemon startup, shutdown and socket cleanup.

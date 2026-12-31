@@ -65,12 +65,15 @@ use tatami_ssh_wire::kexinit::{
 };
 use tatami_ssh_wire::namelist::NameList;
 
+const HOST_KEY_CAPACITY: usize = SignatureScheme::ALL.len();
+const _: () = assert!(HOST_KEY_CAPACITY > 0);
+
 /// An ordered, non-empty, duplicate-free list of host signature schemes to
 /// offer in `server_host_key_algorithms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostKeyAlgorithms {
-    schemes: [SignatureScheme; 4],
-    len: u8,
+    schemes: [SignatureScheme; HOST_KEY_CAPACITY],
+    len: usize,
 }
 
 /// Why a [`HostKeyAlgorithms`] list was refused.
@@ -98,23 +101,29 @@ impl core::error::Error for HostKeyAlgorithmsError {}
 impl HostKeyAlgorithms {
     /// `ssh-ed25519` only (the first interoperability profile).
     pub const ED25519_ONLY: HostKeyAlgorithms = HostKeyAlgorithms {
-        schemes: [SignatureScheme::Ed25519; 4],
+        schemes: [SignatureScheme::Ed25519; HOST_KEY_CAPACITY],
         len: 1,
     };
 
     /// Exactly `schemes`, in this order.
     pub fn new(schemes: &[SignatureScheme]) -> Result<Self, HostKeyAlgorithmsError> {
-        let first = *schemes.first().ok_or(HostKeyAlgorithmsError::Empty)?;
-        let mut out = HostKeyAlgorithms {
-            schemes: [first; 4],
-            len: 0,
+        Self::from_schemes(schemes.iter().copied())
+    }
+
+    fn from_schemes(
+        mut schemes: impl Iterator<Item = SignatureScheme>,
+    ) -> Result<Self, HostKeyAlgorithmsError> {
+        let first = schemes.next().ok_or(HostKeyAlgorithmsError::Empty)?;
+        let mut out = Self {
+            schemes: [first; HOST_KEY_CAPACITY],
+            len: 1,
         };
-        for &s in schemes {
-            if out.as_slice().contains(&s) {
+        for s in schemes {
+            // A full distinct list already contains every recognized scheme.
+            if out.len >= HOST_KEY_CAPACITY || out.as_slice().contains(&s) {
                 return Err(HostKeyAlgorithmsError::Duplicate(s));
             }
-            // Four distinct schemes exist, so this never overflows.
-            out.schemes[usize::from(out.len)] = s;
+            out.schemes[out.len] = s;
             out.len += 1;
         }
         Ok(out)
@@ -123,21 +132,18 @@ impl HostKeyAlgorithms {
     /// Every scheme for which `can_verify` holds, in
     /// [`SignatureScheme::PREFERENCE`] order; `None` if there is none.
     pub fn preferred(can_verify: impl Fn(SignatureScheme) -> bool) -> Option<Self> {
-        let mut list = [SignatureScheme::Ed25519; 4];
-        let mut n = 0;
-        for s in SignatureScheme::PREFERENCE {
-            if can_verify(s) {
-                list[n] = s;
-                n += 1;
-            }
-        }
-        Self::new(&list[..n]).ok()
+        Self::from_schemes(
+            SignatureScheme::PREFERENCE
+                .into_iter()
+                .filter(|&s| can_verify(s)),
+        )
+        .ok()
     }
 
     /// The schemes, in order.
     #[must_use]
     pub fn as_slice(&self) -> &[SignatureScheme] {
-        &self.schemes[..usize::from(self.len)]
+        &self.schemes[..self.len]
     }
 }
 
@@ -721,6 +727,24 @@ mod tests {
         assert_eq!(
             KexInit::decode(&bytes).unwrap().kex_algorithms.as_str(),
             "curve25519-sha256,ext-info-c"
+        );
+    }
+
+    #[test]
+    fn host_key_algorithm_capacity_and_order() {
+        use SignatureScheme::*;
+        let order = [RsaSha2_256, RsaSha2_512, EcdsaP256Sha256, Ed25519];
+        assert_eq!(order.len(), HOST_KEY_CAPACITY);
+        assert_eq!(HostKeyAlgorithms::new(&order).unwrap().as_slice(), order);
+        assert_eq!(
+            HostKeyAlgorithms::preferred(|_| true).unwrap().as_slice(),
+            [Ed25519, EcdsaP256Sha256, RsaSha2_512, RsaSha2_256]
+        );
+        let mut over = order.to_vec();
+        over.push(RsaSha2_512);
+        assert_eq!(
+            HostKeyAlgorithms::new(&over),
+            Err(HostKeyAlgorithmsError::Duplicate(RsaSha2_512))
         );
     }
 

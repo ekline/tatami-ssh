@@ -4,7 +4,7 @@ use alloc::rc::Rc as Shared;
 #[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc as Shared;
 use alloc::vec;
-use alloc::vec::Vec;
+
 use core::fmt;
 
 use crate::keys::blob::{ED25519_BLOB_LEN, ED25519_SIGNATURE_BLOB_LEN};
@@ -116,10 +116,104 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+struct RequestFormat {
+    algorithm: &'static [u8],
+    key_len: usize,
+    max_signature_len: usize,
+}
+
+const ED25519: RequestFormat = RequestFormat {
+    algorithm: SignatureScheme::Ed25519.name(),
+    key_len: ED25519_BLOB_LEN,
+    max_signature_len: ED25519_SIGNATURE_BLOB_LEN,
+};
+
 struct SigningData {
     origin: SessionOrigin,
-    key_blob: [u8; ED25519_BLOB_LEN],
-    input: Vec<u8>,
+    format: RequestFormat,
+    input: Box<[u8]>,
+    query_len: usize,
+}
+
+impl SigningData {
+    fn new(
+        origin: SessionOrigin,
+        session_id: &[u8],
+        username: &str,
+        format: RequestFormat,
+        key_blob: &[u8],
+    ) -> Result<Self, Error> {
+        if key_blob.len() != format.key_len {
+            return Err(Error::InvalidUserKey);
+        }
+        // Message number, boolean and five SSH strings. TRUE and FALSE
+        // occupy the same space, so the query also sizes the signed prefix.
+        let overflow = Error::Encoding(EncodeError::LengthOverflow { len: usize::MAX });
+        let query_len = [
+            username.len(),
+            algorithms::SSH_CONNECTION.len(),
+            b"publickey".len(),
+            format.algorithm.len(),
+            format.key_len,
+        ]
+        .into_iter()
+        .try_fold(2usize, |n, len| n.checked_add(4)?.checked_add(len))
+        .ok_or(overflow)?;
+        let with_string = |len| {
+            query_len
+                .checked_add(4)
+                .and_then(|n| n.checked_add(len))
+                .ok_or(overflow)
+        };
+        // Prove the bound before storing data. Actual mpint lengths can vary.
+        with_string(format.max_signature_len)?;
+        let mut input = vec![0; with_string(session_id.len())?].into_boxed_slice();
+        let mut w = Writer::new(&mut input);
+        w.write_string(session_id).map_err(Error::Encoding)?;
+        format
+            .request(username, key_blob)
+            .write_signed_prefix(&mut w)
+            .map_err(Error::Encoding)?;
+        debug_assert_eq!(w.position(), input.len());
+        Ok(Self {
+            origin,
+            format,
+            input,
+            query_len,
+        })
+    }
+
+    fn key_blob(&self) -> &[u8] {
+        // The key is the final string in the immutable signed prefix.
+        &self.input[self.input.len() - self.format.key_len..]
+    }
+
+    fn output_len(&self, phase: &Phase) -> Option<usize> {
+        match phase {
+            Phase::QueryReady => Some(self.query_len),
+            Phase::SignedReady(blob) => {
+                debug_assert!(blob.len() <= self.format.max_signature_len);
+                Some(self.query_len + 4 + blob.len())
+            }
+            _ => None,
+        }
+    }
+
+    fn poll_output(
+        &self,
+        username: &str,
+        phase: &mut Phase,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, EncodeError> {
+        let request = self.format.request(username, self.key_blob());
+        let (len, next) = match phase {
+            Phase::QueryReady => (request.encode(out, None)?, Phase::AwaitQueryReply),
+            Phase::SignedReady(blob) => (request.encode(out, Some(blob))?, Phase::AwaitSignedReply),
+            _ => return Ok(None),
+        };
+        *phase = next;
+        Ok(Some(len))
+    }
 }
 
 /// Single-use, immutable signing request. It owns a share of the input, not
@@ -136,7 +230,7 @@ impl SigningRequest {
     /// Complete SSH public-key blob identifying the user's key.
     #[must_use]
     pub fn key_blob(&self) -> &[u8] {
-        &self.0.key_blob
+        self.0.key_blob()
     }
 
     /// Requested signature scheme.
@@ -157,7 +251,7 @@ enum Phase {
     QueryReady,
     AwaitQueryReply,
     Signing,
-    SignedReady([u8; ED25519_SIGNATURE_BLOB_LEN]),
+    SignedReady(Box<[u8]>),
     AwaitSignedReply,
     Authenticated,
     Finished,
@@ -173,12 +267,14 @@ pub struct PublicKeyAttempt {
     phase: Phase,
 }
 
-fn request<'a>(username: &'a str, key_blob: &'a [u8]) -> PublicKeyRequest<'a> {
-    PublicKeyRequest {
-        username: username.as_bytes(),
-        service: algorithms::SSH_CONNECTION,
-        algorithm: SignatureScheme::Ed25519.name(),
-        key_blob,
+impl RequestFormat {
+    fn request<'a>(&self, username: &'a str, key_blob: &'a [u8]) -> PublicKeyRequest<'a> {
+        PublicKeyRequest {
+            username: username.as_bytes(),
+            service: algorithms::SSH_CONNECTION,
+            algorithm: self.algorithm,
+            key_blob,
+        }
     }
 }
 
@@ -198,29 +294,26 @@ impl PublicKeyAttempt {
         if username.len() > MAX_USERNAME_LEN {
             return Err(Error::UsernameTooLong);
         }
-        let key_blob: [u8; ED25519_BLOB_LEN] =
-            key_blob.try_into().map_err(|_| Error::InvalidUserKey)?;
-        let blob = PublicKeyBlob::decode(&key_blob).map_err(|_| Error::InvalidUserKey)?;
+        if key_blob.len() != ED25519.key_len {
+            return Err(Error::InvalidUserKey);
+        }
+        let blob = PublicKeyBlob::decode(key_blob).map_err(|_| Error::InvalidUserKey)?;
         let key = Ed25519PublicKey::from_blob(&blob).map_err(|_| Error::InvalidUserKey)?;
 
-        let mut input = vec![0; 4 + session_id.len() + MAX_REQUEST_LEN];
-        let mut w = Writer::new(&mut input);
-        w.write_string(session_id).map_err(Error::Encoding)?;
-        request(username, &key_blob)
-            .write_signed_prefix(&mut w)
-            .map_err(Error::Encoding)?;
-        let len = w.position();
-        input.truncate(len);
+        let data = SigningData::new(origin, session_id, username, ED25519, key_blob)?;
         Ok(Self {
             username: username.into(),
             key,
-            data: Shared::new(SigningData {
-                origin,
-                key_blob,
-                input,
-            }),
+            data: Shared::new(data),
             phase: Phase::QueryReady,
         })
+    }
+
+    /// Exact payload size for the next [`Self::poll_output`], or `None` if
+    /// nothing is ready. Does not allocate or advance the attempt.
+    #[must_use]
+    pub fn output_len(&self) -> Option<usize> {
+        self.data.output_len(&self.phase)
     }
 
     /// Returns `Some(n)` exactly once per ready request. This hands `out[..n]`
@@ -228,14 +321,7 @@ impl PublicKeyAttempt {
     /// On error discard the buffer contents and retry with more space. `None`
     /// means no payload is ready, including during signing and after completion.
     pub fn poll_output(&mut self, out: &mut [u8]) -> Result<Option<usize>, EncodeError> {
-        let request = request(&self.username, &self.data.key_blob);
-        let (len, next) = match &self.phase {
-            Phase::QueryReady => (request.encode(out, None)?, Phase::AwaitQueryReply),
-            Phase::SignedReady(blob) => (request.encode(out, Some(blob))?, Phase::AwaitSignedReply),
-            _ => return Ok(None),
-        };
-        self.phase = next;
-        Ok(Some(len))
+        self.data.poll_output(&self.username, &mut self.phase, out)
     }
 
     /// Process one complete userauth payload, not a transport packet. A
@@ -265,7 +351,7 @@ impl PublicKeyAttempt {
             (Phase::AwaitQueryReply, Some(msg::USERAUTH_PK_OK)) => {
                 let ok = PublicKeyOk::decode(payload).map_err(Error::MalformedReply)?;
                 if ok.algorithm != SignatureScheme::Ed25519.name()
-                    || ok.key_blob != self.data.key_blob
+                    || ok.key_blob != self.data.key_blob()
                 {
                     return Err(Error::MismatchedKey);
                 }
@@ -310,15 +396,16 @@ impl PublicKeyAttempt {
             SignerReply::Failed => return Err(Error::SignerFailed),
             SignerReply::Signature(bytes) => bytes,
         };
-        let bytes: &[u8; ED25519_SIGNATURE_BLOB_LEN] =
-            bytes.try_into().map_err(|_| Error::MalformedSignature)?;
+        if bytes.len() > self.data.format.max_signature_len {
+            return Err(Error::MalformedSignature);
+        }
         let blob = SignatureBlob::decode(bytes).map_err(|_| Error::MalformedSignature)?;
         let signature =
             Ed25519Signature::from_blob(&blob).map_err(|_| Error::MalformedSignature)?;
         self.key
             .verify(&self.data.input, &signature)
             .map_err(|_| Error::InvalidSignature)?;
-        self.phase = Phase::SignedReady(*bytes);
+        self.phase = Phase::SignedReady(bytes.into());
         Ok(())
     }
 
@@ -343,5 +430,74 @@ impl PublicKeyAttempt {
     #[must_use]
     pub fn is_finished(&self) -> bool {
         matches!(self.phase, Phase::Authenticated | Phase::Finished)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::composite::Composite::{MlDsa44Ed25519, MlDsa87P384};
+
+    #[test]
+    fn offline_request_sizes_and_retry() {
+        let origin = SessionOrigin::TcpExchangeHash;
+        let sid = vec![0x55; MAX_SESSION_ID_LEN];
+        let user = "u".repeat(MAX_USERNAME_LEN);
+        for (scheme, key_len, signature_len, query, signed, input) in [
+            (MlDsa44Ed25519, 1371, 2511, 1691, 4206, 2719),
+            (MlDsa87P384, 2717, 4757, 3034, 7795, 4062),
+        ] {
+            let format = RequestFormat {
+                algorithm: scheme.name(),
+                key_len,
+                max_signature_len: signature_len,
+            };
+            let key = vec![0xaa; key_len];
+            let signature = vec![0xbb; signature_len];
+            assert!(matches!(
+                PublicKeyAttempt::new(origin, &sid, &user, &key),
+                Err(Error::InvalidUserKey)
+            ));
+            let data = SigningData::new(origin, &sid, &user, format, &key).unwrap();
+            assert_eq!(data.input.len(), input);
+            if scheme == MlDsa87P384 {
+                let mut phase = Phase::SignedReady(vec![0; 4755].into_boxed_slice());
+                assert_eq!(data.output_len(&phase), Some(7793));
+                assert_eq!(
+                    data.poll_output(&user, &mut phase, &mut vec![0; 7793]),
+                    Ok(Some(7793))
+                );
+            }
+            assert!(data.key_blob() == key);
+            let mut short = vec![0; input - 1];
+            let mut w = Writer::new(&mut short);
+            w.write_string(&sid).unwrap();
+            assert!(matches!(
+                data.format.request(&user, &key).write_signed_prefix(&mut w),
+                Err(EncodeError::InsufficientCapacity { .. })
+            ));
+
+            for (mut phase, len) in [
+                (Phase::QueryReady, query),
+                (Phase::SignedReady(signature.as_slice().into()), signed),
+            ] {
+                let mut buf = vec![0; len];
+                assert_eq!(data.output_len(&phase), Some(len));
+                assert!(matches!(
+                    data.poll_output(&user, &mut phase, &mut buf[..len - 1]),
+                    Err(EncodeError::InsufficientCapacity { .. })
+                ));
+                assert_eq!(data.output_len(&phase), Some(len));
+                assert_eq!(data.poll_output(&user, &mut phase, &mut buf), Ok(Some(len)));
+                assert_eq!(data.output_len(&phase), None);
+                assert_eq!(data.poll_output(&user, &mut phase, &mut buf), Ok(None));
+                if len == signed {
+                    assert!(data.input[4 + sid.len()..] == buf[..query]);
+                    assert!(buf[query + 4..] == signature);
+                } else {
+                    assert!(buf[query - key_len..] == key);
+                }
+            }
+        }
     }
 }

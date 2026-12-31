@@ -93,7 +93,8 @@ scripts/fuzz.sh coverage tcp_observer      # instrumented run over seeds+corpus,
 
 Arguments after `--` are passed to libFuzzer verbatim (no `eval`). `run`
 prepends `-timeout`, `-rss_limit_mb` and a per-target `-max_len` (4 KiB for
-byte-oriented wire targets, 64 KiB for structured state targets, 512 KiB for
+byte-oriented wire targets, 8 KiB for `key_blobs` (selector + a complete
+4757-byte composite signature and malformed tails), 64 KiB for structured state targets, 512 KiB for
 the TCP stream targets so the 64 KiB packet cap and aggregate budgets are
 reachable, 20 KiB for `openssh_private_key` so its 16 KiB key-file cap is
 reachable); user arguments override them.
@@ -223,9 +224,15 @@ than truncated JSON.
 
 ## Seeds, corpora and artifacts
 
+`key_blobs` also checks the two draft-04 nested key and signature layouts
+independently of live algorithm recognition. Its six `draft04_` seeds use
+the raw selector `00` followed by the four [public examples](../crates/tatami_ssh_keys/tests/fixtures/composite/README.md)
+or a synthetic ML-DSA-87 signature with two sign-padded 48-byte magnitudes
+and a variant with a 49-byte `s` magnitude. These exercise syntax, not verification.
+
 `fuzz/<ws>/seeds/<target>/` holds small, individually named regression and
-deep-state fixtures (495 files across 21 targets, ~2.3 MB, including one 65 536-byte maximum
-packet). Provenance: hand-constructed from RFC layouts by the harness authors;
+deep-state fixtures (including one 65 536-byte maximum packet). Run
+`scripts/fuzz.sh list` for current counts. Provenance: hand-constructed from RFC layouts by the harness authors;
 the wire-core set is regenerable with `fuzz/wire-core/seeds/generate_seeds.py`
 and the round-5 key seeds (`spki_conversion` 17, `known_hosts` 29,
 `openssh_private_key` 15) deterministically with

@@ -27,7 +27,8 @@
 //!   mpint s`, same rule, `ScalarTooLong` over 32 bytes, output equals the
 //!   left-padded magnitudes. Fingerprint text: prefix, `=`, 43-byte length,
 //!   alphabet and canonical trailing bits by an independent decoder,
-//!   `Display` reproduces the text.
+//!   `Display` reproduces the text. Draft-04 composites are checked against
+//!   independent nested layouts, never as live host keys or signature schemes.
 //! - `0x80 <= sel < 0xC0`: STRUCTURED Ed25519. A real key pair from a
 //!   fuzz-derived 32-byte seed (`ed25519_dalek::SigningKey::from_bytes`); the
 //!   key blob is assembled BY HAND (`string "ssh-ed25519" || string key`) and
@@ -91,6 +92,7 @@ use tatami_ssh_keys::algorithm::{KeyType, SignatureScheme};
 use tatami_ssh_keys::blob::{
     ED25519_BLOB_LEN, ED25519_SIGNATURE_BLOB_LEN, PublicKeyBlob, SignatureBlob, encode_ed25519_blob,
 };
+use tatami_ssh_keys::composite::Composite;
 use tatami_ssh_keys::ecdsa::fixed_signature;
 use tatami_ssh_keys::ed25519::{Ed25519PublicKey, Ed25519Signature};
 use tatami_ssh_keys::error::{BlobError, KeyError, VerifyError};
@@ -499,7 +501,42 @@ fn check_display(digest: [u8; 32]) {
     assert_eq!(fp, Sha256Fingerprint::from_bytes(digest));
 }
 
+// Both draft blobs must be exactly two strings. Independently split the
+// second string, including the inner point string or the two P-384 mpints.
+fn check_composites(bytes: &[u8]) {
+    let fields = ref_signature_blob(bytes).ok();
+    for (scheme, label) in [
+        (Composite::MlDsa44Ed25519, b"ssh-mldsa44-ed25519".as_slice()),
+        (Composite::MlDsa87P384, b"ssh-mldsa87-p384".as_slice()),
+    ] {
+        assert_eq!(Composite::from_name(label), Some(scheme));
+        assert_eq!(SignatureScheme::from_name(label), None);
+        assert_eq!(KeyType::from_name(label), None);
+        let body = fields.filter(|(name, _)| *name == label).map(|(_, b)| b);
+        let (key, sig) = match (scheme, body) {
+            (_, None) => (false, false),
+            (Composite::MlDsa44Ed25519, Some(b)) => (b.len() == 1344, b.len() == 2484),
+            (Composite::MlDsa87P384, Some(b)) => {
+                let key = b.len() == 2693 && b[2592..2597] == [0, 0, 0, 97, 4];
+                let sig = b.get(4627..).is_some_and(|tail| {
+                    let Ok((r, next)) = mpint_field(tail, 0, "r") else {
+                        return false;
+                    };
+                    let Ok((s, end)) = mpint_field(tail, next, "s") else {
+                        return false;
+                    };
+                    end == tail.len() && r.len() <= 48 && s.len() <= 48
+                });
+                (key, sig)
+            }
+        };
+        assert_eq!(scheme.decode_public_key(bytes).is_ok(), key);
+        assert_eq!(scheme.decode_signature(bytes).is_ok(), sig);
+    }
+}
+
 fn run_raw(bytes: &[u8]) {
+    check_composites(bytes);
     check_public_key_blob(bytes);
     check_signature_blob(bytes);
     check_fingerprint_text(bytes);
@@ -539,7 +576,7 @@ fn check_algorithm_tables() {
             match s {
                 SignatureScheme::Ed25519 => KeyType::Ed25519,
                 SignatureScheme::EcdsaP256Sha256 => KeyType::EcdsaP256,
-                _ => KeyType::Rsa,
+                SignatureScheme::RsaSha2_512 | SignatureScheme::RsaSha2_256 => KeyType::Rsa,
             }
         );
     }

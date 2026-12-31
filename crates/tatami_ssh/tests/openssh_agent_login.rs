@@ -298,6 +298,33 @@ fn assert_stock_agent_login(fx: &RunningFixture, policy: KexPolicy) {
         .expect("authenticated TCP transport remains live");
     fx.assert_initial_exchange(transport);
     assert_eq!(client.user_signature_scheme(), SignatureScheme::Ed25519);
+    // Review completed facts only; this advisory model does not alter offers.
+    use tatami_ssh::policy::{Class, Constraints, DeprecatedUse, Grant, Selection};
+    let exchange = transport.current_exchange();
+    for selection in [
+        Selection::Kex(exchange.kex_method()),
+        Selection::Host(exchange.host_key_scheme()),
+        Selection::User(client.user_signature_scheme()),
+    ] {
+        let candidate = Grant {
+            host: "127.0.0.1",
+            port: fx.sshd.port,
+            selection,
+        };
+        let constraints = Constraints {
+            require_hybrid: policy == KexPolicy::RequireHybrid,
+            ..Constraints::default()
+        };
+        let (class, finding) = match selection {
+            Selection::Kex(KexMethod::MlKem768X25519) => (Class::Recommended, None),
+            Selection::Kex(KexMethod::Curve25519) => (Class::Allowed, None),
+            _ => (Class::Deprecated, Some(DeprecatedUse(selection))),
+        };
+        assert_eq!(
+            constraints.assess(Some(candidate), class, &[], true, true),
+            Ok(finding)
+        );
+    }
     assert!(
         !fx.user_priv_path
             .try_exists()

@@ -84,6 +84,7 @@ pub use tatami_ssh_wire as wire;
 
 pub mod algorithm;
 pub mod blob;
+pub mod composite;
 // Used by `spki` and, with `rsa`, by `openssh_key` (whose feature implies
 // `ed25519`).
 #[cfg(any(feature = "ed25519", feature = "rsa", feature = "ecdsa-p256"))]
