@@ -1,4 +1,4 @@
-//! Classical and hybrid KEX with live Ed25519 TCP user authentication against a
+//! Classical and hybrid KEX with live Ed25519 and composite authentication against a
 //! disposable stock OpenSSH `sshd` and `ssh-agent` using only the `tatami_ssh`
 //! public facade, with the user's private key file deleted before connecting.
 
@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use base64ct::{Base64, Encoding as _};
 use openssh_login::{
-    DisposableAgent, LoginSshd, PrivateDir, PublicIdentity, ServerKex, flip_pin,
-    generate_ed25519_key, prerequisites,
+    DisposableAgent, KeyAlgorithm, LoginSshd, PrivateDir, PublicIdentity, ServerKex, flip_pin,
+    generate_ed25519_key, generate_key, prerequisites,
 };
 
 use tatami_ssh::auth::{Error as AuthError, SignerReply, SigningRequest};
@@ -29,7 +29,7 @@ use tatami_ssh::client::{
 };
 use tatami_ssh::host::agent::{AgentError, AgentSource, IdentityList, UnixAgent};
 use tatami_ssh::keys::trust::{PinnedSha256, UntrustedReason};
-use tatami_ssh::keys::{Sha256Fingerprint, SignatureScheme};
+use tatami_ssh::keys::{HostTrustPolicy, Sha256Fingerprint, SignatureScheme};
 use tatami_ssh::tcp::handshake::{HandshakeConfig, HandshakeOutcome, ScheduledTransport};
 use tatami_ssh::tcp::io::handshake::{HandshakeEnd, HandshakeIo};
 use tatami_ssh::tcp::negotiate::{KexMethod, KexPolicy, NegotiationError};
@@ -55,6 +55,9 @@ struct RunningFixture {
     dir: PrivateDir,
     username: String,
     host_pin: Sha256Fingerprint,
+    host_blob: Vec<u8>,
+    host_scheme: SignatureScheme,
+    user_scheme: SignatureScheme,
     user_pub: PublicIdentity,
     user_key_blob: Vec<u8>,
     user_priv_path: std::path::PathBuf,
@@ -65,20 +68,37 @@ struct RunningFixture {
 
 impl RunningFixture {
     fn setup(test_name: &str, server_kex: ServerKex) -> Option<Self> {
+        Self::with_keys(
+            test_name,
+            server_kex,
+            KeyAlgorithm::Ed25519,
+            KeyAlgorithm::Ed25519,
+        )
+    }
+
+    fn with_keys(
+        test_name: &str,
+        server_kex: ServerKex,
+        host: KeyAlgorithm,
+        user: KeyAlgorithm,
+    ) -> Option<Self> {
         let (sshd_bin, account) = prerequisites(test_name, server_kex)?;
         assert_ne!(account.uid, 0, "fixture must not run as root");
         let dir = PrivateDir::claim("t9c");
 
-        let host_key_path = dir.path().join("host_ed25519");
-        let host_pub = generate_ed25519_key(dir.path(), &host_key_path, "", "tatami-9c-host");
+        let host_key_path = dir.path().join("host");
+        let host_pub = generate_key(dir.path(), &host_key_path, "", "tatami-host", host);
+        let host_blob = Base64::decode_vec(&host_pub.pub_b64).expect("decode host public key");
         let host_pin: Sha256Fingerprint = host_pub.fingerprint.parse().expect("parse host pin");
 
-        let user_priv_path = dir.path().join("user_ed25519");
-        let user_pub = generate_ed25519_key(
+        assert_eq!(Sha256Fingerprint::of_blob(&host_blob), host_pin);
+        let user_priv_path = dir.path().join("user");
+        let user_pub = generate_key(
             dir.path(),
             &user_priv_path,
             DISPOSABLE_PASSPHRASE,
-            "tatami-9c-user",
+            "tatami-user",
+            user,
         );
         let user_key_blob = Base64::decode_vec(&user_pub.pub_b64).expect("decode user .pub blob");
 
@@ -99,19 +119,34 @@ impl RunningFixture {
             f.sync_all().expect("sync authorized_keys");
         }
 
-        let sshd = LoginSshd::start(
-            sshd_bin,
-            dir.path(),
-            &host_key_path,
-            &auth_keys_path,
-            &account.username,
-            server_kex,
-        )?;
+        let sshd = if (host, user) == (KeyAlgorithm::Ed25519, KeyAlgorithm::Ed25519) {
+            LoginSshd::start(
+                sshd_bin,
+                dir.path(),
+                &host_key_path,
+                &auth_keys_path,
+                &account.username,
+                server_kex,
+            )
+        } else {
+            LoginSshd::start_with_algorithms(
+                sshd_bin,
+                dir.path(),
+                &host_key_path,
+                &auth_keys_path,
+                &account.username,
+                server_kex,
+                (host, user),
+            )
+        }?;
 
         Some(Self {
             dir,
             username: account.username,
             host_pin,
+            host_blob,
+            host_scheme: SignatureScheme::from_name(host.name().as_bytes()).unwrap(),
+            user_scheme: SignatureScheme::from_name(user.name().as_bytes()).unwrap(),
             user_pub,
             user_key_blob,
             user_priv_path,
@@ -128,10 +163,18 @@ impl RunningFixture {
         };
         let initial = transport.initial_exchange();
         assert_eq!(initial.kex_method(), expected);
-        assert_eq!(initial.host_key_scheme(), SignatureScheme::Ed25519);
-        assert_eq!(transport.host_identity().sha256, self.host_pin);
+        assert_eq!(initial.host_key_scheme(), self.host_scheme);
+        self.assert_host(transport);
         assert!(transport.last_rekey().is_none());
         assert_eq!(transport.current_exchange(), initial);
+    }
+
+    fn assert_host(&self, transport: &ScheduledTransport) {
+        let identity = transport.host_identity();
+        assert_eq!(identity.sha256, self.host_pin);
+        assert_eq!(identity.algorithm, self.host_scheme.name());
+        assert!(identity.blob == self.host_blob);
+        assert_eq!(transport.service(), b"ssh-userauth");
     }
 }
 
@@ -144,13 +187,31 @@ fn drive_with_worker_signer<F>(
     session: TcpSession,
     username: &str,
     key_blob: &[u8],
+    scheme: SignatureScheme,
     deadline: Instant,
     sign_fn: F,
 ) -> Result<AuthenticatedTcpClient, LoginError>
 where
     F: FnOnce(&SigningRequest, Instant) -> Result<Vec<u8>, SignerFailure> + Send + 'static,
 {
-    let mut login = session.begin_publickey(username, key_blob, deadline)?;
+    let sid = *session.transport().unwrap().session_id().as_bytes();
+    let mut login = match scheme {
+        SignatureScheme::Ed25519 => session.begin_publickey(username, key_blob, deadline)?,
+        #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+        SignatureScheme::MlDsa44Ed25519 | SignatureScheme::MlDsa87P384 => session
+            .begin_composite_publickey(
+                username,
+                key_blob,
+                scheme,
+                tatami_ssh::host::signature::provider_with_deadline(
+                    deadline,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )
+                .expect("user signature provider"),
+                deadline,
+            )?,
+        _ => panic!("unsupported fixture user scheme {scheme:?}"),
+    };
     let mut worker: Option<std::sync::mpsc::Receiver<WorkerOutcome>> = None;
     let mut sign_fn = Some(sign_fn);
 
@@ -176,6 +237,23 @@ where
         match login.step(poll_until)? {
             LoginProgress::Banner { .. } | LoginProgress::Idle => continue,
             LoginProgress::Sign(req) => {
+                assert_eq!(
+                    req.origin(),
+                    tatami_ssh::auth::SessionOrigin::TcpExchangeHash
+                );
+                assert_eq!(req.scheme(), scheme);
+                assert!(req.key_blob() == key_blob);
+                // Never put the session ID or the signed request in panic output.
+                let mut input = tatami_ssh::keys::wire::Reader::new(req.input());
+                assert!(input.read_string().unwrap() == sid);
+                assert_eq!(input.read_u8().unwrap(), 50); // SSH_MSG_USERAUTH_REQUEST
+                assert!(input.read_string().unwrap() == username.as_bytes());
+                assert!(input.read_string().unwrap() == b"ssh-connection");
+                assert!(input.read_string().unwrap() == b"publickey");
+                assert!(input.read_bool().unwrap());
+                assert!(input.read_string().unwrap() == scheme.name());
+                assert!(input.read_string().unwrap() == key_blob);
+                input.finish().unwrap();
                 let f = sign_fn
                     .take()
                     .expect("at most one signing request per attempt");
@@ -186,7 +264,10 @@ where
                 });
                 worker = Some(rx);
             }
-            LoginProgress::Authenticated(client) => return Ok(client),
+            LoginProgress::Authenticated(client) => {
+                assert!(client.transport().unwrap().session_id().as_bytes() == &sid);
+                return Ok(client);
+            }
         }
     }
 }
@@ -203,12 +284,18 @@ struct AttemptCounts {
     signer_calls: Arc<AtomicUsize>,
 }
 
+#[derive(Debug)]
+enum AttemptError {
+    Establish(EstablishError),
+    Login(LoginError),
+}
+
 fn login_with_stock_agent(
     fx: &RunningFixture,
-    pin: Sha256Fingerprint,
+    trust: &dyn HostTrustPolicy,
     cfg: &TcpClientConfig,
     counts: &mut AttemptCounts,
-) -> Result<AuthenticatedTcpClient, EstablishError> {
+) -> Result<AuthenticatedTcpClient, AttemptError> {
     // Private key was deleted before connecting.
     assert!(
         matches!(
@@ -221,12 +308,22 @@ fn login_with_stock_agent(
     let deadline = Instant::now() + Duration::from_secs(10);
 
     // 1. Establish verified ssh-userauth session against real OpenSSH sshd.
-    let session = TcpSession::connect("127.0.0.1", fx.sshd.port, &PinnedSha256(pin), None, cfg)?;
+    #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+    let provider = cfg
+        .handshake
+        .host_key_algorithms
+        .as_ref()
+        .filter(|list| list.as_slice().iter().any(|s| s.composite().is_some()))
+        .and_then(|_| tatami_ssh::host::signature::provider());
+    #[cfg(not(any(feature = "composite-44", feature = "composite-87")))]
+    let provider = None;
+    let session = TcpSession::connect("127.0.0.1", fx.sshd.port, trust, provider, cfg)
+        .map_err(AttemptError::Establish)?;
     fx.assert_initial_exchange(session.transport().expect("live verified TCP transport"));
 
     // 2. Only after verified service acceptance, connect to the disposable
     // stock ssh-agent by explicit socket path, list identities, and select the
-    // exact expected user Ed25519 key blob.
+    // exact expected user key blob.
     counts.agent_setups += 1;
     let source = AgentSource::SocketPath(fx.agent.socket_path().to_path_buf());
     let mut agent = UnixAgent::connect(&source).expect("connect to disposable ssh-agent");
@@ -234,18 +331,20 @@ fn login_with_stock_agent(
         .list_identities(deadline)
         .expect("list identities from disposable ssh-agent");
     assert_eq!(identities.total(), 1);
-    let selected = select_agent_identity(&identities, &fx.user_key_blob)
-        .expect("select expected Ed25519 identity");
-    assert_eq!(selected.scheme(), SignatureScheme::Ed25519);
+    let selected =
+        select_agent_identity(&identities, &fx.user_key_blob).expect("select expected identity");
+    assert_eq!(selected.scheme(), fx.user_scheme);
+    assert_eq!(selected.fingerprint().to_string(), fx.user_pub.fingerprint);
     assert!(selected.key_blob() == fx.user_key_blob.as_slice());
 
     // 3. Drive authentication using exactly one signature from stock ssh-agent.
     let signer_calls = Arc::clone(&counts.signer_calls);
 
-    let client = drive_with_worker_signer(
+    drive_with_worker_signer(
         session,
         &fx.username,
         selected.key_blob(),
+        selected.scheme(),
         deadline,
         move |req, dl| {
             signer_calls.fetch_add(1, Ordering::SeqCst);
@@ -255,9 +354,7 @@ fn login_with_stock_agent(
                 .map_err(|_| SignerFailure::Failed)
         },
     )
-    .expect("authenticate over TCP with stock ssh-agent");
-
-    Ok(client)
+    .map_err(AttemptError::Login)
 }
 
 #[test]
@@ -285,8 +382,16 @@ fn require_hybrid_login_with_stock_openssh_agent() {
 
 fn assert_stock_agent_login(fx: &RunningFixture, policy: KexPolicy) {
     let mut counts = AttemptCounts::default();
-    let client = login_with_stock_agent(fx, fx.host_pin, &client_config(policy), &mut counts)
-        .expect("establish verified ssh-userauth TCP session");
+    let client = login_with_stock_agent(
+        fx,
+        &PinnedSha256(fx.host_pin),
+        &client_config(policy),
+        &mut counts,
+    )
+    .unwrap_or_else(|err| match err {
+        AttemptError::Establish(e) => panic!("establish verified session: {e}"),
+        AttemptError::Login(e) => panic!("stock agent login: {e}"),
+    });
     assert_eq!(counts.agent_setups, 1);
     assert_eq!(
         counts.signer_calls.load(Ordering::SeqCst),
@@ -325,6 +430,10 @@ fn assert_stock_agent_login(fx: &RunningFixture, policy: KexPolicy) {
             Ok(finding)
         );
     }
+    disconnect_and_check_log(fx, client);
+}
+
+fn disconnect_and_check_log(fx: &RunningFixture, client: AuthenticatedTcpClient) {
     assert!(
         !fx.user_priv_path
             .try_exists()
@@ -336,9 +445,13 @@ fn assert_stock_agent_login(fx: &RunningFixture, policy: KexPolicy) {
         .disconnect(Instant::now() + Duration::from_secs(5))
         .expect("send clean protected DISCONNECT");
 
-    // 5. Corroborate in sshd's log that the intended user and Ed25519 key
+    // 5. Corroborate in sshd's log that the intended user and full key
     // fingerprint were accepted.
-    let expected_log = format!("Accepted publickey for {} from 127.0.0.1 ", fx.username);
+    assert_single_auth_log(fx, "Accepted");
+}
+
+fn assert_single_auth_log(fx: &RunningFixture, outcome: &str) {
+    let expected_log = format!("{outcome} publickey for {} from 127.0.0.1 ", fx.username);
     let (found, log) = fx.sshd.wait_for_log(&expected_log, Duration::from_secs(5));
     assert!(
         found
@@ -348,8 +461,348 @@ fn assert_stock_agent_login(fx: &RunningFixture, policy: KexPolicy) {
                         .split_whitespace()
                         .any(|word| word == fx.user_pub.fingerprint)
             }),
-        "sshd did not accept the expected username and key on the same log entry"
+        "sshd did not log {outcome} for the expected username and key on the same entry"
     );
+    assert_eq!(
+        log.matches(&expected_log).count(),
+        1,
+        "unexpected authentication retry"
+    );
+}
+
+#[cfg(not(any(feature = "composite-44", feature = "composite-87")))]
+#[test]
+fn mandatory_composite_job_requires_a_composite_feature() {
+    assert!(
+        !openssh_login::composite_required(),
+        "enable composite-44 or composite-87 for mandatory 9D.2 tests"
+    );
+}
+
+#[cfg(any(feature = "composite-44", feature = "composite-87"))]
+mod composite {
+    use super::*;
+    use openssh_login::{composite_available, composite_required};
+    use tatami_ssh::keys::composite::CompositePublicKey;
+    use tatami_ssh::keys::known_hosts::{KnownHosts, KnownHostsPolicy, Limits};
+    use tatami_ssh::keys::wire::Writer;
+    use tatami_ssh::tcp::io::handshake::ServiceEvent;
+    use tatami_ssh::tcp::negotiate::HostKeyAlgorithms;
+
+    #[derive(Clone, Copy)]
+    enum Role {
+        Host,
+        User,
+        Combined,
+    }
+
+    fn fixture(scheme: SignatureScheme, role: Role) -> Option<RunningFixture> {
+        let key = match scheme {
+            SignatureScheme::MlDsa44Ed25519 => KeyAlgorithm::MlDsa44Ed25519,
+            SignatureScheme::MlDsa87P384 => KeyAlgorithm::MlDsa87P384,
+            _ => unreachable!(),
+        };
+        if !composite_available(key) {
+            return None;
+        }
+        let (host, user) = match role {
+            Role::Host => (key, KeyAlgorithm::Ed25519),
+            Role::User => (KeyAlgorithm::Ed25519, key),
+            Role::Combined => (key, key),
+        };
+        let fx = RunningFixture::with_keys("9D.2", ServerKex::HybridOnly, host, user);
+        assert!(
+            fx.is_some() || !composite_required(),
+            "mandatory 9D.2 peer unavailable for {scheme}"
+        );
+        let fx = fx?;
+        assert_eq!(
+            fx.host_scheme,
+            if matches!(role, Role::User) {
+                SignatureScheme::Ed25519
+            } else {
+                scheme
+            }
+        );
+        assert_eq!(
+            fx.user_scheme,
+            if matches!(role, Role::Host) {
+                SignatureScheme::Ed25519
+            } else {
+                scheme
+            }
+        );
+        Some(fx)
+    }
+
+    fn config(host: SignatureScheme) -> TcpClientConfig {
+        let mut cfg = client_config(KexPolicy::RequireHybrid);
+        cfg.handshake.host_key_algorithms = Some(HostKeyAlgorithms::new(&[host]).unwrap());
+        cfg
+    }
+
+    fn known_hosts(fx: &RunningFixture, revoked: bool, blob: &[u8]) -> KnownHostsPolicy {
+        let parsed = tatami_ssh::keys::PublicKeyBlob::decode(blob).unwrap();
+        let algorithm = std::str::from_utf8(parsed.algorithm).unwrap();
+        let line = format!(
+            "[127.0.0.1]:{} {algorithm} {}\n",
+            fx.sshd.port,
+            Base64::encode_string(blob)
+        );
+        // Revocation must override even a matching plain entry.
+        let text = if revoked {
+            format!("{line}@revoked {line}")
+        } else {
+            line
+        };
+        KnownHosts::parse(text.as_bytes(), &Limits::default())
+            .unwrap()
+            .policy_for("127.0.0.1", fx.sshd.port)
+            .unwrap()
+    }
+
+    fn rekey(client: &mut AuthenticatedTcpClient, fx: &RunningFixture) {
+        let transport = client.transport().unwrap();
+        let initial = transport.initial_exchange();
+        let sid = *transport.session_id().as_bytes();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        client.request_rekey().expect("request protected rekey");
+        loop {
+            assert!(Instant::now() < deadline, "rekey deadline");
+            match client.drive(deadline).expect("drive protected rekey") {
+                ServiceEvent::Rekeyed => break,
+                // OpenSSH may announce additional host keys after authentication.
+                ServiceEvent::Payload(payload) => {
+                    let mut request = tatami_ssh::keys::wire::Reader::new(&payload);
+                    assert_eq!(request.read_u8().unwrap(), 80); // SSH_MSG_GLOBAL_REQUEST
+                    assert!(request.read_string().unwrap() == b"hostkeys-00@openssh.com");
+                    assert!(!request.read_bool().unwrap());
+                }
+            }
+        }
+        let transport = client.transport().unwrap();
+        assert!(!transport.is_rekeying());
+        assert!(
+            transport.session_id().as_bytes() == &sid,
+            "session ID changed on rekey"
+        );
+        assert_eq!(transport.initial_exchange(), initial);
+        let last = transport.last_rekey().expect("completed rekey metadata");
+        assert_eq!(last.kex_method(), KexMethod::MlKem768X25519);
+        assert_eq!(last.host_key_scheme(), fx.host_scheme);
+        assert_eq!(transport.current_exchange(), last);
+        fx.assert_host(transport);
+        assert_eq!(client.user_signature_scheme(), fx.user_scheme);
+    }
+
+    fn success(fx: &RunningFixture, trust: &dyn HostTrustPolicy, do_rekey: bool) {
+        let mut counts = AttemptCounts::default();
+        let mut client = login_with_stock_agent(fx, trust, &config(fx.host_scheme), &mut counts)
+            .unwrap_or_else(|err| match err {
+                AttemptError::Establish(e) => panic!("9D.2 handshake: {e}"),
+                AttemptError::Login(e) => panic!("9D.2 login: {e}"),
+            });
+        fx.assert_initial_exchange(client.transport().unwrap());
+        assert_eq!(client.user_signature_scheme(), fx.user_scheme);
+        assert_eq!(counts.agent_setups, 1);
+        assert_eq!(counts.signer_calls.load(Ordering::SeqCst), 1);
+        if do_rekey {
+            rekey(&mut client, fx);
+        }
+        disconnect_and_check_log(fx, client);
+        assert_eq!(counts.agent_setups, 1);
+        assert_eq!(counts.signer_calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn pinned(scheme: SignatureScheme, role: Role, marker: &str) {
+        let Some(fx) = fixture(scheme, role) else {
+            return;
+        };
+        success(
+            &fx,
+            &PinnedSha256(fx.host_pin),
+            matches!(role, Role::Combined),
+        );
+        eprintln!("{marker}");
+    }
+
+    fn matching_known_hosts(scheme: SignatureScheme) {
+        // Isolate full-key trust and host continuity from composite userauth.
+        let Some(fx) = fixture(scheme, Role::Host) else {
+            return;
+        };
+        success(&fx, &known_hosts(&fx, false, &fx.host_blob), true);
+    }
+
+    // Re-encode the actual classical half as a standalone SSH key, not an
+    // unrelated key or a truncated composite that the parser would reject.
+    fn classical_component(fx: &RunningFixture) -> Vec<u8> {
+        let mut buf = [0; 160];
+        let mut writer = Writer::new(&mut buf);
+        match fx
+            .host_scheme
+            .composite()
+            .unwrap()
+            .decode_public_key(&fx.host_blob)
+            .unwrap()
+        {
+            CompositePublicKey::MlDsa44Ed25519 { ed25519, .. } => {
+                writer.write_string(b"ssh-ed25519").unwrap();
+                writer.write_string(ed25519).unwrap();
+            }
+            CompositePublicKey::MlDsa87P384 { q, .. } => {
+                writer.write_string(b"ecdsa-sha2-nistp384").unwrap();
+                writer.write_string(b"nistp384").unwrap();
+                writer.write_string(q).unwrap();
+            }
+        }
+        writer.written().to_vec()
+    }
+
+    fn host_rejections(scheme: SignatureScheme) {
+        let Some(classical) = fixture(scheme, Role::User) else {
+            return;
+        };
+        let mut counts = AttemptCounts::default();
+        let result = login_with_stock_agent(
+            &classical,
+            &PinnedSha256(classical.host_pin),
+            &config(scheme),
+            &mut counts,
+        );
+        assert!(matches!(
+            result,
+            Err(AttemptError::Establish(EstablishError::Handshake(
+                HandshakeEnd::Finished(HandshakeOutcome::NegotiationFailed(
+                    NegotiationError::NoCommonHostKey
+                ))
+            )))
+        ));
+        assert_eq!(counts.agent_setups, 0);
+        assert_eq!(counts.signer_calls.load(Ordering::SeqCst), 0);
+        drop(classical);
+
+        let Some(fx) = fixture(scheme, Role::Host) else {
+            return;
+        };
+        let reject = |host, trust: &dyn HostTrustPolicy, expected| {
+            let mut counts = AttemptCounts::default();
+            let result = login_with_stock_agent(&fx, trust, &config(host), &mut counts);
+            assert_eq!(counts.agent_setups, 0);
+            assert_eq!(counts.signer_calls.load(Ordering::SeqCst), 0);
+            let Err(AttemptError::Establish(EstablishError::Handshake(HandshakeEnd::Finished(
+                actual,
+            )))) = result
+            else {
+                panic!("expected host rejection before userauth");
+            };
+            assert!(
+                actual == expected,
+                "unexpected handshake outcome; expected {expected:?}"
+            );
+        };
+        let pin = PinnedSha256(fx.host_pin);
+        reject(
+            SignatureScheme::Ed25519,
+            &pin,
+            HandshakeOutcome::NegotiationFailed(NegotiationError::NoCommonHostKey),
+        );
+        let wrong = PinnedSha256(flip_pin(&fx.host_pin.to_string()).parse().unwrap());
+        reject(
+            scheme,
+            &wrong,
+            HandshakeOutcome::HostNotTrusted {
+                reason: UntrustedReason::FingerprintMismatch,
+            },
+        );
+        reject(
+            scheme,
+            &known_hosts(&fx, true, &fx.host_blob),
+            HandshakeOutcome::HostNotTrusted {
+                reason: UntrustedReason::Revoked { line: 2 },
+            },
+        );
+        let component = classical_component(&fx);
+        reject(
+            scheme,
+            &known_hosts(&fx, false, &component),
+            HandshakeOutcome::HostNotTrusted {
+                reason: UntrustedReason::NoKeyForAlgorithm,
+            },
+        );
+        reject(
+            scheme,
+            &PinnedSha256(Sha256Fingerprint::of_blob(&component)),
+            HandshakeOutcome::HostNotTrusted {
+                reason: UntrustedReason::FingerprintMismatch,
+            },
+        );
+
+        assert!(!fx.sshd.log_text().contains("publickey for"));
+    }
+
+    fn query_rejection(scheme: SignatureScheme) {
+        let Some(fx) = fixture(scheme, Role::Combined) else {
+            return;
+        };
+        let pin = PinnedSha256(fx.host_pin);
+        // Keep the real agent and selected composite intact. Withdraw only the
+        // server authorization so refusal must occur at the unsigned query.
+        std::fs::write(fx.dir.path().join("authorized_keys"), b"").unwrap();
+        let mut counts = AttemptCounts::default();
+        let result = login_with_stock_agent(&fx, &pin, &config(scheme), &mut counts);
+        assert!(matches!(
+            result,
+            Err(AttemptError::Login(LoginError::Rejected { .. }))
+        ));
+        assert_eq!(counts.agent_setups, 1);
+        assert_eq!(counts.signer_calls.load(Ordering::SeqCst), 0);
+        assert_single_auth_log(&fx, "Failed");
+        let log = fx.sshd.log_text();
+        assert!(!log.contains("Accepted publickey"));
+        assert!(!log.contains("Postponed publickey"));
+    }
+
+    macro_rules! rows {
+        ($module:ident, $scheme:ident, $number:literal) => {
+            mod $module {
+                use super::*;
+                const SCHEME: SignatureScheme = SignatureScheme::$scheme;
+                #[test]
+                fn host() {
+                    pinned(SCHEME, Role::Host, concat!("9D.2 OK ", $number, " host"));
+                }
+                #[test]
+                fn user() {
+                    pinned(SCHEME, Role::User, concat!("9D.2 OK ", $number, " user"));
+                }
+                #[test]
+                fn combined() {
+                    pinned(
+                        SCHEME,
+                        Role::Combined,
+                        concat!("9D.2 OK ", $number, " combined"),
+                    );
+                }
+                #[test]
+                fn known_hosts_login() {
+                    matching_known_hosts(SCHEME);
+                }
+                #[test]
+                fn host_rejected_before_agent() {
+                    host_rejections(SCHEME);
+                }
+                #[test]
+                fn query_rejected_without_retry() {
+                    query_rejection(SCHEME);
+                }
+            }
+        };
+    }
+    #[cfg(feature = "composite-44")]
+    rows!(mldsa44, MlDsa44Ed25519, "44");
+    #[cfg(feature = "composite-87")]
+    rows!(mldsa87, MlDsa87P384, "87");
 }
 
 #[test]
@@ -363,7 +816,7 @@ fn require_hybrid_rejects_classical_only_peer_before_agent_setup() {
     let mut counts = AttemptCounts::default();
     let result = login_with_stock_agent(
         &fx,
-        fx.host_pin,
+        &PinnedSha256(fx.host_pin),
         &client_config(KexPolicy::RequireHybrid),
         &mut counts,
     );
@@ -372,8 +825,10 @@ fn require_hybrid_rejects_classical_only_peer_before_agent_setup() {
     assert!(
         matches!(
             result,
-            Err(EstablishError::Handshake(HandshakeEnd::Finished(
-                HandshakeOutcome::NegotiationFailed(NegotiationError::NoCommonKex)
+            Err(AttemptError::Establish(EstablishError::Handshake(
+                HandshakeEnd::Finished(HandshakeOutcome::NegotiationFailed(
+                    NegotiationError::NoCommonKex
+                ))
             )))
         ),
         "expected NoCommonKex before userauth"
@@ -393,16 +848,16 @@ fn negative_cases_reject_cleanly_without_fallback_or_premature_signing() {
     // ---- Case 1: Wrong host pin fails handshake before any userauth or signing ----
     let wrong_pin: Sha256Fingerprint = flip_pin(&fx.host_pin.to_string()).parse().unwrap();
     let mut counts = AttemptCounts::default();
-    let establish_res = login_with_stock_agent(&fx, wrong_pin, &cfg, &mut counts);
+    let establish_res = login_with_stock_agent(&fx, &PinnedSha256(wrong_pin), &cfg, &mut counts);
     assert_eq!(counts.agent_setups, 0);
     assert_eq!(counts.signer_calls.load(Ordering::SeqCst), 0);
     assert!(
         matches!(
             establish_res,
-            Err(EstablishError::Handshake(HandshakeEnd::Finished(
-                HandshakeOutcome::HostNotTrusted {
+            Err(AttemptError::Establish(EstablishError::Handshake(
+                HandshakeEnd::Finished(HandshakeOutcome::HostNotTrusted {
                     reason: UntrustedReason::FingerprintMismatch
-                }
+                })
             )))
         ),
         "expected FingerprintMismatch before userauth"
@@ -475,6 +930,7 @@ fn negative_cases_reject_cleanly_without_fallback_or_premature_signing() {
         session,
         &fx.username,
         &other_blob,
+        SignatureScheme::Ed25519,
         Instant::now() + Duration::from_secs(10),
         |_req, _dl| {
             UNAUTH_SIGNS.fetch_add(1, Ordering::SeqCst);

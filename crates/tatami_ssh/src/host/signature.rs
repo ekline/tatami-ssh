@@ -1,10 +1,11 @@
-//! Host signature provider for RSA/SHA-2 and ECDSA P-256 SSH host keys
-//! (features `rsa` / `ecdsa-p256`).
+//! Hosted signature verification. Draft-04 composites use a bounded worker
+//! for `fips204` plus strict dalek (44) or `ring` P-384 (87); neither
+//! component is accepted on its own.
 //!
 //! The portable handshake (`tatami_ssh_tcp`) and key layer
 //! (`tatami_ssh_keys`) parse and police host keys and signatures and bind
-//! them to the negotiated scheme; this adapter performs only the final
-//! mathematical check with `ring` 0.17, the provider rustls already uses
+//! them to the negotiated scheme. For RSA and P-256 this adapter performs
+//! the final check with `ring` 0.17, the provider rustls already uses
 //! in this workspace:
 //!
 //! | Request | `ring` algorithm |
@@ -21,13 +22,20 @@
 //! so the `rsa` crate's timing advisory (RUSTSEC-2023-0071) does not apply
 //! and that crate is not linked. See `docs/crypto-provider-audit.md`.
 
+#[cfg(any(feature = "composite-44", feature = "composite-87"))]
+#[path = "composite.rs"]
+mod composite;
+#[cfg(any(feature = "composite-44", feature = "composite-87"))]
+pub use composite::provider_with_deadline;
+
+#[cfg(any(feature = "rsa", feature = "ecdsa-p256"))]
 use ring::signature as rs;
 use tatami_ssh_keys::SignatureScheme;
 #[cfg(feature = "rsa")]
 use tatami_ssh_keys::provider::RsaHash;
 use tatami_ssh_keys::provider::{ProviderRejected, ProviderRequest, SignatureProvider};
 
-/// `ring`-backed verification of the schemes enabled in this build.
+/// Hosted verification of the schemes enabled in this build.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RingSignatureProvider;
 
@@ -36,6 +44,8 @@ impl SignatureProvider for RingSignatureProvider {
         match scheme {
             SignatureScheme::RsaSha2_256 | SignatureScheme::RsaSha2_512 => cfg!(feature = "rsa"),
             SignatureScheme::EcdsaP256Sha256 => cfg!(feature = "ecdsa-p256"),
+            SignatureScheme::MlDsa44Ed25519 => cfg!(feature = "composite-44"),
+            SignatureScheme::MlDsa87P384 => cfg!(feature = "composite-87"),
             SignatureScheme::Ed25519 => false,
         }
     }
@@ -45,7 +55,13 @@ impl SignatureProvider for RingSignatureProvider {
         message: &[u8],
         request: &ProviderRequest<'_>,
     ) -> Result<(), ProviderRejected> {
-        let result = match request {
+        match request {
+            #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+            ProviderRequest::Composite {
+                scheme,
+                key,
+                signature,
+            } => composite::verify(*scheme, key, signature, message, None),
             #[cfg(feature = "rsa")]
             ProviderRequest::RsaPkcs1v15 {
                 hash,
@@ -62,29 +78,30 @@ impl SignatureProvider for RingSignatureProvider {
                     e: exponent,
                 }
                 .verify(alg, message, signature)
+                .map_err(|_| ProviderRejected)
             }
             #[cfg(feature = "ecdsa-p256")]
             ProviderRequest::EcdsaP256Sha256 {
                 public_point,
                 signature,
             } => rs::UnparsedPublicKey::new(&rs::ECDSA_P256_SHA256_FIXED, &public_point[..])
-                .verify(message, &signature[..]),
+                .verify(message, &signature[..])
+                .map_err(|_| ProviderRejected),
             // A request for a scheme this build does not support.
             #[allow(unreachable_patterns)]
-            _ => return Err(ProviderRejected),
-        };
-        result.map_err(|_| ProviderRejected)
+            _ => Err(ProviderRejected),
+        }
     }
 }
 
-/// The provider to hand to the TCP handshake in this build: `Some` when an
-/// RSA or ECDSA feature is enabled.
+/// Default TCP provider. Composite verification waits at most five seconds
+/// for the shared worker; use `provider_with_deadline` for tighter limits.
 #[must_use]
 pub fn provider() -> Option<alloc::boxed::Box<dyn SignatureProvider + Send>> {
     Some(alloc::boxed::Box::new(RingSignatureProvider))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "rsa", feature = "ecdsa-p256")))]
 mod tests {
     //! Real signatures made by OpenSSL (`openssl dgst -sha256|-sha512 -sign`
     //! over the fixed message below) with OpenSSH-generated fixture keys

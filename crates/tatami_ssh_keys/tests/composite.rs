@@ -9,6 +9,199 @@ const ED_SIG: &[u8; 2511] = include_bytes!("fixtures/composite/ssh-mldsa44-ed255
 const P_KEY: &[u8; 2717] = include_bytes!("fixtures/composite/ssh-mldsa87-p384.pub");
 const P_SIG: &[u8; 4755] = include_bytes!("fixtures/composite/ssh-mldsa87-p384.sig");
 
+#[test]
+fn identities_are_recognized_but_not_preferred() {
+    use tatami_ssh_keys::{KeyType, SignatureScheme};
+    for (format, scheme, key, enabled) in [
+        (
+            ED,
+            SignatureScheme::MlDsa44Ed25519,
+            KeyType::MlDsa44Ed25519,
+            cfg!(feature = "composite-44"),
+        ),
+        (
+            P384,
+            SignatureScheme::MlDsa87P384,
+            KeyType::MlDsa87P384,
+            cfg!(feature = "composite-87"),
+        ),
+    ] {
+        assert_eq!(format.scheme(), scheme);
+        assert_eq!(scheme.composite(), Some(format));
+        assert_eq!(SignatureScheme::from_name(format.name()), Some(scheme));
+        assert_eq!(KeyType::from_name(format.name()), Some(key));
+        assert_eq!(scheme.key_type(), key);
+        assert_eq!(scheme.is_enabled(), enabled);
+        assert!(scheme.needs_provider());
+        assert!(SignatureScheme::ALL.contains(&scheme));
+        assert!(!SignatureScheme::PREFERENCE.contains(&scheme));
+        assert_eq!(key.sshfp_algorithm(), None);
+    }
+}
+
+#[cfg(any(
+    feature = "ed25519",
+    feature = "rsa",
+    feature = "ecdsa-p256",
+    feature = "composite-44",
+    feature = "composite-87"
+))]
+mod host {
+    use super::*;
+    use core::cell::Cell;
+    use tatami_ssh_keys::provider::{ProviderRejected, ProviderRequest, SignatureProvider};
+    use tatami_ssh_keys::trust::PinnedSha256;
+    use tatami_ssh_keys::{
+        HostIdentity, HostKey, HostTrustPolicy, PublicKeyBlob, Sha256Fingerprint, SignatureBlob,
+        SignatureScheme, VerifyError, spki, sshfp::Sshfp,
+    };
+
+    const MESSAGE: &[u8] = include_bytes!("fixtures/composite/message.bin");
+    const CASES: [(Composite, &[u8], &[u8]); 2] = [(ED, ED_KEY, ED_SIG), (P384, P_KEY, P_SIG)];
+
+    struct Recorder<'a> {
+        scheme: SignatureScheme,
+        expected: ProviderRequest<'a>,
+        calls: Cell<usize>,
+        supports: bool,
+        verdict: Result<(), ProviderRejected>,
+    }
+
+    impl SignatureProvider for Recorder<'_> {
+        fn supports(&self, scheme: SignatureScheme) -> bool {
+            assert_eq!(scheme, self.scheme);
+            self.supports
+        }
+
+        fn verify(
+            &self,
+            message: &[u8],
+            request: &ProviderRequest<'_>,
+        ) -> Result<(), ProviderRejected> {
+            assert_eq!(message, MESSAGE);
+            assert_eq!(request, &self.expected);
+            self.calls.set(self.calls.get() + 1);
+            self.verdict
+        }
+    }
+
+    #[test]
+    fn dispatch_requires_matching_validated_blobs_and_willing_provider() {
+        for (format, bytes, signature) in CASES {
+            let scheme = format.scheme();
+            let unsupported = KeyError::UnsupportedAlgorithm(format.name().to_vec());
+            if !scheme.is_enabled() {
+                assert_eq!(HostKey::parse(bytes), Err(unsupported));
+                continue;
+            }
+            let key = HostKey::parse(bytes).unwrap();
+            assert_eq!(key.key_type(), scheme.key_type());
+            assert_eq!(key.to_blob(), bytes);
+            assert_eq!(spki::host_key_spki(&key), Err(unsupported.clone()));
+            assert_eq!(spki::ssh_blob_to_spki(bytes), Err(unsupported.clone()));
+            assert_eq!(Sshfp::sha256_of_blob(bytes), Err(unsupported));
+            assert!(HostKey::parse(&bytes[..bytes.len() - 1]).is_err());
+            assert!(HostKey::parse(&[bytes, &[0]].concat()).is_err());
+
+            let sig = SignatureBlob::decode(signature).unwrap();
+            let mut provider = Recorder {
+                scheme,
+                expected: ProviderRequest::Composite {
+                    scheme: format,
+                    key: bytes,
+                    signature,
+                },
+                calls: Cell::new(0),
+                supports: false,
+                verdict: Err(ProviderRejected),
+            };
+            let missing = Err(VerifyError::ProviderUnavailable {
+                scheme: format.name(),
+            });
+            assert_eq!(key.verify(scheme, MESSAGE, &sig, None), missing);
+            assert_eq!(key.verify(scheme, MESSAGE, &sig, Some(&provider)), missing);
+            provider.supports = true;
+            let other = if format == ED { P384 } else { ED };
+            let wrong = SignatureBlob {
+                algorithm: other.name(),
+                ..sig
+            };
+            assert!(matches!(
+                key.verify(scheme, MESSAGE, &wrong, Some(&provider)),
+                Err(VerifyError::UnexpectedSignatureAlgorithm { .. })
+            ));
+            assert!(matches!(
+                key.verify(other.scheme(), MESSAGE, &wrong, Some(&provider)),
+                Err(VerifyError::AlgorithmMismatch { .. })
+            ));
+            let short = SignatureBlob {
+                signature: &sig.signature[..sig.signature.len() - 1],
+                ..sig
+            };
+            assert!(matches!(
+                key.verify(scheme, MESSAGE, &short, Some(&provider)),
+                Err(VerifyError::MalformedSignature(_))
+            ));
+            assert_eq!(provider.calls.get(), 0);
+            assert_eq!(
+                key.verify(scheme, MESSAGE, &sig, Some(&provider)),
+                Err(VerifyError::Invalid)
+            );
+            provider.verdict = Ok(());
+            key.verify(scheme, MESSAGE, &sig, Some(&provider)).unwrap();
+            assert_eq!(provider.calls.get(), 2);
+        }
+    }
+
+    fn identity(bytes: &[u8]) -> HostIdentity<'_> {
+        HostIdentity::from_blob(&PublicKeyBlob::decode(bytes).unwrap())
+    }
+
+    #[test]
+    fn pins_cover_the_complete_key() {
+        for (format, bytes, _) in CASES {
+            if !format.scheme().is_enabled() {
+                continue;
+            }
+            let pin = PinnedSha256(Sha256Fingerprint::of_blob(bytes));
+            assert!(pin.decide(&identity(bytes)).is_trusted());
+            for index in [8 + format.name().len(), bytes.len() - 1] {
+                let mut changed = bytes.to_vec();
+                changed[index] ^= 1;
+                assert!(!pin.decide(&identity(&changed)).is_trusted());
+            }
+        }
+    }
+
+    #[cfg(feature = "known-hosts")]
+    #[test]
+    fn known_hosts_checks_enabled_formats_and_matches_whole_keys() {
+        use base64ct::{Base64, Encoding};
+        use tatami_ssh_keys::known_hosts::{KnownHosts, KnownHostsError, Limits, Malformed};
+        for (format, bytes, _) in CASES {
+            let scheme = format.scheme();
+            let parse = |key: &[u8]| {
+                let line = format!("example.org {scheme} {}\n", Base64::encode_string(key));
+                KnownHosts::parse(line.as_bytes(), &Limits::default())
+            };
+            let hosts = parse(bytes).unwrap();
+            let malformed = parse(&bytes[..bytes.len() - 1]);
+            if !scheme.is_enabled() {
+                assert!(malformed.is_ok()); // Opaque entry, not a usable host key.
+                continue;
+            }
+            assert!(
+                matches!(malformed, Err(KnownHostsError::Malformed { what: Malformed::InvalidKey(kt), .. }) if kt == scheme.key_type())
+            );
+            let policy = hosts.policy_for("example.org", 22).unwrap();
+            assert!(policy.decide(&identity(bytes)).is_trusted());
+            let mut changed = bytes.to_vec();
+            changed[bytes.len() - 1] ^= 1;
+            assert!(!policy.decide(&identity(&changed)).is_trusted());
+        }
+    }
+}
+
 fn wire(write: impl FnOnce(&mut Writer<'_>)) -> Vec<u8> {
     let mut buf = [0; 4800];
     let mut w = Writer::new(&mut buf);

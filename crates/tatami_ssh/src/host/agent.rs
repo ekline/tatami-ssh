@@ -2,7 +2,7 @@
 //! ([RFC 9987 §§5, 5.5–5.6](https://www.rfc-editor.org/rfc/rfc9987.html#section-5)).
 //!
 //! Available only on Unix with `std` and `kex`. This adapter lists candidate
-//! Ed25519 identities and answers a [`SigningRequest`] produced by
+//! Ed25519 and enabled composite identities and answers a [`SigningRequest`] produced by
 //! [`crate::auth::PublicKeyAttempt`]. It never accesses `SSH_AUTH_SOCK` unless
 //! the caller selects [`AgentSource::Environment`], never falls back from an
 //! explicit path, never reads private keys, and never spawns background
@@ -15,7 +15,9 @@
 //!    existing socket with [`UnixAgent::from_stream`]).
 //! 2. Call [`UnixAgent::list_identities`] with a finite [`Instant`] deadline
 //!    and let the application choose one [`AgentIdentity`].
-//! 3. Start [`crate::auth::PublicKeyAttempt::new`] with that key blob. Only
+//! 3. Use [`crate::auth::PublicKeyAttempt::new`] for Ed25519 or
+//!    [`crate::auth::PublicKeyAttempt::new_composite`] with the exact scheme,
+//!    complete key blob and a separate user verifier for a composite. Only
 //!    after a matching server acknowledgement produces [`crate::auth::Event::Sign`],
 //!    borrow the [`SigningRequest`] and call [`UnixAgent::sign`] with a
 //!    deadline (optionally on a caller-managed worker thread so the SSH driver
@@ -49,7 +51,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::auth::SigningRequest;
-use crate::keys::{Ed25519PublicKey, KeyType, PublicKeyBlob, Sha256Fingerprint, SignatureScheme};
+use crate::keys::{HostKey, PublicKeyBlob, Sha256Fingerprint, SignatureScheme};
+
+fn supported(scheme: SignatureScheme) -> bool {
+    scheme == SignatureScheme::Ed25519 || (scheme.composite().is_some() && scheme.is_enabled())
+}
 
 /// Environment variable consulted only by [`AgentSource::Environment`].
 pub const ENV_AUTH_SOCK: &str = "SSH_AUTH_SOCK";
@@ -115,7 +121,7 @@ impl AgentSource {
     }
 }
 
-/// One validated Ed25519 identity advertised by an SSH agent.
+/// One structurally validated identity advertised by an SSH agent.
 ///
 /// Agent comments are untrusted metadata and are discarded rather than stored
 /// or used to select keys.
@@ -162,14 +168,14 @@ pub enum IdentityList {
     /// The agent reported zero identities.
     Empty,
     /// The agent reported one or more well-framed identities, none of which is
-    /// a supported Ed25519 key.
+    /// a supported key.
     NoSupportedKeys {
         /// Total identities reported by the agent.
         total: usize,
     },
-    /// One or more validated Ed25519 identities, preserving agent order.
+    /// One or more validated identities, preserving agent order.
     Supported {
-        /// Supported Ed25519 identities in the order returned by the agent.
+        /// Supported identities in the order returned by the agent.
         identities: Vec<AgentIdentity>,
         /// Total identities reported by the agent (including skipped
         /// unsupported formats).
@@ -178,7 +184,7 @@ pub enum IdentityList {
 }
 
 impl IdentityList {
-    /// Validated Ed25519 identities, or an empty slice if none were supported.
+    /// Validated identities, or an empty slice if none were supported.
     #[must_use]
     pub fn identities(&self) -> &[AgentIdentity] {
         match self {
@@ -361,7 +367,7 @@ impl UnixAgent {
 
     /// Sends one `SSH_AGENTC_SIGN_REQUEST` for `request` within `deadline`.
     ///
-    /// Only the key blob, unchanged signing input, and zero flags (for Ed25519)
+    /// Only the complete key blob, unchanged signing input, and zero flags
     /// are transmitted. The caller must still pass the original
     /// [`SigningRequest`] and returned [`AgentSignature`] to
     /// [`crate::auth::PublicKeyAttempt::complete_signing`] for verification.
@@ -371,12 +377,11 @@ impl UnixAgent {
         deadline: Instant,
     ) -> Result<AgentSignature, AgentError> {
         let scheme = request.scheme();
-        let flags = match scheme {
-            SignatureScheme::Ed25519 => 0u32,
-            other => return Err(AgentError::UnsupportedScheme(other)),
-        };
+        if !supported(scheme) {
+            return Err(AgentError::UnsupportedScheme(scheme));
+        }
         let frame =
-            codec::encode_sign_request(request.key_blob(), request.input(), flags, self.limits)?;
+            codec::encode_sign_request(request.key_blob(), request.input(), 0, self.limits)?;
         let body = self.exchange(&frame, deadline)?;
         match codec::decode_sign_response(&body, self.limits) {
             Ok(sig) => Ok(sig),
@@ -551,11 +556,12 @@ mod codec {
 
     fn validate_identity(key_blob: &[u8]) -> Result<Option<SignatureScheme>, AgentError> {
         let parsed = PublicKeyBlob::decode(key_blob).map_err(|_| AgentError::InvalidFrame)?;
-        if KeyType::from_name(parsed.algorithm) != Some(KeyType::Ed25519) {
+        let Some(scheme) = SignatureScheme::from_name(parsed.algorithm).filter(|s| supported(*s))
+        else {
             return Ok(None);
-        }
-        Ed25519PublicKey::from_blob(&parsed).map_err(|_| AgentError::InvalidFrame)?;
-        Ok(Some(SignatureScheme::Ed25519))
+        };
+        HostKey::from_blob(&parsed).map_err(|_| AgentError::InvalidFrame)?;
+        Ok(Some(scheme))
     }
 
     pub(super) fn decode_identities_answer(
@@ -698,6 +704,136 @@ mod tests {
         (Composite::MlDsa87P384, 2717, 4062, 4757),
     ];
 
+    fn composite_key(scheme: Composite) -> &'static [u8] {
+        match scheme {
+            Composite::MlDsa44Ed25519 => include_bytes!(
+                "../../../tatami_ssh_keys/tests/fixtures/composite/ssh-mldsa44-ed25519.pub"
+            ),
+            Composite::MlDsa87P384 => include_bytes!(
+                "../../../tatami_ssh_keys/tests/fixtures/composite/ssh-mldsa87-p384.pub"
+            ),
+        }
+    }
+
+    #[test]
+    fn composite_identities_are_whole_enabled_blobs_only() {
+        for (format, len, _, _) in COMPOSITE_SIZES {
+            let scheme = format.scheme();
+            let key = composite_key(format);
+            let mut body = vec![12, 0, 0, 0, 1];
+            push_ssh_string(&mut body, key);
+            push_ssh_string(&mut body, b"ssh-ed25519");
+            let list = codec::decode_identities_answer(&body, DEFAULT_LIMITS).unwrap();
+            assert_eq!(list.total(), 1);
+            if scheme.is_enabled() {
+                let [identity] = list.identities() else {
+                    panic!("expected only the composite")
+                };
+                assert_eq!(identity.scheme(), scheme);
+                assert_eq!(identity.key_blob(), key);
+                assert_eq!(identity.fingerprint(), Sha256Fingerprint::of_blob(key));
+            } else {
+                assert!(list.identities().is_empty());
+            }
+            body[9..9 + len].copy_from_slice(&synthetic_blob(format, len));
+            let malformed = codec::decode_identities_answer(&body, DEFAULT_LIMITS);
+            if scheme.is_enabled() {
+                assert!(matches!(malformed, Err(AgentError::InvalidFrame)));
+            } else {
+                assert_eq!(
+                    malformed.unwrap(),
+                    IdentityList::NoSupportedKeys { total: 1 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn composite_sign_dispatches_once_with_exact_blob_input_and_zero_flags() {
+        use crate::auth::{Error, Event, PublicKeyAttempt, SessionOrigin, SignerReply};
+        use crate::keys::provider::{ProviderRejected, ProviderRequest};
+        struct Verifier(SignatureScheme);
+        impl crate::keys::SignatureProvider for Verifier {
+            fn supports(&self, scheme: SignatureScheme) -> bool {
+                scheme == self.0
+            }
+            fn verify(&self, _: &[u8], _: &ProviderRequest<'_>) -> Result<(), ProviderRejected> {
+                panic!("agent must not verify or retry")
+            }
+        }
+        for (format, _, _, _) in COMPOSITE_SIZES {
+            let scheme = format.scheme();
+            if !scheme.is_enabled() {
+                continue;
+            }
+            let key = composite_key(format);
+            let mut attempt = PublicKeyAttempt::new_composite(
+                SessionOrigin::TcpExchangeHash,
+                b"sid",
+                "user",
+                key,
+                scheme,
+                Box::new(Verifier(scheme)),
+            )
+            .unwrap();
+            let mut query = vec![0; attempt.output_len().unwrap()];
+            attempt.poll_output(&mut query).unwrap().unwrap();
+            let mut ok = vec![60];
+            push_ssh_string(&mut ok, scheme.name());
+            push_ssh_string(&mut ok, key);
+            let Event::Sign(request) = attempt.receive(&ok).unwrap() else {
+                panic!("expected signer request")
+            };
+            let mut expected = vec![13];
+            push_ssh_string(&mut expected, key);
+            push_ssh_string(&mut expected, request.input());
+            expected.extend_from_slice(&0u32.to_be_bytes());
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let mut agent = UnixAgent::with_limits(
+                client,
+                Limits {
+                    max_message_bytes: expected.len() - 1,
+                    ..DEFAULT_LIMITS
+                },
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert!(
+                matches!(agent.sign(&request, deadline), Err(AgentError::MessageTooLarge { len, .. }) if len == expected.len())
+            );
+            agent.limits = DEFAULT_LIMITS;
+            peer.write_all(&[0, 0, 0, 1, 5]).unwrap();
+            assert!(matches!(
+                agent.sign(&request, deadline),
+                Err(AgentError::AgentFailure)
+            ));
+            drop(agent);
+            let mut frames = Vec::new();
+            peer.read_to_end(&mut frames).unwrap();
+            let mut only_frame = Vec::new();
+            push_ssh_string(&mut only_frame, &expected);
+            assert_eq!(frames, only_frame);
+
+            // A separate agent returning a standalone Ed25519 proof cannot
+            // satisfy the composite request, even with valid agent framing.
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let mut agent = UnixAgent::from_stream(client);
+            let ed = hex::<83>(SIG_BLOB_HEX);
+            let mut body = vec![14];
+            push_ssh_string(&mut body, &ed);
+            let mut reply = Vec::new();
+            push_ssh_string(&mut reply, &body);
+            peer.write_all(&reply).unwrap();
+            let signature = agent.sign(&request, deadline).unwrap();
+            assert_eq!(signature.as_bytes(), ed);
+            assert_eq!(
+                attempt.complete_signing(request, SignerReply::Signature(signature.as_bytes())),
+                Err(Error::MalformedSignature)
+            );
+            assert!(attempt.is_finished());
+            assert_eq!(attempt.output_len(), None);
+        }
+    }
+
     fn synthetic_blob(scheme: Composite, len: usize) -> Vec<u8> {
         let mut blob = Vec::new();
         push_ssh_string(&mut blob, scheme.name());
@@ -705,10 +841,16 @@ mod tests {
         blob
     }
 
+    fn unknown_blob(scheme: Composite, len: usize) -> Vec<u8> {
+        let mut blob = synthetic_blob(scheme, len);
+        blob[4] = b'x';
+        blob
+    }
+
     #[test]
     fn large_identities_are_skipped_only_when_fully_framed() {
         for (scheme, key_len, _, _) in COMPOSITE_SIZES {
-            let large = synthetic_blob(scheme, key_len);
+            let large = unknown_blob(scheme, key_len);
             let mut body = vec![12, 0, 0, 0, 1];
             push_ssh_string(&mut body, &large);
             push_ssh_string(&mut body, b"ignored");
@@ -743,7 +885,7 @@ mod tests {
     #[test]
     fn identity_limits_include_skipped_keys_and_comments() {
         for (scheme, key_len, _, _) in COMPOSITE_SIZES {
-            let key = synthetic_blob(scheme, key_len);
+            let key = unknown_blob(scheme, key_len);
             let count = (MAX_MESSAGE_BYTES - 5) / (key_len + 8);
             assert!(count < MAX_IDENTITIES);
             let mut body = vec![12];

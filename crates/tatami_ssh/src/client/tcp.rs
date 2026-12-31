@@ -1,4 +1,4 @@
-//! Host-driven TCP client establishment and Ed25519 `publickey` login.
+//! Host-driven TCP client establishment and `publickey` login.
 //!
 //! Composes `tatami_ssh_tcp::io::handshake::{establish_service, ServiceConnection}`
 //! with `tatami_ssh_auth::PublicKeyAttempt`. Agent discovery, key selection,
@@ -9,10 +9,12 @@
 //! 1. Call [`TcpSession::connect`] (or [`TcpSession::establish`] on an existing
 //!    `TcpStream`) with your [`HostTrustPolicy`]. Host rejection fails here
 //!    before any user key is offered or any signer is contacted.
-//! 2. Select one Ed25519 user public-key blob (for example by listing
+//! 2. Select one Ed25519 or enabled composite public-key blob (for example by listing
 //!    identities from `crate::host::agent::UnixAgent` and calling
 //!    `select_agent_identity` on Unix).
-//! 3. Call [`TcpSession::begin_publickey`] with an absolute [`Instant`]
+//! 3. Call [`TcpSession::begin_publickey`] for Ed25519 or
+//!    [`TcpSession::begin_composite_publickey`] with a separate user verifier.
+//!    Supply an absolute [`Instant`]
 //!    deadline covering the entire login attempt. The session identifier is
 //!    taken directly from the verified TCP transport.
 //! 4. Loop on [`TcpPublicKeyLogin::step`] with a nonterminal `poll_until`
@@ -282,13 +284,43 @@ impl TcpSession {
         key_blob: &[u8],
         deadline: Instant,
     ) -> Result<TcpPublicKeyLogin, LoginError> {
+        self.start_login(deadline, |sid| {
+            PublicKeyAttempt::new(SessionOrigin::TcpExchangeHash, sid, username, key_blob)
+        })
+    }
+
+    /// Start one explicitly selected composite login. The user verifier is
+    /// independent of the host verifier retained for rekey. An unsupported
+    /// scheme or provider fails before a query is sent; no fallback occurs.
+    pub fn begin_composite_publickey(
+        self,
+        username: &str,
+        key_blob: &[u8],
+        scheme: SignatureScheme,
+        provider: Box<dyn SignatureProvider + Send>,
+        deadline: Instant,
+    ) -> Result<TcpPublicKeyLogin, LoginError> {
+        self.start_login(deadline, |sid| {
+            PublicKeyAttempt::new_composite(
+                SessionOrigin::TcpExchangeHash,
+                sid,
+                username,
+                key_blob,
+                scheme,
+                provider,
+            )
+        })
+    }
+
+    fn start_login(
+        self,
+        deadline: Instant,
+        create: impl FnOnce(&[u8]) -> Result<PublicKeyAttempt, crate::auth::Error>,
+    ) -> Result<TcpPublicKeyLogin, LoginError> {
         let Some(transport) = self.connection.transport() else {
             return Err(LoginError::Transport(ServiceIoError::Closed));
         };
-        let sid = *transport.session_id().as_bytes();
-        let attempt =
-            PublicKeyAttempt::new(SessionOrigin::TcpExchangeHash, &sid, username, key_blob)
-                .map_err(LoginError::Auth)?;
+        let attempt = create(transport.session_id().as_bytes()).map_err(LoginError::Auth)?;
         Ok(TcpPublicKeyLogin {
             core: LoginCore::new(self.connection, RealClock, attempt, deadline),
         })
@@ -912,7 +944,10 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
     ) -> Result<(), LoginError> {
         self.check_active()?;
         let scheme = request.scheme();
-        match self.attempt.complete_signing(request, reply) {
+        let result = self.attempt.complete_signing(request, reply);
+        // A hosted verifier can finish after the absolute login deadline.
+        self.check_active()?;
+        match result {
             Ok(()) => {
                 self.verified_scheme = Some(scheme);
                 Ok(())

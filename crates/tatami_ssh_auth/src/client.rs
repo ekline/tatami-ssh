@@ -9,7 +9,7 @@ use core::fmt;
 
 use crate::keys::blob::{ED25519_BLOB_LEN, ED25519_SIGNATURE_BLOB_LEN};
 use crate::keys::{
-    Ed25519PublicKey, Ed25519Signature, PublicKeyBlob, SignatureBlob, SignatureScheme,
+    HostKey, SignatureBlob, SignatureProvider, SignatureScheme, VerifyError, composite::Composite,
 };
 use crate::wire::userauth::{Banner, Failure, PublicKeyOk, PublicKeyRequest, Success};
 use crate::wire::{EncodeError, MessageError, Writer, algorithms, msg};
@@ -65,8 +65,10 @@ pub enum Error {
     InvalidSessionId,
     /// User name exceeds [`MAX_USERNAME_LEN`].
     UsernameTooLong,
-    /// Not a valid SSH Ed25519 public-key blob.
+    /// Not a valid SSH user key for the selected scheme.
     InvalidUserKey,
+    /// The selected composite is disabled or lacks a capable user verifier.
+    ProviderUnavailable,
     /// Failed to construct the bounded signing input.
     Encoding(EncodeError),
     /// Peer payload exceeds [`MAX_REPLY_LEN`].
@@ -83,7 +85,7 @@ pub enum Error {
     SignerDeclined,
     /// The signer reported a failure.
     SignerFailed,
-    /// Not a complete `ssh-ed25519` SSH signature blob.
+    /// Not a complete SSH signature blob for the selected scheme.
     MalformedSignature,
     /// The signature did not verify for this key and input.
     InvalidSignature,
@@ -96,7 +98,8 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::InvalidSessionId => "invalid session identifier length",
             Self::UsernameTooLong => "user name too long",
-            Self::InvalidUserKey => "invalid Ed25519 user key",
+            Self::InvalidUserKey => "invalid user key for selected scheme",
+            Self::ProviderUnavailable => "user signature verifier unavailable",
             Self::Encoding(e) => return write!(f, "cannot encode signing input: {e}"),
             Self::ReplyTooLong => "authentication reply too long",
             Self::MalformedReply(e) => return write!(f, "malformed authentication reply: {e}"),
@@ -107,8 +110,8 @@ impl fmt::Display for Error {
             Self::StaleSigningRequest => "no matching signing request",
             Self::SignerDeclined => "signer declined",
             Self::SignerFailed => "signer failed",
-            Self::MalformedSignature => "malformed Ed25519 signature blob",
-            Self::InvalidSignature => "invalid Ed25519 signature",
+            Self::MalformedSignature => "malformed SSH signature blob",
+            Self::InvalidSignature => "invalid user signature",
             Self::Finished => "authentication attempt already finished",
         })
     }
@@ -117,13 +120,13 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {}
 
 struct RequestFormat {
-    algorithm: &'static [u8],
+    scheme: SignatureScheme,
     key_len: usize,
     max_signature_len: usize,
 }
 
 const ED25519: RequestFormat = RequestFormat {
-    algorithm: SignatureScheme::Ed25519.name(),
+    scheme: SignatureScheme::Ed25519,
     key_len: ED25519_BLOB_LEN,
     max_signature_len: ED25519_SIGNATURE_BLOB_LEN,
 };
@@ -153,7 +156,7 @@ impl SigningData {
             username.len(),
             algorithms::SSH_CONNECTION.len(),
             b"publickey".len(),
-            format.algorithm.len(),
+            format.scheme.name().len(),
             format.key_len,
         ]
         .into_iter()
@@ -236,7 +239,7 @@ impl SigningRequest {
     /// Requested signature scheme.
     #[must_use]
     pub fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::Ed25519
+        self.0.format.scheme
     }
 
     /// Exact RFC 4252 §7 signing bytes, including `string(session_id)`.
@@ -257,12 +260,13 @@ enum Phase {
     Finished,
 }
 
-/// One caller-driven Ed25519 `publickey` attempt for `ssh-connection`.
+/// One caller-driven `publickey` attempt for `ssh-connection`.
 /// The caller must provide a protected, host-verified connection on which
 /// `ssh-userauth` has been accepted. Service acceptance is not login.
 pub struct PublicKeyAttempt {
     username: Box<str>,
-    key: Ed25519PublicKey,
+    key: HostKey,
+    provider: Option<Box<dyn SignatureProvider + Send>>,
     data: Shared<SigningData>,
     phase: Phase,
 }
@@ -272,14 +276,14 @@ impl RequestFormat {
         PublicKeyRequest {
             username: username.as_bytes(),
             service: algorithms::SSH_CONNECTION,
-            algorithm: self.algorithm,
+            algorithm: self.scheme.name(),
             key_blob,
         }
     }
 }
 
 impl PublicKeyAttempt {
-    /// Prepare an unsigned query. Supply the original identifier of this
+    /// Prepare an Ed25519-only query. Supply the original identifier of this
     /// connection (1..=[`MAX_SESSION_ID_LEN`] octets) and a complete SSH
     /// **user** key blob. No borrow of the transport survives construction.
     pub fn new(
@@ -288,22 +292,74 @@ impl PublicKeyAttempt {
         username: &str,
         key_blob: &[u8],
     ) -> Result<Self, Error> {
+        Self::prepare(origin, session_id, username, key_blob, ED25519, None)
+    }
+
+    /// Prepare a query for exactly one enabled composite user scheme.
+    /// The attempt owns its verifier independently of host authentication.
+    /// Use [`Self::output_len`] rather than [`MAX_REQUEST_LEN`] for buffers.
+    pub fn new_composite(
+        origin: SessionOrigin,
+        session_id: &[u8],
+        username: &str,
+        key_blob: &[u8],
+        scheme: SignatureScheme,
+        provider: Box<dyn SignatureProvider + Send>,
+    ) -> Result<Self, Error> {
+        // Complete draft-04 blobs, including both possible P-384 mpint sign pads.
+        let (key_len, max_signature_len) = match scheme.composite().ok_or(Error::InvalidUserKey)? {
+            Composite::MlDsa44Ed25519 => (1371, 2511),
+            Composite::MlDsa87P384 => (2717, 4757),
+        };
+        let format = RequestFormat {
+            scheme,
+            key_len,
+            max_signature_len,
+        };
+        Self::prepare(
+            origin,
+            session_id,
+            username,
+            key_blob,
+            format,
+            Some(provider),
+        )
+    }
+
+    fn prepare(
+        origin: SessionOrigin,
+        session_id: &[u8],
+        username: &str,
+        key_blob: &[u8],
+        format: RequestFormat,
+        provider: Option<Box<dyn SignatureProvider + Send>>,
+    ) -> Result<Self, Error> {
         if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_LEN {
             return Err(Error::InvalidSessionId);
         }
         if username.len() > MAX_USERNAME_LEN {
             return Err(Error::UsernameTooLong);
         }
-        if key_blob.len() != ED25519.key_len {
+        if key_blob.len() != format.key_len {
             return Err(Error::InvalidUserKey);
         }
-        let blob = PublicKeyBlob::decode(key_blob).map_err(|_| Error::InvalidUserKey)?;
-        let key = Ed25519PublicKey::from_blob(&blob).map_err(|_| Error::InvalidUserKey)?;
-
-        let data = SigningData::new(origin, session_id, username, ED25519, key_blob)?;
+        if !format.scheme.is_enabled() {
+            return Err(Error::ProviderUnavailable);
+        }
+        let key = HostKey::parse(key_blob).map_err(|_| Error::InvalidUserKey)?;
+        if key.key_type() != format.scheme.key_type() {
+            return Err(Error::InvalidUserKey);
+        }
+        if format.scheme.needs_provider()
+            && !provider.as_ref().is_some_and(|p| p.supports(format.scheme))
+        {
+            return Err(Error::ProviderUnavailable);
+        }
+        let data = SigningData::new(origin, session_id, username, format, key_blob)?;
         Ok(Self {
             username: username.into(),
             key,
+            provider,
             data: Shared::new(data),
             phase: Phase::QueryReady,
         })
@@ -350,7 +406,7 @@ impl PublicKeyAttempt {
             }
             (Phase::AwaitQueryReply, Some(msg::USERAUTH_PK_OK)) => {
                 let ok = PublicKeyOk::decode(payload).map_err(Error::MalformedReply)?;
-                if ok.algorithm != SignatureScheme::Ed25519.name()
+                if ok.algorithm != self.data.format.scheme.name()
                     || ok.key_blob != self.data.key_blob()
                 {
                     return Err(Error::MismatchedKey);
@@ -400,11 +456,22 @@ impl PublicKeyAttempt {
             return Err(Error::MalformedSignature);
         }
         let blob = SignatureBlob::decode(bytes).map_err(|_| Error::MalformedSignature)?;
-        let signature =
-            Ed25519Signature::from_blob(&blob).map_err(|_| Error::MalformedSignature)?;
         self.key
-            .verify(&self.data.input, &signature)
-            .map_err(|_| Error::InvalidSignature)?;
+            .verify(
+                request.scheme(),
+                request.input(),
+                &blob,
+                self.provider
+                    .as_deref()
+                    .map(|p| p as &dyn SignatureProvider),
+            )
+            .map_err(|err| match err {
+                VerifyError::MalformedSignature(_)
+                | VerifyError::UnexpectedSignatureAlgorithm { .. }
+                | VerifyError::AlgorithmMismatch { .. } => Error::MalformedSignature,
+                VerifyError::ProviderUnavailable { .. } => Error::ProviderUnavailable,
+                _ => Error::InvalidSignature,
+            })?;
         self.phase = Phase::SignedReady(bytes.into());
         Ok(())
     }
@@ -448,7 +515,7 @@ mod tests {
             (MlDsa87P384, 2717, 4757, 3034, 7795, 4062),
         ] {
             let format = RequestFormat {
-                algorithm: scheme.name(),
+                scheme: scheme.scheme(),
                 key_len,
                 max_signature_len: signature_len,
             };

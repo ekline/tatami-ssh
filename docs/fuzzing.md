@@ -93,8 +93,9 @@ scripts/fuzz.sh coverage tcp_observer      # instrumented run over seeds+corpus,
 
 Arguments after `--` are passed to libFuzzer verbatim (no `eval`). `run`
 prepends `-timeout`, `-rss_limit_mb` and a per-target `-max_len` (4 KiB for
-byte-oriented wire targets, 8 KiB for `key_blobs` (selector + a complete
-4757-byte composite signature and malformed tails), 64 KiB for structured state targets, 512 KiB for
+byte-oriented wire targets, 16 KiB for `key_blobs`, `spki_conversion`,
+`tcp_negotiation` and `tcp_handshake` (including full composite blobs and
+framing), 20 KiB for `known_hosts`, 64 KiB for structured state targets, 512 KiB for
 the TCP stream targets so the 64 KiB packet cap and aggregate budgets are
 reachable, 20 KiB for `openssh_private_key` so its 16 KiB key-file cap is
 reachable); user arguments override them.
@@ -229,6 +230,10 @@ independently of live algorithm recognition. Its six `draft04_` seeds use
 the raw selector `00` followed by the four [public examples](../crates/tatami_ssh_keys/tests/fixtures/composite/README.md)
 or a synthetic ML-DSA-87 signature with two sign-padded 48-byte magnitudes
 and a variant with a 49-byte `s` magnitude. These exercise syntax, not verification.
+The 9D.2 seeds also exercise both enabled identities, full-blob provider dispatch,
+refusal, unsupported SPKI/SSHFP mappings, trust, negotiation and rekey. The
+scripted provider models verification; the hosted vector and stock OpenSSH
+login tests check the real signatures. Replay uses the same input caps as mutation.
 
 `fuzz/<ws>/seeds/<target>/` holds small, individually named regression and
 deep-state fixtures (including one 65 536-byte maximum packet). Run

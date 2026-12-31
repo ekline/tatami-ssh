@@ -1,6 +1,6 @@
 # SSH agents and key policy
 
-Round 9 lets an embedding Rust application sign in over TCP using an existing Unix SSH agent. The portable client attempt (9A), Unix agent adapter (9B), and live TCP Ed25519 login composition and stock OpenSSH acceptance test (9C) are implemented; CLI login flags, QUIC userauth, and composite post-quantum signatures (9D) remain planned. Tatami does not need to run an agent, forward its socket or read the user's private key to authenticate.
+Round 9 lets an embedding Rust application sign in over TCP using an existing Unix SSH agent. The portable client attempt (9A), Unix agent adapter (9B), and live TCP Ed25519 login composition and stock OpenSSH acceptance test (9C) are implemented; 9D.2 adds opt-in composite host and user signatures over TCP. CLI login flags and QUIC userauth remain planned. Tatami does not need to run an agent, forward its socket or read the user's private key to authenticate.
 
 ## Today: library TCP login, diagnostic CLI
 
@@ -59,29 +59,35 @@ hybrid), each with one stock-agent signature. With the correct pin but only
 classical KEX available, `RequireHybrid` returned `NoCommonKex` before client
 agent setup or signing. Rekey evidence is scripted, not a live OpenSSH rekey.
 
-**Later [PQC migration stages](tatami-ssh-pqc-roadmap.md).** Add `ssh-mldsa44-ed25519` and
-`ssh-mldsa87-p384` as distinct SSH key and signature schemes. Track [the SSHM composite signatures draft](https://datatracker.ietf.org/doc/draft-ietf-sshm-composite-sigs/)
-and record the revision tested. Evaluate Rust providers for verification,
-`no_std` support, dependency cost, and the workspace MSRV. Keep shared
-interfaces independent of Ed25519 key and signature sizes. Bound each
-encoding and require both component signatures to verify. Do not reuse
-component key material between composite and non-composite keys or across
-distinct composite keys ([SSHM draft-04](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-04.html)).
+**9D.2 — opt-in TCP composites.** Enable `tatami_ssh/composite-44` for
+`SignatureScheme::MlDsa44Ed25519` or `tatami_ssh/composite-87` for
+`SignatureScheme::MlDsa87P384`. Both include `std,kex`. Neither changes
+default offers. The [live tests](../crates/tatami_ssh/tests/openssh_agent_login.rs)
+use only the facade. For a combined login:
 
-Review authentication and agent message limits, stack usage, and QUIC
-flow-control credit for composite keys and signatures. Preserve bounded
-allocation and incremental reception.
+1. Set `config.handshake.kex_policy = KexPolicy::RequireHybrid` and
+   `config.handshake.host_key_algorithms = Some(HostKeyAlgorithms::new(&[scheme])?)`
+   using `tatami_ssh::tcp::negotiate`. Give `TcpSession::connect` the complete
+   host pin or matching `known_hosts` policy and `tatami_ssh::host::signature::provider()`.
+   The provider is retained for fresh host proofs at rekey.
+2. After verified handoff, enumerate the agent, use `select_agent_identity`
+   with the exact expected composite blob and check `identity.scheme()`.
+   Call `session.begin_composite_publickey(username, identity.key_blob(), scheme, user_provider, deadline)`
+   with a **separate** boxed verifier from `provider_with_deadline(deadline, cancelled)`
+   (handle `None` as unsupported). The cancellation flag is an `Arc<AtomicBool>`.
+   Do not bind a long-lived host verifier to a short user login deadline.
+3. Drive the same 9C loop. A matching `PK_OK` authorizes one agent request
+   with the complete key, unchanged signing input and zero flags. Both
+   components must verify locally before any signed request is written.
+   Only server success exposes `user_signature_scheme()`. No fallback or
+   component extraction. `begin_publickey` remains Ed25519-only.
 
-Test both roles independently, then together with mandatory hybrid KEX.
-Use a capable OpenSSH 10.7 or later peer for both composite schemes.
-
-- **User authentication.** Repeat 9C with a composite key held by the
-  existing agent. Verify the returned signature locally and require a
-  successful login. Keep caller-supplied signers usable.
-- **Host authentication.** Verify a server that offers only the composite
-  host key against a matching pin and a `known_hosts` entry in separate
-  tests. Reject a wrong pin. For both roles, test failure of each signature
-  component in turn and reject substitution of a plain component key.
+The portable `PublicKeyAttempt::new_composite` takes an owned verifier;
+allocate with `output_len()`, not the Ed25519-only 512-byte buffer contract.
+See the [provider limits](crypto-provider-audit.md#integrated-hosted-verification-9d2)
+and [six live results](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability).
+Never reuse a component key standalone or across composites. Key provisioning
+must enforce this; verification cannot establish key history.
 
 For QUIC, assess whether the TLS provider can authenticate the same host
 identity with a raw public key. Test SSH user authentication separately
@@ -94,7 +100,7 @@ separately from the SSH user signature.
 
 `tatami_ssh::policy` (`kex`, no I/O) reviews one exact TCP endpoint, role and algorithm at a time. Supply the effective classification and constraints separately from the ordered candidates and actual provider or signer availability. Recommended and ordinary allowed choices are eligible; prefer recommendations without promoting exceptions. Only actual deprecated use produces a structured finding. Explicit-only requires a current matching grant. No grant overrides an administrator denial, prohibition, revocation or mandatory hybrid requirement. Recognition is not capability; capability is not trust. Review each completed exchange, including each rekey, and the accepted user signature separately. No eligible match means failure. This model is advisory only; live enforcement belongs to 9D.3.
 
-In a reviewed release adopting a hybrid-only default, move standalone `curve25519-sha256` to explicit-only. Stage standalone Ed25519 and P-256 through deprecation before explicit-only; retain the sole working user scheme until its replacement is tested. RSA/SHA-2 is not deprecated merely for being classical. Keep RSA/SHA-1 and DSA signatures prohibited. A ban on standalone small curves need not exclude a named composite; a component ban also excludes hybrids containing a small curve.
+In a reviewed release adopting a hybrid-only default, move standalone `curve25519-sha256` to explicit-only. Stage standalone Ed25519 and P-256 through deprecation before explicit-only; retain Ed25519 for compatibility until a reviewed default transition. RSA/SHA-2 is not deprecated merely for being classical. Keep RSA/SHA-1 and DSA signatures prohibited. A ban on standalone small curves need not exclude a named composite; a component ban also excludes hybrids containing a small curve.
 
 Future `~/.config/tatami/ssh_config.d/` exceptions should record exact host, endpoint, transport, role, algorithm, reason, optional expiration and source file. Expired grants confer no permission. Apply mandatory administrative policy first, report conflicting sources, and assess TLS groups, TLS signatures and PKIX independently. No file loading or account-wide enforcement is implemented here.
 

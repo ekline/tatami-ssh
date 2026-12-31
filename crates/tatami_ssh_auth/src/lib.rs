@@ -4,6 +4,11 @@
 //! `PublicKeyAttempt`. Without that feature only the key and wire re-exports
 //! are available. There is no server implementation or built-in signer.
 //!
+//! `PublicKeyAttempt::new` accepts only Ed25519. For `new_composite`, enable
+//! `tatami_ssh_keys/composite-44` or `tatami_ssh_keys/composite-87` as well
+//! and supply a dedicated user signature verifier. Size each outgoing payload
+//! with `output_len`; `MAX_REQUEST_LEN` bounds only Ed25519.
+//!
 //! # Driving an attempt
 //!
 //! 1. Establish a protected connection, verify the host and obtain acceptance

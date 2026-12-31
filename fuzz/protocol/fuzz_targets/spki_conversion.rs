@@ -30,7 +30,8 @@
 //!      P-256 inputs are the hand prefix plus a 65-byte `04` point.
 //!      `spki_to_ssh_blob` fails exactly when parsing fails, with the same
 //!      error.
-//!    - `ssh_blob_to_spki` succeeds exactly when `HostKey::parse` does, and
+//!    - Composite keys have no SPKI: both encoders return `UnsupportedAlgorithm`.
+//!      For classical keys `ssh_blob_to_spki` succeeds iff `HostKey::parse` does, and
 //!      then `host_key_from_spki` of the result is that key. An SPKI is never
 //!      accepted as a blob and vice versa.
 //!    - Structured: the unchanged SPKI is accepted iff the RSA policy holds
@@ -60,6 +61,7 @@ use tatami_ssh_fuzz_protocol::keys_support::{
 };
 use tatami_ssh_fuzz_protocol::tcp_support::Cursor;
 use tatami_ssh_keys::algorithm::KeyType;
+use tatami_ssh_keys::error::KeyError;
 use tatami_ssh_keys::host_key::HostKey;
 use tatami_ssh_keys::spki::{
     ED25519_SPKI_PREFIX, P256_SPKI_PREFIX, SpkiError, ed25519_public_key_from_spki, ed25519_spki,
@@ -97,6 +99,7 @@ fn check(bytes: &[u8]) {
                     KeyType::Rsa => "rsaEncryption",
                     KeyType::EcdsaP256 => "id-ecPublicKey",
                     KeyType::Ed25519 => unreachable!("exact form checked above"),
+                    KeyType::MlDsa44Ed25519 | KeyType::MlDsa87P384 => panic!("no composite SPKI"),
                 };
                 assert_eq!(
                     *e,
@@ -109,7 +112,11 @@ fn check(bytes: &[u8]) {
     }
     match any {
         Ok(key) => {
-            assert_eq!(host_key_spki(&key), bytes, "accepted SPKIs are canonical");
+            assert_eq!(
+                host_key_spki(&key).as_deref(),
+                Ok(bytes),
+                "accepted SPKIs are canonical"
+            );
             let blob = key.to_blob();
             assert_eq!(spki_to_ssh_blob(bytes).as_deref(), Ok(&blob[..]));
             assert_eq!(ssh_blob_to_spki(&blob).as_deref(), Ok(bytes));
@@ -137,6 +144,8 @@ fn check(bytes: &[u8]) {
                     );
                 }
                 HostKey::Ed25519(_) => {}
+                #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+                HostKey::Composite(_) => panic!("no composite SPKI"),
             }
         }
         Err(e) => assert_eq!(spki_to_ssh_blob(bytes), Err(e)),
@@ -148,13 +157,23 @@ fn check(bytes: &[u8]) {
     match (ssh_blob_to_spki(bytes), HostKey::parse(bytes)) {
         (Ok(spki), Ok(key)) => {
             assert_eq!(key.to_blob(), bytes);
-            assert_eq!(spki, host_key_spki(&key));
+            assert_eq!(host_key_spki(&key).as_ref(), Ok(&spki));
             assert_eq!(host_key_from_spki(&spki), Ok(key.clone()));
             assert_eq!(matches!(key, HostKey::Ed25519(_)), ed_blob);
             if ed_blob {
                 assert_eq!(spki[..12], PREFIX);
                 assert_eq!(&spki[12..], &bytes[19..]);
             }
+        }
+        (Err(e), Ok(key))
+            if matches!(
+                key.key_type(),
+                KeyType::MlDsa44Ed25519 | KeyType::MlDsa87P384
+            ) =>
+        {
+            assert_eq!(key.to_blob(), bytes);
+            assert_eq!(e, KeyError::UnsupportedAlgorithm(key.algorithm().to_vec()));
+            assert_eq!(host_key_spki(&key), Err(e));
         }
         (Err(a), Err(b)) => {
             assert_eq!(a, b, "ssh_blob_to_spki forwards the parse error");

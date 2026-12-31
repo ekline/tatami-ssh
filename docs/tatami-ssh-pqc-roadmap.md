@@ -48,7 +48,26 @@ The [advisory policy](agent-and-key-policy.md#9d1--advisory-tcp-algorithm-policy
 
 `host.example` lines exclude the newline and fit the existing 16 KiB line / 1 MiB file limits. Fingerprints cover complete blobs. Unknown keys remain opaque; neither live host parsing nor user selection accepts them. Synthetic replies use a 1120-byte server share, fit the default 64 KiB TCP packet limit and decode incrementally in 257-byte reads. The 256 KiB agent body limit can bind before the 256-identity count. The live Ed25519 `MAX_REQUEST_LEN` remains 512; use `output_len()` for exact ready sizes. Pending sends retain only the encoded payload across backpressure.
 
-**Before 9D.2:** resolve verifier stack budgets, portable P-384 availability, dependency advisories and provider boundaries in the [provider audit](crypto-provider-audit.md). Test actual peer and agent encodings, host continuity during protected rekey and both user and host proofs before enabling either scheme. No SSHFP assignment, SPKI mapping, certificate support or QUIC result is implied. The [historical CVE review](openssh-cve-review.md) remains open before sharing.
+### 9D.2 · TCP interoperability
+
+**Local acceptance passed** on Linux with a single checksum-pinned OpenSSH portable 10.7p2 installation, including `sshd`, both daemon helpers, key generation, `ssh-add` and the stock agent. The peer cited draft-01 for P-384; both schemes worked with the [draft-04](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-04.html) encoding and no alternate representation. Every row negotiated only `mlkem768x25519-sha256`.
+
+| Host signature | User signature | Login | Live protected rekey in pinned row |
+|---|---|---|---|
+| `ssh-mldsa44-ed25519` | `ssh-ed25519` | pass | not requested |
+| `ssh-ed25519` | `ssh-mldsa44-ed25519` | pass | not requested |
+| `ssh-mldsa44-ed25519` | `ssh-mldsa44-ed25519` | pass | pass |
+| `ssh-mldsa87-p384` | `ssh-ed25519` | pass | not requested |
+| `ssh-ed25519` | `ssh-mldsa87-p384` | pass | not requested |
+| `ssh-mldsa87-p384` | `ssh-mldsa87-p384` | pass | pass |
+
+Each row verified the full host pin, selected the exact user identity after deleting its encrypted private file, used one client agent setup and one signature, checked server acceptance for that username and fingerprint, and disconnected. Separate matching `known_hosts` logins also rekeyed. Rekey required a fresh host proof with the same complete host key, original session ID, unchanged user scheme and no further agent call.
+
+No common host scheme, wrong pin, revoked full key and component-only trust failed before agent access. Unauthorized queries made zero signing calls. Scripted tests separately reject corrupt proofs and changed rekey hosts without publishing failed exchanges. Published-vector tests exercise real component verification; synthetic maximum lengths are capacity tests only.
+
+To reproduce as an eligible non-root Linux account with a C toolchain, curl, OpenSSL and zlib development files, run `scripts/build-openssh-composite.sh target/openssh-9d2` once with a fresh prefix, then `make test-login-composite`. The new CI job requires six exact success markers; the Debian hybrid job stays separate. See [facade usage](agent-and-key-policy.md#9d--post-quantum-signatures) and the [provider audit](crypto-provider-audit.md#integrated-hosted-verification-9d2).
+
+**Next:** 9D.3 policy enforcement and trust rotation. Both explicit profiles still use X25519 in KEX. No standalone P-384, SSHFP assignment, SPKI mapping, certificate support or QUIC result is implied. The [historical CVE review](openssh-cve-review.md) remains open before early access or public announcement.
 
 ### 9D.1–9D.3 · Implementation constraints
 

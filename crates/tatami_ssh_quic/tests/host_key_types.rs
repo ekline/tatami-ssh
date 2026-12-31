@@ -114,6 +114,7 @@ fn entry(hosts: &str, f: &Fixture) -> String {
         KeyType::Rsa => "ssh-rsa",
         KeyType::EcdsaP256 => "ecdsa-sha2-nistp256",
         KeyType::Ed25519 => "ssh-ed25519",
+        KeyType::MlDsa44Ed25519 | KeyType::MlDsa87P384 => panic!("no composite TLS mapping"),
     };
     format!("{hosts} {kind} {}\n", f.public)
 }

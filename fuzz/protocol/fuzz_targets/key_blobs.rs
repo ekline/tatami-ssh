@@ -1,6 +1,6 @@
 #![no_main]
 //! `tatami_ssh_keys`: public-key and signature blob codecs, host keys of all
-//! three types (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`), scheme-bound
+//! five types, scheme-bound
 //! signature verification (`HostKey::verify`), `SHA256:` fingerprints, SSHFP
 //! values and the pinned trust policy.
 //!
@@ -14,7 +14,7 @@
 //!   `Sha256Fingerprint::parse`. Oracles: independent layouts (`string
 //!   algorithm` then body; `string algorithm, string signature` with nothing
 //!   after) with exact `BlobError` (field names, offsets, `TrailingBytes`);
-//!   `HostKey`: `UnsupportedAlgorithm(name)` for any name but the three,
+//!   `HostKey`: `UnsupportedAlgorithm(name)` for any disabled or unknown name,
 //!   Ed25519 `WrongLength{key,32,found}` / `InvalidKey` iff the provider
 //!   rejects the 32 bytes; `ssh-rsa`: fields `e`, `n` split with the same
 //!   `string` reference, the RFC 4251 §5 positive-minimal rule
@@ -28,7 +28,8 @@
 //!   left-padded magnitudes. Fingerprint text: prefix, `=`, 43-byte length,
 //!   alphabet and canonical trailing bits by an independent decoder,
 //!   `Display` reproduces the text. Draft-04 composites are checked against
-//!   independent nested layouts, never as live host keys or signature schemes.
+//!   independent nested layouts. Selectors 0x7e/0x7f also exercise structured
+//!   composite verification with a recording provider.
 //! - `0x80 <= sel < 0xC0`: STRUCTURED Ed25519. A real key pair from a
 //!   fuzz-derived 32-byte seed (`ed25519_dalek::SigningKey::from_bytes`); the
 //!   key blob is assembled BY HAND (`string "ssh-ed25519" || string key`) and
@@ -85,7 +86,8 @@ use tatami_ssh_fuzz_protocol::kex_support::base64;
 use tatami_ssh_fuzz_protocol::kex_support::crypto::{ed25519_key_blob, ed25519_sig_blob, string};
 use tatami_ssh_fuzz_protocol::keys_support::mock::{RecordingProvider, Request, Verdict};
 use tatami_ssh_fuzz_protocol::keys_support::{
-    bit_len, mpint_body, p256_blob, positive_mpint_magnitude, rsa_blob, ssh_string, strip_zeros,
+    bit_len, composite_blob, composite_info, composite_key, composite_signature, mpint_body,
+    p256_blob, positive_mpint_magnitude, rsa_blob, ssh_string, strip_zeros,
 };
 use tatami_ssh_fuzz_protocol::tcp_support::Cursor;
 use tatami_ssh_keys::algorithm::{KeyType, SignatureScheme};
@@ -187,6 +189,7 @@ enum RefHostKey {
     Ed25519([u8; 32]),
     Rsa { e: Vec<u8>, n: Vec<u8> },
     P256([u8; 65]),
+    Composite(KeyType),
     Err(KeyError),
 }
 
@@ -238,11 +241,60 @@ fn ref_ed25519(blob: &[u8]) -> Result<[u8; 32], KeyError> {
     })
 }
 
+fn fixed_end(
+    bytes: &[u8],
+    offset: usize,
+    needed: usize,
+    field: &'static str,
+) -> Result<usize, KeyError> {
+    let available = bytes.len() - offset;
+    if available < needed {
+        return Err(BlobError::Field {
+            field,
+            offset,
+            error: DecodeError::Truncated { needed, available },
+        }
+        .into());
+    }
+    Ok(offset + needed)
+}
+
+fn ref_composite_key(body: &[u8], kt: KeyType) -> Result<RefHostKey, KeyError> {
+    let (key, end) = field(body, 0, "composite_public_key")?;
+    finish(body, end)?;
+    let end = if kt == KeyType::MlDsa44Ed25519 {
+        let pos = fixed_end(key, 0, 1312, "mldsa_pk")?;
+        fixed_end(key, pos, 32, "ed25519_pk")?
+    } else {
+        let pos = fixed_end(key, 0, 2592, "mldsa_pk")?;
+        let (q, end) = field(key, pos, "Q")?;
+        if q.len() != 97 {
+            return Err(KeyError::WrongLength {
+                field: "Q",
+                expected: 97,
+                found: q.len(),
+            });
+        }
+        if q[0] != 4 {
+            return Err(KeyError::InvalidKey);
+        }
+        end
+    };
+    finish(key, end)?;
+    Ok(RefHostKey::Composite(kt))
+}
+
 fn ref_host_key(blob: &[u8], algorithm: &[u8]) -> RefHostKey {
     let r = match algorithm {
         b"ssh-ed25519" => ref_ed25519(blob).map(RefHostKey::Ed25519),
         b"ssh-rsa" => ref_rsa(blob).map(|(e, n)| RefHostKey::Rsa { e, n }),
         b"ecdsa-sha2-nistp256" => ref_p256(blob).map(RefHostKey::P256),
+        b"ssh-mldsa44-ed25519" if cfg!(feature = "composite-44") => {
+            ref_composite_key(&blob[4 + algorithm.len()..], KeyType::MlDsa44Ed25519)
+        }
+        b"ssh-mldsa87-p384" if cfg!(feature = "composite-87") => {
+            ref_composite_key(&blob[4 + algorithm.len()..], KeyType::MlDsa87P384)
+        }
         other => Err(KeyError::UnsupportedAlgorithm(other.to_vec())),
     };
     r.unwrap_or_else(RefHostKey::Err)
@@ -314,16 +366,23 @@ fn check_accepted_key(key: &HostKey, bytes: &[u8]) {
     );
     assert_eq!(key.algorithm(), key.key_type().name());
     assert_eq!(KeyType::from_name(key.algorithm()), Some(key.key_type()));
-    let sshfp = Sshfp::sha256_of_blob(bytes).expect("an accepted blob has an SSHFP value");
+    let sshfp = Sshfp::sha256_of_blob(bytes);
     let want_alg = match key.key_type() {
         KeyType::Rsa => 1,
         KeyType::EcdsaP256 => 3,
         KeyType::Ed25519 => 4,
+        KeyType::MlDsa44Ed25519 | KeyType::MlDsa87P384 => {
+            let err = KeyError::UnsupportedAlgorithm(key.algorithm().to_vec());
+            assert_eq!(sshfp, Err(err.clone()));
+            assert_eq!(host_key_spki(key), Err(err));
+            return;
+        }
     };
+    let sshfp = sshfp.expect("classical SSHFP");
     assert_eq!(sshfp.algorithm, want_alg);
     assert_eq!(sshfp.fingerprint_type, 2);
     assert_eq!(sshfp.digest, <[u8; 32]>::from(Sha256::digest(bytes)));
-    let spki = host_key_spki(key);
+    let spki = host_key_spki(key).expect("classical SPKI");
     assert_eq!(
         spki_to_ssh_blob(&spki).as_deref(),
         Ok(bytes),
@@ -363,6 +422,10 @@ fn check_public_key_blob(bytes: &[u8]) {
                 (RefHostKey::P256(point), Ok(HostKey::EcdsaP256(k))) => {
                     assert_eq!(k.point(), &point);
                     check_accepted_key(&HostKey::EcdsaP256(k), bytes);
+                }
+                (RefHostKey::Composite(kt), Ok(k)) => {
+                    assert_eq!(k.key_type(), kt);
+                    check_accepted_key(&k, bytes);
                 }
                 (RefHostKey::Ed25519(key), got) => {
                     // The point check is the provider's: accept iff it does.
@@ -510,8 +573,16 @@ fn check_composites(bytes: &[u8]) {
         (Composite::MlDsa87P384, b"ssh-mldsa87-p384".as_slice()),
     ] {
         assert_eq!(Composite::from_name(label), Some(scheme));
-        assert_eq!(SignatureScheme::from_name(label), None);
-        assert_eq!(KeyType::from_name(label), None);
+        let (s, kt) = match scheme {
+            Composite::MlDsa44Ed25519 => (SignatureScheme::MlDsa44Ed25519, KeyType::MlDsa44Ed25519),
+            Composite::MlDsa87P384 => (SignatureScheme::MlDsa87P384, KeyType::MlDsa87P384),
+        };
+        assert_eq!(SignatureScheme::from_name(label), Some(s));
+        assert_eq!(KeyType::from_name(label), Some(kt));
+        assert_eq!(s.composite(), Some(scheme));
+        assert_eq!(scheme.scheme(), s);
+        assert_eq!(kt.name(), label);
+        assert_eq!(kt.sshfp_algorithm(), None);
         let body = fields.filter(|(name, _)| *name == label).map(|(_, b)| b);
         let (key, sig) = match (scheme, body) {
             (_, None) => (false, false),
@@ -549,31 +620,46 @@ fn run_raw(bytes: &[u8]) {
 // Scheme table and the documented verification order.
 // ---------------------------------------------------------------------------
 
-const SCHEMES: [SignatureScheme; 4] = [
+const SCHEMES: [SignatureScheme; 6] = [
     SignatureScheme::Ed25519,
     SignatureScheme::EcdsaP256Sha256,
     SignatureScheme::RsaSha2_512,
     SignatureScheme::RsaSha2_256,
+    SignatureScheme::MlDsa44Ed25519,
+    SignatureScheme::MlDsa87P384,
 ];
 
 fn check_algorithm_tables() {
-    assert_eq!(SignatureScheme::PREFERENCE, SCHEMES);
-    let names: [&[u8]; 4] = [
+    assert_eq!(SignatureScheme::PREFERENCE, SCHEMES[..4]);
+    assert_eq!(SignatureScheme::ALL, SCHEMES);
+    let names: [&[u8]; 6] = [
         b"ssh-ed25519",
         b"ecdsa-sha2-nistp256",
         b"rsa-sha2-512",
         b"rsa-sha2-256",
+        b"ssh-mldsa44-ed25519",
+        b"ssh-mldsa87-p384",
     ];
     for (s, name) in SCHEMES.iter().zip(names) {
         assert_eq!(s.name(), name);
         assert_eq!(SignatureScheme::from_name(name), Some(*s));
         assert_eq!(s.needs_provider(), *s != SignatureScheme::Ed25519);
-        assert!(s.is_enabled(), "every scheme is enabled in this workspace");
+        let enabled = match s {
+            SignatureScheme::MlDsa44Ed25519 => cfg!(feature = "composite-44"),
+            SignatureScheme::MlDsa87P384 => cfg!(feature = "composite-87"),
+            _ => {
+                assert_eq!(s.composite(), None);
+                true
+            }
+        };
+        assert_eq!(s.is_enabled(), enabled);
         let kt = s.key_type();
-        assert!(kt.is_enabled());
+        assert_eq!(kt.is_enabled(), enabled);
         assert_eq!(
             kt,
             match s {
+                SignatureScheme::MlDsa44Ed25519 => KeyType::MlDsa44Ed25519,
+                SignatureScheme::MlDsa87P384 => KeyType::MlDsa87P384,
                 SignatureScheme::Ed25519 => KeyType::Ed25519,
                 SignatureScheme::EcdsaP256Sha256 => KeyType::EcdsaP256,
                 SignatureScheme::RsaSha2_512 | SignatureScheme::RsaSha2_256 => KeyType::Rsa,
@@ -586,9 +672,9 @@ fn check_algorithm_tables() {
     assert_eq!(KeyType::from_name(b"ssh-rsa"), Some(KeyType::Rsa));
     assert_eq!(KeyType::from_name(b"rsa-sha2-256"), None);
     assert_eq!(KeyType::from_name(b"ecdsa-sha2-nistp384"), None);
-    assert_eq!(KeyType::Rsa.sshfp_algorithm(), 1);
-    assert_eq!(KeyType::EcdsaP256.sshfp_algorithm(), 3);
-    assert_eq!(KeyType::Ed25519.sshfp_algorithm(), 4);
+    assert_eq!(KeyType::Rsa.sshfp_algorithm(), Some(1));
+    assert_eq!(KeyType::EcdsaP256.sshfp_algorithm(), Some(3));
+    assert_eq!(KeyType::Ed25519.sshfp_algorithm(), Some(4));
 }
 
 /// The first failing documented check of `HostKey::verify` before the
@@ -631,12 +717,12 @@ fn choose_scheme_and_label(
     let scheme = if s & 0x80 == 0 {
         own[usize::from(s) % own.len()]
     } else {
-        SCHEMES[usize::from(s) % 4]
+        SCHEMES[usize::from(s) % SCHEMES.len()]
     };
     let label: Vec<u8> = match cur.u8() % 8 {
         0..=4 => scheme.name().to_vec(),
         5 => b"ssh-rsa".to_vec(),
-        6 => SCHEMES[usize::from(s >> 2) % 4].name().to_vec(),
+        6 => SCHEMES[usize::from(s >> 2) % SCHEMES.len()].name().to_vec(),
         _ => b"ecdsa-sha2-nistp384".to_vec(),
     };
     (scheme, label)
@@ -699,7 +785,15 @@ fn verify_and_check(
         !asked.contains(&SignatureScheme::Ed25519),
         "Ed25519 is never asked about"
     );
-    assert!(asked.len() <= 1, "supports asked at most once: {asked:?}");
+    let should_ask = provider.is_some()
+        && label == scheme.name()
+        && scheme.key_type() == key.key_type()
+        && scheme.needs_provider();
+    assert_eq!(
+        asked,
+        should_ask.then_some(scheme).as_slice(),
+        "supports dispatch"
+    );
     if let Some(e) = pre_parse_error(key.key_type(), key.algorithm(), scheme, label, provider) {
         assert_eq!(got, Err(e), "pre-parse check for {scheme:?} {label:?}");
         assert!(calls.is_empty(), "provider reached despite {got:?}");
@@ -1064,7 +1158,6 @@ fn rsa_request(
 }
 
 fn structured_rsa(data: &[u8]) {
-    check_algorithm_tables();
     let mut cur = Cursor::new(data);
     let size = cur.u8();
     let bits = RSA_BITS[usize::from(size & 0x7f) % RSA_BITS.len()];
@@ -1207,7 +1300,6 @@ fn scalar_body(cur: &mut Cursor<'_>) -> Vec<u8> {
 }
 
 fn structured_p256(data: &[u8]) {
-    check_algorithm_tables();
     let mut cur = Cursor::new(data);
     let mut point = [0u8; 65];
     point[0] = 4;
@@ -1269,13 +1361,89 @@ fn structured_p256(data: &[u8]) {
     );
 }
 
+fn ref_composite_sig(c: Composite, body: &[u8]) -> Result<(), KeyError> {
+    let end = match c {
+        Composite::MlDsa44Ed25519 => {
+            let pos = fixed_end(body, 0, 2420, "mldsa_sig")?;
+            fixed_end(body, pos, 64, "ed25519_sig")?
+        }
+        Composite::MlDsa87P384 => {
+            let mut pos = fixed_end(body, 0, 4627, "mldsa_sig")?;
+            for field in ["r", "s"] {
+                let (m, next) = mpint_field(body, pos, field)?;
+                if m.len() > 48 {
+                    return Err(KeyError::ScalarTooLong { field });
+                }
+                pos = next;
+            }
+            pos
+        }
+    };
+    Ok(finish(body, end)?)
+}
+
+fn structured_composite(c: Composite, bytes: &[u8]) {
+    let mut cur = Cursor::new(bytes);
+    let key = composite_key(c, cur.u8());
+    check_public_key_blob(&key);
+    let (name, enabled) = composite_info(c);
+    if !enabled {
+        return;
+    }
+    let host = HostKey::parse(&key).expect("enabled");
+    let provider = choose_provider(cur.u8());
+    let (scheme, label) = choose_scheme_and_label(&mut cur, &[c.scheme()]);
+    let mode = cur.u8();
+    let message = cur.take(32);
+    let proof = composite_signature(c, &key, message);
+    let mut body = proof[8 + name.len()..].to_vec();
+    match mode % 6 {
+        0 | 1 => (),
+        2 => {
+            body.pop();
+        }
+        3 => body.push(0),
+        4 => body = cur.rest().to_vec(),
+        _ => {
+            body.truncate(if c == Composite::MlDsa44Ed25519 {
+                2420
+            } else {
+                4627
+            });
+            body.extend(cur.rest());
+        }
+    }
+    let parse = ref_composite_sig(c, &body).map(|()| Request::Composite {
+        scheme: c,
+        key,
+        signature: composite_blob(c, &body),
+    });
+    verify_and_check(
+        &host,
+        scheme,
+        message,
+        &label,
+        &body,
+        provider.as_ref(),
+        parse,
+    );
+}
+
 fuzz_target!(|data: &[u8]| {
+    check_algorithm_tables();
     let Some((&sel, rest)) = data.split_first() else {
         run_raw(&[]);
         return;
     };
     match sel {
-        0x00..=0x7f => run_raw(rest),
+        0x00..=0x7f => {
+            run_raw(rest);
+            match sel {
+                0x7e => structured_composite(Composite::MlDsa44Ed25519, rest),
+                0x7f => structured_composite(Composite::MlDsa87P384, rest),
+                _ => (),
+            }
+        }
         0x80..=0xbf => structured_ed25519(rest),
         0xc0..=0xdf => structured_rsa(rest),
         _ => structured_p256(rest),

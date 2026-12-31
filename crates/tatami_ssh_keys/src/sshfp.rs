@@ -40,9 +40,13 @@ pub struct Sshfp {
 
 impl Sshfp {
     /// The SHA-256 SSHFP value for a complete public-key blob. The blob is
-    /// parsed strictly for any enabled key type.
+    /// parsed strictly. Composite keys have no SSHFP algorithm number.
     pub fn sha256_of_blob(blob: &[u8]) -> Result<Self, KeyError> {
-        let algorithm = HostKey::parse(blob)?.key_type().sshfp_algorithm();
+        let key = HostKey::parse(blob)?;
+        let algorithm = key
+            .key_type()
+            .sshfp_algorithm()
+            .ok_or_else(|| KeyError::UnsupportedAlgorithm(key.algorithm().to_vec()))?;
         Ok(Sshfp {
             algorithm,
             fingerprint_type: TYPE_SHA256,

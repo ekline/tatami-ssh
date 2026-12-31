@@ -1,6 +1,6 @@
 //! Strict conversion between a `SubjectPublicKeyInfo` (what an RFC 7250
 //! raw-public-key TLS handshake carries) and the canonical SSH public-key
-//! blob that SSH trust decisions use, for every supported key type.
+//! blob that SSH trust decisions use. Composite keys have no SPKI mapping.
 //!
 //! This is the one authoritative implementation; the QUIC backend calls it
 //! rather than keeping its own. The DER is parsed field by field so that
@@ -336,12 +336,14 @@ pub fn host_key_from_spki(spki: &[u8]) -> Result<HostKey, SpkiError> {
     }
 }
 
-/// The canonical SPKI DER of `key`.
-#[must_use]
-pub fn host_key_spki(key: &HostKey) -> Vec<u8> {
+/// The canonical SPKI DER of `key`, or [`KeyError::UnsupportedAlgorithm`]
+/// for composite keys. Neither component represents the whole identity.
+pub fn host_key_spki(key: &HostKey) -> Result<Vec<u8>, KeyError> {
     match key {
         #[cfg(feature = "ed25519")]
-        HostKey::Ed25519(k) => ed25519_spki(k).to_vec(),
+        HostKey::Ed25519(k) => Ok(ed25519_spki(k).to_vec()),
+        #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+        HostKey::Composite(_) => Err(KeyError::UnsupportedAlgorithm(key.algorithm().to_vec())),
         #[cfg(feature = "rsa")]
         HostKey::Rsa(k) => {
             let mut alg = Vec::new();
@@ -359,14 +361,14 @@ pub fn host_key_spki(key: &HostKey) -> Vec<u8> {
             der::tlv(TAG_BIT_STRING, &bit_string, &mut body);
             let mut out = Vec::new();
             der::tlv(TAG_SEQUENCE, &body, &mut out);
-            out
+            Ok(out)
         }
         #[cfg(feature = "ecdsa-p256")]
         HostKey::EcdsaP256(k) => {
             let mut out = Vec::with_capacity(P256_SPKI_PREFIX.len() + 65);
             out.extend_from_slice(&P256_SPKI_PREFIX);
             out.extend_from_slice(k.point());
-            out
+            Ok(out)
         }
     }
 }
@@ -380,7 +382,7 @@ pub fn spki_to_ssh_blob(spki: &[u8]) -> Result<Vec<u8>, SpkiError> {
 /// parsed strictly for its type (exact lengths, canonical integers, no
 /// trailing bytes, key policy).
 pub fn ssh_blob_to_spki(blob: &[u8]) -> Result<Vec<u8>, KeyError> {
-    HostKey::parse(blob).map(|k| host_key_spki(&k))
+    host_key_spki(&HostKey::parse(blob)?)
 }
 
 /// Parses an Ed25519 SPKI and validates the key point. Any other algorithm

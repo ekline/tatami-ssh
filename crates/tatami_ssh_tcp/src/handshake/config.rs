@@ -52,11 +52,11 @@ pub struct HandshakeConfig {
     pub max_ext_info_extensions: usize,
     /// Service requested after `NEWKEYS`; `ssh-userauth` by default.
     pub service: Vec<u8>,
-    /// Host signature schemes to offer. `None` (the default): every scheme
-    /// this build and the supplied provider can verify, in
-    /// [`SignatureScheme::PREFERENCE`] order. `Some`: exactly this list, in
-    /// this order (to force one scheme); construction fails if one of them
-    /// cannot be verified.
+    /// `None` (the default) filters [`SignatureScheme::PREFERENCE`] to schemes
+    /// this build and provider can verify. `Some` offers exactly the given
+    /// list in order; construction fails if any entry cannot be verified.
+    /// Composite host keys require `Some`, the corresponding `composite-44`
+    /// or `composite-87` key feature and a supporting signature provider.
     pub host_key_algorithms: Option<HostKeyAlgorithms>,
 }
 

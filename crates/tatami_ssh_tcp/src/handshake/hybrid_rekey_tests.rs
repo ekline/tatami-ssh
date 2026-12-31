@@ -19,6 +19,9 @@ use tatami_ssh_wire::msg;
 use crate::negotiate::{KexMethod, KexPolicy, NegotiationError};
 use tatami_ssh_keys::SignatureScheme;
 
+#[path = "composite_tests.rs"]
+pub(crate) mod composite;
+
 const HYBRID: &[u8] = b"mlkem768x25519-sha256";
 const CLASSICAL: &[u8] = b"curve25519-sha256";
 const RSA: &[u8] = b"rsa-sha2-512";
@@ -38,6 +41,22 @@ fn exchange(
     init: &[u8],
     session: Option<[u8; 32]>,
 ) -> (Vec<u8>, Peer) {
+    exchange_with_host(round, i_c, i_s, init, session, &rsa_host_key(), |h| {
+        let mut sig = string(RSA);
+        sig.extend(string(&rsa_signature(h)));
+        sig
+    })
+}
+
+fn exchange_with_host(
+    round: u8,
+    i_c: &[u8],
+    i_s: &[u8],
+    init: &[u8],
+    session: Option<[u8; 32]>,
+    host: &[u8],
+    sign: impl FnOnce(&[u8; 32]) -> Vec<u8>,
+) -> (Vec<u8>, Peer) {
     assert_eq!(i_c[0], 20);
     assert_eq!(i_c[1..17], [round; 16]);
     let client = &init[5..];
@@ -49,7 +68,7 @@ fn exchange(
     let secret = StaticSecret::from([round + 4; 32]);
     let shared = secret.diffie_hellman(&x).to_bytes();
     let mut server = Vec::new();
-    let k = if i_s == server_kexinit(CLASSICAL, RSA) {
+    let k = if i_s[17..].starts_with(&string(CLASSICAL)) {
         assert!(pq.is_empty());
         mpint(&shared)
     } else {
@@ -66,9 +85,8 @@ fn exchange(
         )
     };
     server.extend(PublicKey::from(&secret).to_bytes());
-    let host = rsa_host_key();
     let mut hash = Sha256::new();
-    for part in [V_C, V_S, i_c, i_s, &host, client, &server] {
+    for part in [V_C, V_S, i_c, i_s, host, client, &server] {
         hash.update(string(part));
     }
     let h: [u8; 32] = hash.chain_update(&k).finalize().into();
@@ -92,10 +110,9 @@ fn exchange(
         seal: direction(b'D', b'B'),
         session,
     };
-    let mut sig = string(RSA);
-    sig.extend(string(&rsa_signature(&h)));
+    let sig = sign(&h);
     let mut reply = alloc::vec![31];
-    reply.extend(string(&host));
+    reply.extend(string(host));
     reply.extend(string(&server));
     reply.extend(string(&sig));
     (reply, peer)
@@ -130,12 +147,16 @@ fn establish(policy: KexPolicy, method: &[u8]) -> (ServiceTransport, Peer) {
     let i_s = server_kexinit(method, RSA);
     hs.feed(&[V_S, b"\r\n", &packet(&i_s)].concat());
     let init = initial_output(&mut hs);
-    let (reply, mut peer) = exchange(1, i_c, &i_s, clear(&init), None);
+    let (reply, peer) = exchange(1, i_c, &i_s, clear(&init), None);
     hs.feed(&packet(&reply));
     let Some(Step::TrustDecisionRequired(id)) = hs.step_until_service() else {
         panic!("expected RSA trust decision")
     };
     assert_eq!(id.blob, rsa_host_key());
+    finish(hs, peer)
+}
+
+fn finish(mut hs: ClientHandshake, mut peer: Peer) -> (ServiceTransport, Peer) {
     hs.provide_trust(TrustDecision::Trusted {
         source: TrustSource::PinnedFingerprint,
     });
@@ -160,8 +181,12 @@ fn write(service: &mut ServiceTransport, rng: &mut QueueRng, peer: &mut Peer) ->
 }
 
 fn traffic(service: &mut ServiceTransport, peer: &mut Peer, round: u8) {
-    assert!(service.session_id().as_bytes() == &peer.session);
     assert_eq!(service.host_identity().blob, rsa_host_key());
+    check_traffic(service, peer, round);
+}
+
+fn check_traffic(service: &mut ServiceTransport, peer: &mut Peer, round: u8) {
+    assert!(service.session_id().as_bytes() == &peer.session);
     let wire = service.send(&[192, round]).unwrap();
     assert_eq!(peer.open.open(&wire), (alloc::vec![192, round], wire.len()));
     service.feed(&peer.seal.seal(&[193, round])).unwrap();

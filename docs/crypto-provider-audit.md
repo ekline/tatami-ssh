@@ -89,7 +89,7 @@ probing) and never part of the compiled library.
 
 | Crate | Version | Features enabled | MSRV (`rust-version`) | Transitive notes | Entropy / secrets | Why it fits |
 |---|---|---|---|---|---|---|
-| `x25519-dalek` | 2.0.1 | `zeroize`, `static_secrets` (defaults off) | 1.60 | `curve25519-dalek` 4.1.3 (MSRV 1.60.0; `digest`, `zeroize`), `curve25519-dalek-derive` (proc-macro), `rand_core` 0.6.4 | Ephemeral secret built from 32 caller-supplied random bytes via `StaticSecret::from`; `zeroize` on drop; `Debug` on secrets is not derived | Maintained dalek-cryptography implementation of RFC 7748 X25519 with constant-time field arithmetic; `static_secrets` is needed only because the ephemeral secret is constructed from injected bytes rather than an RNG |
+| `x25519-dalek` | 2.0.1 | `zeroize`, `static_secrets` (defaults off) | 1.60 | `curve25519-dalek` 4.1.4 (MSRV 1.60.0; `digest`, `zeroize`), `curve25519-dalek-derive` (proc-macro), `rand_core` 0.6.4 | Ephemeral secret built from 32 caller-supplied random bytes via `StaticSecret::from`; `zeroize` on drop; `Debug` on secrets is not derived | Maintained dalek-cryptography implementation of RFC 7748 X25519 with constant-time field arithmetic; `static_secrets` is needed only because the ephemeral secret is constructed from injected bytes rather than an RNG |
 | `ed25519-dalek` | 2.2.0 | `zeroize` (defaults off) | **1.81** | `ed25519` 2.2.3, `signature` 2.2.0, `sha2` | Verification only; no signing keys are created (round 5: `SigningKey::from_bytes` derives the public key of a loaded host seed for a consistency check; Tatami never signs with it) | RFC 8032 verification with the strict validation the SSH ecosystem expects; same maintained family as above |
 | `sha2` | 0.10.9 | none (defaults off) | unset in manifest; RustCrypto documents 1.41 for 0.10 | `digest` 0.10.7, `block-buffer`, `crypto-common`, `cpufeatures` (no-op on `thumbv7em`) | none | SHA-256 for the exchange hash, key derivation and fingerprints |
 | `aes-gcm` | 0.10.3 | `aes`, `zeroize` (defaults off; no `alloc`, no `getrandom`). `aes` 0.8.4, `ghash` 0.5.1 and `polyval` 0.6.2 are also named directly, only to enable their `zeroize` features, which `aes-gcm` does not forward | 1.56 | `aes` 0.8.4 (1.56), `ghash` 0.5.1 (1.56), `polyval`, `ctr`, `aead` 0.5.2, `universal-hash`, `subtle` | Keys and nonces are supplied by the caller; the in-place detached API is used so no plaintext copy is made by the provider. AES round keys are wiped on drop (a build-time assertion in `gcm.rs` checks this) | RFC 5116/5647 AES-128-GCM with constant-time GHASH; RustCrypto AEAD API allows detached tags and in-place operation, which the SSH packet layout needs |
@@ -335,7 +335,7 @@ an off-curve P-256 key parses but can never verify.
 
 ## SSH composite verification (9D.1 B3, 2026-12-30)
 
-**Offline decision:** prefer `fips204` 0.5.2 for further Rust 1.85 evaluation,
+**Historical offline decision (superseded by 9D.2 below):** prefer `fips204` 0.5.2 for further Rust 1.85 evaluation,
 reuse strict dalek verification, and keep P-384/SHA-384 behind the existing
 host provider boundary. `ml-dsa` 0.1.3 also passed the vectors but exceeds
 our MSRV. Neither candidate is approved for live use. In particular, a
@@ -370,7 +370,7 @@ The portable `V_10_7_P1` [Ed25519](https://github.com/openssh/openssh-portable/b
 and [P-384](https://github.com/openssh/openssh-portable/blob/V_10_7_P1/ssh-mldsa-ecdsa.c)
 serializers and verification paths agree on these labels, empty SSH context,
 ML-DSA context, nested key encoding and P-384 integer framing. No discrepancy
-identified in those fields; peer acceptance and agent support remain untested.
+identified in those fields; the later live trial is recorded below.
 See [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html) for component
 sizes and [RFC 4251 §5](https://www.rfc-editor.org/rfc/rfc4251.html#section-5)
 for SSH strings and integers.
@@ -428,7 +428,7 @@ No applicable outstanding entry found for that resolution. This was not
 - [RUSTSEC-2026-0682](https://rustsec.org/advisories/RUSTSEC-2026-0682.html): possible 32-bit overflow during `fips204` verification of untrusted inputs, no known trigger; patched **≥0.5.1**. Directly relevant to verification.
 - [RUSTSEC-2026-0707](https://rustsec.org/advisories/RUSTSEC-2026-0707.html): target/compiler-dependent branches on secret coefficients in private operations; patched **≥0.5.2**. Keep this floor even for public verification.
 - [RUSTSEC-2025-0144](https://rustsec.org/advisories/RUSTSEC-2025-0144.html): RustCrypto `ml-dsa` signing-time decomposition leak; patched **≥0.1.0-rc.3**, covered by 0.1.3.
-- `ed25519-dalek` 2.2.0 clears RUSTSEC-2022-0093. **Workspace difference:** `curve25519-dalek` 4.1.3 clears RUSTSEC-2024-0344 but is in range for [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) (on this line, nightly x86-64 AVX-512 backend; stable tests do not exercise it). Scratch resolved patched 4.1.4. Review/update the lock separately before adoption.
+- `ed25519-dalek` 2.2.0 clears RUSTSEC-2022-0093. **Workspace difference:** `curve25519-dalek` 4.1.3 clears RUSTSEC-2024-0344 but is in range for [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) (on this line, nightly x86-64 AVX-512 backend; stable tests do not exercise it). Scratch resolved patched 4.1.4; 9D.2 subsequently updated both locks.
 - `ring` 0.17.14 clears RUSTSEC-2025-0009 (≥0.17.12); RUSTSEC-2025-0007 was withdrawn and RUSTSEC-2025-0010 concerns pre-0.17. `sha2` clears RUSTSEC-2021-0100; both `keccak` versions clear RUSTSEC-2026-0012. RustCrypto's `cmov` 0.5.4 and `ctutils` 0.4.9 clear RUSTSEC-2026-0003 and -0385 respectively.
 
 ### Public example results and memory limits
@@ -475,6 +475,58 @@ actual targets before integration. These fixed public examples do not test
 general `mpint` handling, the project parser, live SSH transcripts, rekey,
 agent behavior or peer interoperability. Repeat advisory and resource
 checks against the proposed integrated lock and build profiles.
+
+### Integrated hosted verification (9D.2)
+
+The optional `tatami_ssh` features `composite-44` and `composite-87` select
+`fips204 = 0.5.2` with defaults off and only the corresponding ML-DSA level.
+The former uses `ed25519-dalek` 2.2.0 strict verification; the latter uses
+`ring` 0.17.14 P-384/SHA-384 fixed verification. Both use `sha2` 0.10.9.
+Only `fips204` is new to the workspace lock. Portable crates validate framing
+and dispatch the complete key and proof to a `SignatureProvider`; they do
+not link this worker or native P-384 code. No embedded verifier is claimed.
+
+The [production-path vectors](../crates/tatami_ssh/tests/composite_provider.rs)
+pass for both draft-04 public examples with the construction above. Wrong
+messages, either changed component, wrong keys or labels, incorrect ML-DSA
+context, invalid points/scalars and missing or refusing providers fail.
+The [live matrix](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability)
+checks both roles and protected rekey with OpenSSH 10.7p2.
+
+**Resource observations, Linux x86-64.** Separate debug and release test
+processes on Rust 1.85.0 and stable 1.101.0 all passed with a 2 MiB test
+thread stack (`RUST_MIN_STACK=2097152`) for the full live path: initial host
+proof, local agent-reply verification and rekey. Separate subprocesses also
+passed repeated fixture verification on a 128 KiB caller stack. That smaller
+size was not tested for complete SSH connections. These are tested provisions,
+not measured peaks, safe minima or guarantees on other platforms.
+
+One lazily started 4 MiB verifier thread per process serializes work. Eight
+jobs may wait behind one running job. Each carries at most 2,717 key bytes,
+4,757 signature bytes and a 64-byte digest (67,842 bytes for nine such sets,
+excluding metadata, allocator, caller and transport storage). Saturation,
+worker failure or timeout rejects verification. `provider()` caps each wait
+at five seconds; `provider_with_deadline` also takes an absolute `Instant`
+and cancellation flag polled at most every 10 ms while waiting. In-flight
+cryptography is not preempted. Expired results are discarded. The synchronous
+driver rechecks its deadline before trust or advancing a verified login.
+
+**Integrated lock audit.** `cargo-audit` 0.23.0, RustSec `3231c62` as above,
+`--no-yanked`, compared with `d595448`: upgrading `curve25519-dalek` from
+4.1.3 to 4.1.4 in both locks resolves RUSTSEC-2026-0620. Neither it nor
+`fips204` 0.5.2 matched a remaining advisory. No new matches. The audit
+still exited 1: 12 existing workspace findings (previously 13), four in
+`fuzz/protocol` (previously five). These are package matches, not a runtime
+reachability assessment. Track separately; no unrelated upgrades here.
+
+| Scope | Package | RUSTSEC-2026 identifiers |
+|---|---|---|
+| Both | `crypto-bigint` 0.5.5 | 0387 |
+| Both | `serde_json` 1.0.151 | 0649, 0650, 0659 |
+| Workspace | `quinn-proto` 0.11.18 | 0523, 0524 |
+| Workspace | `rustls` 0.23.45 | 0346, 0347, 0348, 0349 |
+| Workspace | `rustls-webpki` 0.103.15 | 0382 |
+| Workspace | `time` 0.3.45 | 0009 |
 
 ## Secret handling rules applied
 

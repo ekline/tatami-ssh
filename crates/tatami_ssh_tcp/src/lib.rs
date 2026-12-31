@@ -27,14 +27,18 @@
 //!
 //! The `kex` feature prefers `mlkem768x25519-sha256` (RFC 10042) with a
 //! `curve25519-sha256` fallback unless hybrid is required. It supports Ed25519 host keys
-//! (also RSA/SHA-2 and ECDSA P-256 with the corresponding key features and
-//! provider), `aes128-gcm@openssh.com` in both directions, `none`
+//! (also RSA/SHA-2, ECDSA P-256 and explicitly configured composites with
+//! the corresponding key features and provider), `aes128-gcm@openssh.com`
+//! in both directions, `none`
 //! compression, strict KEX and `EXT_INFO` receive. Library callers may keep
 //! the protected connection after `SERVICE_ACCEPT` for `ssh-userauth` and
 //! drive local or peer-initiated rekey via `handshake::ServiceTransport`.
 //! `handshake::ScheduledTransport` adds opt-in time and usage triggers;
 //! `io::handshake::ServiceConnection` drives them on a blocking socket.
-//! User authentication and channel data are not implemented.
+//! `composite-44` and `composite-87` forward the key format features for
+//! `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384`. Neither adds a verifier or
+//! changes the default host-key offer. User authentication and channel data
+//! are not implemented.
 //!
 //! # Portability
 //!

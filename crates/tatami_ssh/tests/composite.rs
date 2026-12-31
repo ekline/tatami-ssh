@@ -1,5 +1,5 @@
-//! Offline envelope capacity only. A parseable draft key must not become a
-//! host or user identity, even with all optional providers enabled.
+//! Envelope capacity and opt-in identity handling. Structural recognition
+//! alone must not enable a key or change the legacy user entry point.
 #![cfg(feature = "kex")]
 
 use base64ct::{Base64, Encoding};
@@ -45,12 +45,21 @@ fn full_blob_fingerprints_and_unknown_host_lines() {
         assert_eq!(line.len(), line_len);
         let file = KnownHosts::parse(line.as_bytes(), &Limits::default()).unwrap();
         assert_eq!(file.entries()[0].blob(), key);
-        assert_eq!(KeyType::from_name(scheme.name()), None);
-        assert_eq!(SignatureScheme::from_name(scheme.name()), None);
-        assert!(matches!(
-            HostKey::parse(key),
-            Err(KeyError::UnsupportedAlgorithm(_))
-        ));
+        let signature = scheme.scheme();
+        assert_eq!(
+            KeyType::from_name(scheme.name()),
+            Some(signature.key_type())
+        );
+        assert_eq!(SignatureScheme::from_name(scheme.name()), Some(signature));
+        assert!(!SignatureScheme::PREFERENCE.contains(&signature));
+        if signature.is_enabled() {
+            assert_eq!(HostKey::parse(key).unwrap().to_blob(), key);
+        } else {
+            assert!(matches!(
+                HostKey::parse(key),
+                Err(KeyError::UnsupportedAlgorithm(_))
+            ));
+        }
         assert!(matches!(
             PublicKeyAttempt::new(SessionOrigin::TcpExchangeHash, &[1; 32], "test", key),
             Err(Error::InvalidUserKey)

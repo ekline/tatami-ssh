@@ -1,9 +1,13 @@
 //! Portable client key-exchange and service-negotiation state machine
-//! (`mlkem768x25519-sha256` or `curve25519-sha256`, `aes128-gcm@openssh.com`, and the host signature
+//! (`mlkem768x25519-sha256` or `curve25519-sha256`, `aes128-gcm@openssh.com`, and the default host signature
 //! schemes `ssh-ed25519`, `ecdsa-sha2-nistp256`, `rsa-sha2-512`,
 //! `rsa-sha2-256`).
 //!
 //! # Host keys
+//!
+//! `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` are opt-in only; see
+//! [`HandshakeConfig::host_key_algorithms`]. Their provider receives the
+//! complete SSH key and signature blobs and the exchange hash on every KEX.
 //!
 //! Ed25519 is verified in `tatami_ssh_keys`. RSA/SHA-2 and ECDSA P-256 are
 //! offered only when a host-supplied
@@ -269,8 +273,8 @@ impl ClientHandshake {
         Self::build(config, rng, None)
     }
 
-    /// [`ClientHandshake::new`], with a host signature provider for the RSA
-    /// and ECDSA P-256 schemes it supports.
+    /// [`ClientHandshake::new`], with a provider for RSA, ECDSA P-256 or
+    /// explicitly configured composite schemes. Retained across rekeys.
     pub fn with_signature_provider(
         config: HandshakeConfig,
         rng: &mut dyn CryptoRngCore,
@@ -807,7 +811,7 @@ fn report_count(packets: u64) -> u32 {
 }
 
 #[cfg(test)]
-mod hybrid_rekey_tests;
+pub(crate) mod hybrid_rekey_tests;
 #[cfg(test)]
 mod rekey_tests;
 

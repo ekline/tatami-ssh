@@ -17,8 +17,10 @@
 //! | `ed25519` | `ssh-ed25519` | `ssh-ed25519` | this crate (`ed25519-dalek`) |
 //! | `rsa` | `ssh-rsa` (2048–8192-bit) | `rsa-sha2-512`, `rsa-sha2-256` | a host [`provider::SignatureProvider`] |
 //! | `ecdsa-p256` | `ecdsa-sha2-nistp256` | `ecdsa-sha2-nistp256` | a host [`provider::SignatureProvider`] |
+//! | `composite-44` | `ssh-mldsa44-ed25519` | `ssh-mldsa44-ed25519` | a host [`provider::SignatureProvider`] |
+//! | `composite-87` | `ssh-mldsa87-p384` | `ssh-mldsa87-p384` | a host [`provider::SignatureProvider`] |
 //!
-//! RSA and P-256 are parsed, policed and bound to the negotiated scheme
+//! RSA, P-256 and composites are parsed and bound to the negotiated scheme
 //! here; only the final mathematical check is handed to the provider, so
 //! the crate stays `no_std` without C or assembly. The `ssh-rsa` signature
 //! scheme (RSA/SHA-1) does not exist in [`algorithm::SignatureScheme`].
@@ -28,6 +30,7 @@
 //! | Module | Feature | Contents |
 //! |---|---|---|
 //! | [`algorithm`] | none | `KeyType`, `SignatureScheme` (names, preference order) |
+//! | [`composite`] | none | Structural parsers for draft composite keys and signatures |
 //! | [`provider`] | none | `SignatureProvider` hook and its request type |
 //! | [`blob`] | none | `PublicKeyBlob` / `SignatureBlob` codecs, `encode_ed25519_blob` |
 //! | [`error`] | none | `BlobError`, `KeyError`, `VerifyError` |
@@ -73,7 +76,7 @@
 //! # Portability
 //!
 //! Always `no_std` with `alloc`. There is no `std` feature. Allocation is
-//! used for peer-supplied names in errors and for RSA key material.
+//! used for peer-supplied names in errors, RSA keys and composite blobs.
 
 #![no_std]
 #![warn(missing_docs)]
@@ -87,7 +90,13 @@ pub mod blob;
 pub mod composite;
 // Used by `spki` and, with `rsa`, by `openssh_key` (whose feature implies
 // `ed25519`).
-#[cfg(any(feature = "ed25519", feature = "rsa", feature = "ecdsa-p256"))]
+#[cfg(any(
+    feature = "ed25519",
+    feature = "rsa",
+    feature = "ecdsa-p256",
+    feature = "composite-44",
+    feature = "composite-87"
+))]
 mod der;
 #[cfg(feature = "ecdsa-p256")]
 pub mod ecdsa;
@@ -95,7 +104,13 @@ pub mod ecdsa;
 pub mod ed25519;
 pub mod error;
 pub mod fingerprint;
-#[cfg(any(feature = "ed25519", feature = "rsa", feature = "ecdsa-p256"))]
+#[cfg(any(
+    feature = "ed25519",
+    feature = "rsa",
+    feature = "ecdsa-p256",
+    feature = "composite-44",
+    feature = "composite-87"
+))]
 pub mod host_key;
 #[cfg(feature = "known-hosts")]
 pub mod known_hosts;
@@ -104,9 +119,21 @@ pub mod openssh_key;
 pub mod provider;
 #[cfg(feature = "rsa")]
 pub mod rsa;
-#[cfg(any(feature = "ed25519", feature = "rsa", feature = "ecdsa-p256"))]
+#[cfg(any(
+    feature = "ed25519",
+    feature = "rsa",
+    feature = "ecdsa-p256",
+    feature = "composite-44",
+    feature = "composite-87"
+))]
 pub mod spki;
-#[cfg(any(feature = "ed25519", feature = "rsa", feature = "ecdsa-p256"))]
+#[cfg(any(
+    feature = "ed25519",
+    feature = "rsa",
+    feature = "ecdsa-p256",
+    feature = "composite-44",
+    feature = "composite-87"
+))]
 pub mod sshfp;
 pub mod trust;
 
@@ -122,5 +149,11 @@ pub use trust::{HostIdentity, HostTrustPolicy, TrustDecision};
 
 #[cfg(feature = "ed25519")]
 pub use ed25519::{Ed25519PublicKey, Ed25519Signature};
-#[cfg(any(feature = "ed25519", feature = "rsa", feature = "ecdsa-p256"))]
+#[cfg(any(
+    feature = "ed25519",
+    feature = "rsa",
+    feature = "ecdsa-p256",
+    feature = "composite-44",
+    feature = "composite-87"
+))]
 pub use host_key::HostKey;

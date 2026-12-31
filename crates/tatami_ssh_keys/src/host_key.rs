@@ -9,12 +9,12 @@
 //!    is not a scheme and so always fails here.
 //! 2. The negotiated scheme must be one for this key's type
 //!    ([`VerifyError::AlgorithmMismatch`]).
-//! 3. For RSA and ECDSA P-256, a host [`SignatureProvider`] that supports
+//! 3. Except for Ed25519, a host [`SignatureProvider`] that supports
 //!    the scheme must be present ([`VerifyError::ProviderUnavailable`]).
 //! 4. The signature bytes are parsed strictly for the type
 //!    ([`VerifyError::MalformedSignature`]).
-//! 5. Ed25519 is verified here (`ed25519-dalek` `verify_strict`); RSA and
-//!    ECDSA P-256 by the provider ([`VerifyError::Invalid`] on refusal).
+//! 5. Ed25519 is verified here (`ed25519-dalek` `verify_strict`); all other
+//!    schemes by the provider ([`VerifyError::Invalid`] on refusal).
 //!
 //! A successful verification proves possession of the private key for the
 //! presented blob; whether that blob is trusted is decided separately
@@ -33,6 +33,15 @@ use crate::provider::SignatureProvider;
 #[cfg(feature = "rsa")]
 use crate::rsa::RsaPublicKey;
 
+/// A structurally validated composite key. Private fields bind the complete
+/// blob to its enabled scheme for the lifetime of the key.
+#[cfg(any(feature = "composite-44", feature = "composite-87"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompositeHostKey {
+    scheme: crate::composite::Composite,
+    blob: Vec<u8>,
+}
+
 /// A validated host public key. Variants exist for the enabled key-type
 /// features; other blobs are [`KeyError::UnsupportedAlgorithm`] with the
 /// name preserved.
@@ -47,6 +56,9 @@ pub enum HostKey {
     /// An `ecdsa-sha2-nistp256` key ([`crate::ecdsa`]).
     #[cfg(feature = "ecdsa-p256")]
     EcdsaP256(EcdsaP256PublicKey),
+    /// A draft composite key, never interchangeable with either component.
+    #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+    Composite(CompositeHostKey),
 }
 
 impl HostKey {
@@ -59,6 +71,16 @@ impl HostKey {
             Some(KeyType::Rsa) => RsaPublicKey::from_blob(blob).map(HostKey::Rsa),
             #[cfg(feature = "ecdsa-p256")]
             Some(KeyType::EcdsaP256) => EcdsaP256PublicKey::from_blob(blob).map(HostKey::EcdsaP256),
+            #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+            Some(kt @ (KeyType::MlDsa44Ed25519 | KeyType::MlDsa87P384)) if kt.is_enabled() => {
+                let scheme = crate::composite::Composite::from_name(blob.algorithm)
+                    .ok_or_else(|| KeyError::UnsupportedAlgorithm(blob.algorithm.to_vec()))?;
+                scheme.decode_public_key(blob.as_bytes())?;
+                Ok(Self::Composite(CompositeHostKey {
+                    scheme,
+                    blob: blob.as_bytes().to_vec(),
+                }))
+            }
             _ => Err(KeyError::UnsupportedAlgorithm(blob.algorithm.to_vec())),
         }
     }
@@ -78,6 +100,8 @@ impl HostKey {
             HostKey::Rsa(_) => KeyType::Rsa,
             #[cfg(feature = "ecdsa-p256")]
             HostKey::EcdsaP256(_) => KeyType::EcdsaP256,
+            #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+            Self::Composite(key) => key.scheme.scheme().key_type(),
         }
     }
 
@@ -99,6 +123,8 @@ impl HostKey {
             HostKey::Rsa(key) => key.to_blob(),
             #[cfg(feature = "ecdsa-p256")]
             HostKey::EcdsaP256(key) => key.to_blob(),
+            #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+            Self::Composite(key) => key.blob.clone(),
         }
     }
 
@@ -160,7 +186,10 @@ impl HostKey {
                     SignatureScheme::RsaSha2_256 => crate::provider::RsaHash::Sha256,
                     // Excluded by the key-type check above. Listed so that a
                     // new scheme can never select a hash by default.
-                    SignatureScheme::Ed25519 | SignatureScheme::EcdsaP256Sha256 => {
+                    SignatureScheme::Ed25519
+                    | SignatureScheme::EcdsaP256Sha256
+                    | SignatureScheme::MlDsa44Ed25519
+                    | SignatureScheme::MlDsa87P384 => {
                         return Err(VerifyError::AlgorithmMismatch {
                             key_algorithm: self.algorithm().to_vec(),
                             signature_algorithm: sig.algorithm.to_vec(),
@@ -171,11 +200,34 @@ impl HostKey {
             }
             #[cfg(feature = "ecdsa-p256")]
             HostKey::EcdsaP256(key) => key.verify(message, sig.signature, provider()?),
+            #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+            Self::Composite(key) => {
+                let provider = provider()?;
+                // Validate before allocating: SignatureBlob borrows the two
+                // fields but does not retain their outer SSH length prefixes.
+                key.scheme
+                    .parse_signature(sig)
+                    .map_err(VerifyError::MalformedSignature)?;
+                let mut signature = alloc::vec![0; 8 + sig.algorithm.len() + sig.signature.len()];
+                sig.encode(&mut signature)
+                    .map_err(|_| VerifyError::Invalid)?;
+                let request = crate::provider::ProviderRequest::Composite {
+                    scheme: key.scheme,
+                    key: &key.blob,
+                    signature: &signature,
+                };
+                provider
+                    .verify(message, &request)
+                    .map_err(|_| VerifyError::Invalid)
+            }
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "ed25519", feature = "rsa", feature = "ecdsa-p256")
+))]
 mod tests {
     use super::*;
     use crate::provider::{ProviderRejected, ProviderRequest};
@@ -211,6 +263,7 @@ mod tests {
             request: &ProviderRequest<'_>,
         ) -> Result<(), ProviderRejected> {
             let what = match request {
+                ProviderRequest::Composite { .. } => panic!("unexpected composite request"),
                 ProviderRequest::RsaPkcs1v15 {
                     hash,
                     modulus,

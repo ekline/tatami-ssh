@@ -335,7 +335,8 @@ impl HostKeyIdentity {
         if ssh_blob.as_slice() != expected_ssh_blob {
             return Err(IdentityError::HostKeyMismatch);
         }
-        let spki = tatami_ssh_keys::spki::host_key_spki(&key);
+        let spki = tatami_ssh_keys::spki::host_key_spki(&key)
+            .map_err(|_| IdentityError::UnsupportedKey)?;
         if spki.as_slice() != spki_der.as_ref() {
             return Err(IdentityError::UnsupportedKey);
         }

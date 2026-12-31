@@ -13,8 +13,8 @@
 //!          bit 3: also feed the raw remainder to `KexInit::decode` as a
 //!                 server payload
 //!          bit 4: (proposal only) host-key algorithms from fuzz, else
-//!                 `HostKeyAlgorithms::ED25519_ONLY`: `count u8` (mod 6),
-//!                 `count` scheme indices (mod 4, duplicates allowed) and a
+//!                 `HostKeyAlgorithms::ED25519_ONLY`: `count u8` (mod 8),
+//!                 `count` scheme indices (mod 6, duplicates allowed) and a
 //!                 `preferred` mask byte, all right after the cookie
 //! rest     client lists (unless bit 0), then server lists, each per
 //!          `kex_support::lists::gen_lists`: cookie 16, ten lists of
@@ -52,7 +52,7 @@
 //!   first client-listed scheme the server also offers, `host_key_scheme()`
 //!   is that scheme (never `ssh-rsa`), and `check_profile` passes; a server
 //!   offering none of our schemes gives `NoCommonHostKey`.
-//! - `check_profile` (both paths) accepts exactly the four scheme names
+//! - `check_profile` (both paths) accepts exactly the six scheme names
 //!   for the host key, and `host_key_scheme()` is `Some` exactly for them.
 //! - `NegotiationError::code()` is from the closed six-string set and
 //!   `Display` is non-empty for every error and direction.
@@ -174,15 +174,22 @@ fn check_pair(client: &Lists, server: &Lists) {
     }
 }
 
-const SCHEMES: [SignatureScheme; 4] = SignatureScheme::PREFERENCE;
+const SCHEMES: [SignatureScheme; 6] = [
+    SignatureScheme::Ed25519,
+    SignatureScheme::EcdsaP256Sha256,
+    SignatureScheme::RsaSha2_512,
+    SignatureScheme::RsaSha2_256,
+    SignatureScheme::MlDsa44Ed25519,
+    SignatureScheme::MlDsa87P384,
+];
 
-/// A fuzz-described host-key list: `count u8 % 6`, indices, `preferred`
+/// A fuzz-described host-key list: `count u8 % 8`, indices, `preferred`
 /// mask. Checks the constructors against their documented rules and returns
 /// the list to offer.
 fn gen_host_key_algorithms(cur: &mut Cursor<'_>) -> HostKeyAlgorithms {
-    let count = usize::from(cur.u8()) % 6;
+    let count = usize::from(cur.u8()) % (SCHEMES.len() + 2);
     let raw: Vec<SignatureScheme> = (0..count)
-        .map(|_| SCHEMES[usize::from(cur.u8()) % 4])
+        .map(|_| SCHEMES[usize::from(cur.u8()) % SCHEMES.len()])
         .collect();
     let mask = cur.u8();
     let mut want: Result<Vec<SignatureScheme>, HostKeyAlgorithmsError> = Ok(Vec::new());
@@ -201,7 +208,8 @@ fn gen_host_key_algorithms(cur: &mut Cursor<'_>) -> HostKeyAlgorithms {
         want.map(|_| raw.clone()),
         "HostKeyAlgorithms::new({raw:?})"
     );
-    let filtered: Vec<SignatureScheme> = SCHEMES
+    assert_eq!(SignatureScheme::PREFERENCE, SCHEMES[..4]);
+    let filtered: Vec<SignatureScheme> = SCHEMES[..4]
         .iter()
         .enumerate()
         .filter(|(i, _)| mask & (1 << i) != 0)

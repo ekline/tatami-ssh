@@ -181,6 +181,16 @@ for features in "" std tcp quic tcp,quic std,tcp std,quic std,tcp,quic kex std,k
     done
 done
 
+# Check each composite feature owner separately so workspace feature
+# unification cannot hide a dependency on the other ML-DSA level.
+for crate in tatami_ssh_keys tatami_ssh_tcp tatami_ssh; do
+    step cargo check --locked -p "$crate" --no-default-features --all-targets
+    for features in composite-44 composite-87 composite-44,composite-87; do
+        step cargo check --locked -p "$crate" --no-default-features --features "$features" --all-targets
+    done
+    step cargo check --locked -p "$crate" --all-features --all-targets
+done
+
 # Binaries (in tatami_ssh_cli) exist only with std,tcp; cargo skips them
 # otherwise. Build them explicitly so a broken bin cannot hide behind
 # required-features.

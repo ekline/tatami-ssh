@@ -479,6 +479,7 @@ pub mod mock {
 
     use sha2::{Digest, Sha256, Sha512};
     use tatami_ssh_keys::algorithm::SignatureScheme;
+    use tatami_ssh_keys::composite::Composite;
     use tatami_ssh_keys::provider::{
         ProviderRejected, ProviderRequest, RsaHash, SignatureProvider,
     };
@@ -495,6 +496,11 @@ pub mod mock {
         },
         /// ECDSA P-256 / SHA-256.
         P256 { point: [u8; 65], rs: [u8; 64] },
+        Composite {
+            scheme: Composite,
+            key: Vec<u8>,
+            signature: Vec<u8>,
+        },
     }
 
     /// One `verify` call.
@@ -548,6 +554,8 @@ pub mod mock {
                     SignatureScheme::EcdsaP256Sha256,
                     SignatureScheme::RsaSha2_512,
                     SignatureScheme::RsaSha2_256,
+                    SignatureScheme::MlDsa44Ed25519,
+                    SignatureScheme::MlDsa87P384,
                 ],
                 verdict,
             )
@@ -590,6 +598,18 @@ pub mod mock {
             request: &ProviderRequest<'_>,
         ) -> Result<(), ProviderRejected> {
             let (owned, genuine) = match *request {
+                ProviderRequest::Composite {
+                    scheme,
+                    key,
+                    signature,
+                } => (
+                    Request::Composite {
+                        scheme,
+                        key: key.to_vec(),
+                        signature: signature.to_vec(),
+                    },
+                    signature == super::composite_signature(scheme, key, message),
+                ),
                 ProviderRequest::RsaPkcs1v15 {
                     hash,
                     modulus,
@@ -690,6 +710,51 @@ pub mod mock {
         out.extend(super::ssh_string(&super::mpint_body(&rs[32..])));
         out
     }
+}
+
+use tatami_ssh_keys::composite::Composite;
+
+/// Draft wire names and build policy, independent of the library tables.
+pub fn composite_info(c: Composite) -> (&'static [u8], bool) {
+    match c {
+        Composite::MlDsa44Ed25519 => (b"ssh-mldsa44-ed25519", cfg!(feature = "composite-44")),
+        Composite::MlDsa87P384 => (b"ssh-mldsa87-p384", cfg!(feature = "composite-87")),
+    }
+}
+
+pub fn composite_blob(c: Composite, body: &[u8]) -> Vec<u8> {
+    [ssh_string(composite_info(c).0), ssh_string(body)].concat()
+}
+
+pub fn composite_key(c: Composite, fill: u8) -> Vec<u8> {
+    let body = match c {
+        Composite::MlDsa44Ed25519 => vec![fill; 1344],
+        Composite::MlDsa87P384 => {
+            let mut point = [fill; 97];
+            point[0] = 4;
+            [vec![fill; 2592], ssh_string(&point)].concat()
+        }
+    };
+    composite_blob(c, &body)
+}
+
+/// Mock proof bound to both inputs, with maximum-width positive P-384 mpints.
+pub fn composite_signature(c: Composite, key: &[u8], message: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut body = match c {
+        Composite::MlDsa44Ed25519 => vec![9; 2484],
+        Composite::MlDsa87P384 => {
+            let scalar = ssh_string(&mpint_body(&[0x80; 48]));
+            [vec![9; 4627], scalar.clone(), scalar].concat()
+        }
+    };
+    body[..32].copy_from_slice(
+        &Sha256::new()
+            .chain_update(key)
+            .chain_update(message)
+            .finalize(),
+    );
+    composite_blob(c, &body)
 }
 
 #[cfg(test)]

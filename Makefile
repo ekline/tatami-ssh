@@ -4,7 +4,7 @@ MSRV_CARGO ?= rustup run 1.85.0 cargo
 SECONDS ?= 60
 
 .PHONY: help build release clean check fmt fmt-check clippy doc doc-open
-.PHONY: test test-auth test-agent test-login test-openssh test-tcp test-quic test-keys test-cli
+.PHONY: test test-auth test-agent test-login test-login-composite test-openssh test-tcp test-quic test-keys test-cli
 .PHONY: check-portable check-msrv ci fuzz-list fuzz-lint fuzz-build fuzz-replay fuzz-run fuzz-reproduce
 
 help: ## List developer commands
@@ -54,6 +54,24 @@ test-agent: ## Test the Unix agent adapter and scripted authentication
 
 test-login: ## Require live OpenSSH agent login on Unix
 	TATAMI_REQUIRE_OPENSSH=1 $(CARGO) test --locked -p tatami_ssh --no-default-features --features std,kex --test openssh_agent_login -- --nocapture
+
+test-login-composite: export TATAMI_OPENSSH_PREFIX ?= $(CURDIR)/target/openssh-9d2
+test-login-composite: ## Require six live logins with the pinned composite OpenSSH build
+	@set -eu; \
+	case "$$TATAMI_OPENSSH_PREFIX" in /*) ;; *) echo 'TATAMI_OPENSSH_PREFIX must be absolute' >&2; exit 2;; esac; \
+	logs=$$(mktemp -d); trap 'rm -rf "$$logs"' EXIT; \
+	status=0; \
+	TATAMI_REQUIRE_OPENSSH=1 TATAMI_REQUIRE_OPENSSH_HYBRID=1 TATAMI_REQUIRE_OPENSSH_COMPOSITE=1 \
+		$(CARGO) test --locked -p tatami_ssh --no-default-features --features std,kex,composite-44,composite-87 \
+		--test openssh_agent_login -- --nocapture >"$$logs/out" 2>"$$logs/err" || status=$$?; \
+	cat "$$logs/out"; cat "$$logs/err" >&2; \
+	if [ "$$status" -ne 0 ]; then exit "$$status"; fi; \
+	for level in 44 87; do \
+		for role in host user combined; do \
+			marker="9D.2 OK $$level $$role"; \
+			grep -Fxq "$$marker" "$$logs/out" "$$logs/err" || { echo "Missing: $$marker" >&2; exit 1; }; \
+		done; \
+	done
 
 test-openssh: test-login ## Require OpenSSH login and handshake interoperability
 	TATAMI_REQUIRE_OPENSSH=1 $(CARGO) test --locked -p tatami_ssh_tcp --no-default-features --features std,kex --test openssh_handshake

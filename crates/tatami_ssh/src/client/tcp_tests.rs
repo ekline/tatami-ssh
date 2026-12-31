@@ -332,19 +332,20 @@ fn new_core(
     LoginCore::new(driver, clock, attempt, deadline)
 }
 
+fn push_string(dst: &mut Vec<u8>, s: &[u8]) {
+    dst.extend_from_slice(&u32::try_from(s.len()).unwrap().to_be_bytes());
+    dst.extend_from_slice(s);
+}
+
 fn ext_info_bytes(sig_algs: &[u8], extra: Option<(&[u8], &[u8])>) -> Vec<u8> {
     let count: u32 = if extra.is_some() { 2 } else { 1 };
     let mut out = alloc::vec![msg::EXT_INFO];
     out.extend_from_slice(&count.to_be_bytes());
-    let push = |dst: &mut Vec<u8>, s: &[u8]| {
-        dst.extend_from_slice(&u32::try_from(s.len()).unwrap().to_be_bytes());
-        dst.extend_from_slice(s);
-    };
-    push(&mut out, b"server-sig-algs");
-    push(&mut out, sig_algs);
+    push_string(&mut out, b"server-sig-algs");
+    push_string(&mut out, sig_algs);
     if let Some((k, v)) = extra {
-        push(&mut out, k);
-        push(&mut out, v);
+        push_string(&mut out, k);
+        push_string(&mut out, v);
     }
     out
 }
@@ -481,6 +482,283 @@ fn offline_composite_staging_retries_the_same_payload_after_busy() {
                 driver.late_armed_count,
                 usize::from(kind == OutgoingKind::Signed)
             );
+        }
+    }
+}
+
+#[cfg(any(feature = "composite-44", feature = "composite-87"))]
+mod composite {
+    use super::*;
+    use crate::keys::provider::{ProviderRejected, ProviderRequest};
+
+    type Core = LoginCore<ScriptedDriver, ControlledClock>;
+
+    #[derive(Clone, Copy)]
+    struct Fixture {
+        scheme: SignatureScheme,
+        key: &'static [u8],
+        signature: &'static [u8],
+    }
+
+    const CASES: &[Fixture] = &[
+        #[cfg(feature = "composite-44")]
+        Fixture {
+            scheme: SignatureScheme::MlDsa44Ed25519,
+            key: include_bytes!(
+                "../../../tatami_ssh_keys/tests/fixtures/composite/ssh-mldsa44-ed25519.pub"
+            ),
+            signature: include_bytes!(
+                "../../../tatami_ssh_keys/tests/fixtures/composite/ssh-mldsa44-ed25519.sig"
+            ),
+        },
+        #[cfg(feature = "composite-87")]
+        Fixture {
+            scheme: SignatureScheme::MlDsa87P384,
+            key: include_bytes!(
+                "../../../tatami_ssh_keys/tests/fixtures/composite/ssh-mldsa87-p384.pub"
+            ),
+            signature: include_bytes!(
+                "../../../tatami_ssh_keys/tests/fixtures/composite/ssh-mldsa87-p384.sig"
+            ),
+        },
+    ];
+
+    impl Fixture {
+        fn fields(self, out: &mut Vec<u8>) {
+            push_string(out, self.scheme.name());
+            push_string(out, self.key);
+        }
+
+        fn prefix(self, signed: bool) -> Vec<u8> {
+            let mut out = alloc::vec![msg::USERAUTH_REQUEST];
+            for value in [b"test".as_slice(), b"ssh-connection", b"publickey"] {
+                push_string(&mut out, value);
+            }
+            out.push(u8::from(signed));
+            self.fields(&mut out);
+            out
+        }
+
+        fn input(self) -> Vec<u8> {
+            let mut out = Vec::new();
+            push_string(&mut out, &session_id());
+            out.extend(self.prefix(true));
+            out
+        }
+
+        fn core(self) -> Core {
+            let clock = ControlledClock::new();
+            let mut driver = ScriptedDriver::new(clock.clone(), None);
+            let mut ok = alloc::vec![msg::USERAUTH_PK_OK];
+            self.fields(&mut ok);
+            driver.reply_after_write(1, &ok);
+            let attempt = PublicKeyAttempt::new_composite(
+                SessionOrigin::TcpExchangeHash,
+                &driver.session_id,
+                "test",
+                self.key,
+                self.scheme,
+                Box::new(self),
+            )
+            .unwrap();
+            let deadline = clock.now() + Duration::from_secs(10);
+            LoginCore::new(driver, clock, attempt, deadline)
+        }
+
+        fn sign_request(self, core: &mut Core) -> SigningRequest {
+            let Ok(CoreProgress::Sign(req)) = poll(core) else {
+                panic!("expected composite signing request")
+            };
+            let conn = core.connection.as_ref().unwrap();
+            assert_eq!(conn.sent.len(), 1);
+            assert!(conn.sent[0] == self.prefix(false));
+            assert_eq!(req.scheme(), self.scheme);
+            assert!(req.key_blob() == self.key);
+            assert!(req.input() == self.input());
+            req
+        }
+    }
+
+    // The published proof covers a different message. Match the fixture and
+    // the exact SSH signing input independently, without logging either.
+    impl SignatureProvider for Fixture {
+        fn supports(&self, scheme: SignatureScheme) -> bool {
+            scheme == self.scheme
+        }
+
+        fn verify(
+            &self,
+            message: &[u8],
+            request: &ProviderRequest<'_>,
+        ) -> Result<(), ProviderRejected> {
+            let ProviderRequest::Composite {
+                scheme,
+                key,
+                signature,
+            } = *request
+            else {
+                panic!("expected composite verification")
+            };
+            assert_eq!(scheme.scheme(), self.scheme);
+            assert!(key == self.key);
+            assert!(message == self.input());
+            if signature == self.signature {
+                Ok(())
+            } else {
+                Err(ProviderRejected)
+            }
+        }
+    }
+
+    fn poll(core: &mut Core) -> Result<CoreProgress<ScriptedDriver>, LoginError> {
+        core.step(core.clock.now() + Duration::from_millis(50))
+    }
+
+    fn banner_then_rekey(core: &mut Core) {
+        let conn = core.connection.as_mut().unwrap();
+        conn.push_packet(b"\x35\0\0\0\x04wait\0\0\0\x02en");
+        conn.push_rekeyed();
+        assert!(
+            matches!(poll(core), Ok(CoreProgress::Banner { message, language_tag })
+            if message == b"wait" && language_tag == b"en")
+        );
+    }
+
+    fn hold_busy(core: &mut Core, expected: &[u8], writes: usize) {
+        core.connection.as_mut().unwrap().busy = true;
+        banner_then_rekey(core);
+        let conn = core.connection.as_ref().unwrap();
+        assert_eq!(conn.sent.len(), writes);
+        assert_eq!(conn.late_armed_count, 0);
+        assert!(conn.busy_payload.as_deref() == Some(expected));
+        assert!(core.pending_out.as_ref().unwrap().buf.as_ref() == expected);
+    }
+
+    #[test]
+    fn busy_retries_and_pending_signer_rekey_preserve_input_and_handoff() {
+        for &case in CASES {
+            let mut core = case.core();
+            hold_busy(&mut core, &case.prefix(false), 0);
+            let req = case.sign_request(&mut core);
+            banner_then_rekey(&mut core);
+            assert!(matches!(poll(&mut core), Ok(CoreProgress::Idle)));
+            let conn = core.connection.as_mut().unwrap();
+            assert_eq!(conn.rekey_count, 2);
+            assert_eq!(conn.sent.len(), 1);
+            assert!(req.input() == case.input());
+            let next = b"\x50\0\0\0\x0efirst-postauth";
+            conn.reply_after_write(2, &ext_info_bytes(case.scheme.name(), None));
+            conn.reply_after_write(2, &[msg::USERAUTH_SUCCESS]);
+            conn.reply_after_write(2, next);
+            core.complete_signing(req, SignerReply::Signature(case.signature))
+                .unwrap();
+            let mut signed = case.prefix(true);
+            push_string(&mut signed, case.signature);
+            hold_busy(&mut core, &signed, 1);
+            let Ok(CoreProgress::Authenticated(mut conn, scheme)) = poll(&mut core) else {
+                panic!("expected composite login")
+            };
+            assert_eq!(scheme, case.scheme);
+            assert_eq!(conn.rekey_count, 3);
+            assert_eq!(conn.sent.len(), 2);
+            assert!(conn.sent[1] == signed);
+            assert_eq!(conn.late_armed_count, 1);
+            assert!(conn.ext_info.received);
+            assert!(
+                matches!(conn.ext_info.server_sig_algs.as_deref(), Some([name]) if name.as_bytes() == case.scheme.name())
+            );
+            let now = core.clock.now();
+            assert!(
+                matches!(conn.drive_until(now, core.deadline), Ok(DriveOutcome::Event(ServiceEvent::Payload(p))) if p == next)
+            );
+            assert!(matches!(
+                conn.drive_until(now, core.deadline),
+                Ok(DriveOutcome::Idle)
+            ));
+        }
+    }
+
+    #[test]
+    fn cancellation_discards_late_signature() {
+        for &case in CASES {
+            let mut core = case.core();
+            let req = case.sign_request(&mut core);
+            let writes = core.connection.as_ref().unwrap().writes.clone();
+            core.cancel().unwrap();
+            assert!(matches!(
+                core.complete_signing(req, SignerReply::Signature(case.signature)),
+                Err(LoginError::Cancelled)
+            ));
+            assert!(matches!(poll(&mut core), Err(LoginError::Cancelled)));
+            assert_query_only(&core, &writes);
+        }
+    }
+
+    #[test]
+    fn success_before_signed_write_is_rejected() {
+        for &case in CASES {
+            for busy in [false, true] {
+                let mut core = case.core();
+                let conn = core.connection.as_mut().unwrap();
+                let writes = conn.writes.clone();
+                if !busy {
+                    conn.reply_after_write(1, &[msg::USERAUTH_SUCCESS]);
+                }
+                let req = case.sign_request(&mut core);
+                if busy {
+                    let conn = core.connection.as_mut().unwrap();
+                    conn.busy = true;
+                    conn.push_packet(&[msg::USERAUTH_SUCCESS]);
+                }
+                core.complete_signing(req, SignerReply::Signature(case.signature))
+                    .unwrap();
+                assert!(matches!(
+                    poll(&mut core),
+                    Err(LoginError::Auth(crate::auth::Error::UnexpectedMessage(
+                        msg::USERAUTH_SUCCESS
+                    )))
+                ));
+                assert_query_only(&core, &writes);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_refused_or_failed_signing_never_writes() {
+        for &case in CASES {
+            let mut bad = case.signature.to_vec();
+            *bad.last_mut().unwrap() ^= 1;
+            check_signer_failures(&bad, || {
+                let mut core = case.core();
+                let req = case.sign_request(&mut core);
+                (core, req)
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_failure_never_writes_signed_request() {
+        use crate::host::agent::{AgentError, UnixAgent};
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        for &case in CASES {
+            let mut core = case.core();
+            let req = case.sign_request(&mut core);
+            let writes = core.connection.as_ref().unwrap().writes.clone();
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(&[0, 0, 0, 1, 5]).unwrap(); // SSH_AGENT_FAILURE
+            let mut agent = UnixAgent::from_stream(client);
+            assert!(matches!(
+                agent.sign(&req, core.deadline),
+                Err(AgentError::AgentFailure)
+            ));
+            assert!(matches!(
+                core.complete_signing(req, SignerReply::Failed),
+                Err(LoginError::SignerFailed)
+            ));
+            assert_query_only(&core, &writes);
         }
     }
 }
@@ -629,6 +907,36 @@ fn confirmation_held_while_banner_and_rekey_arrive_uses_original_sid_and_one_sig
     assert!(conn.sent[1] == hex::<198>(SIGNED));
 }
 
+fn assert_query_only(core: &LoginCore<ScriptedDriver, ControlledClock>, writes: &Cell<usize>) {
+    assert!(core.connection.is_none());
+    assert!(core.pending_out.is_none());
+    assert_eq!(writes.get(), 1);
+}
+
+fn check_signer_failures(
+    bad_sig: &[u8],
+    signing: impl Fn() -> (LoginCore<ScriptedDriver, ControlledClock>, SigningRequest),
+) {
+    for (reply, check) in [
+        (
+            SignerReply::Declined,
+            (|e: &LoginError| matches!(e, LoginError::SignerDeclined)) as fn(&LoginError) -> bool,
+        ),
+        (SignerReply::Failed, |e| {
+            matches!(e, LoginError::SignerFailed)
+        }),
+        (SignerReply::Signature(bad_sig), |e| {
+            matches!(e, LoginError::Auth(crate::auth::Error::InvalidSignature))
+        }),
+    ] {
+        let (mut core, req) = signing();
+        let writes = core.connection.as_ref().unwrap().writes.clone();
+        let err = core.complete_signing(req, reply).unwrap_err();
+        assert!(check(&err), "unexpected signer error");
+        assert_query_only(&core, &writes);
+    }
+}
+
 #[test]
 fn cancellation_expiry_bad_signature_rejection_and_partial_success_are_distinct() {
     // 1. Cancellation + late valid signature completion cannot emit a packet.
@@ -680,18 +988,7 @@ fn cancellation_expiry_bad_signature_rejection_and_partial_success_are_distinct(
     // only the initial query (1 packet), never a signed payload.
     let mut bad_sig = signature_blob();
     bad_sig[82] ^= 1;
-    for (reply, check) in [
-        (
-            SignerReply::Declined,
-            (|e: &LoginError| matches!(e, LoginError::SignerDeclined)) as fn(&LoginError) -> bool,
-        ),
-        (SignerReply::Failed, |e| {
-            matches!(e, LoginError::SignerFailed)
-        }),
-        (SignerReply::Signature(&bad_sig), |e| {
-            matches!(e, LoginError::Auth(crate::auth::Error::InvalidSignature))
-        }),
-    ] {
+    check_signer_failures(&bad_sig, || {
         let clock = ControlledClock::new();
         let mut driver = ScriptedDriver::new(clock.clone(), None);
         driver.push_packet(&hex::<71>(PK_OK));
@@ -699,10 +996,8 @@ fn cancellation_expiry_bad_signature_rejection_and_partial_success_are_distinct(
         let Ok(CoreProgress::Sign(req)) = core.step(clock.now() + Duration::from_secs(1)) else {
             panic!("expected Sign");
         };
-        let err = core.complete_signing(req, reply).unwrap_err();
-        assert!(check(&err), "unexpected error: {err:?}");
-        assert!(core.connection.is_none());
-    }
+        (core, req)
+    });
 
     // 5. Rejected (`partial_success = false`) vs FurtherAuthentication (`true`).
     for partial in [false, true] {

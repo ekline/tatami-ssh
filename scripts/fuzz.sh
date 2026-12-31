@@ -134,7 +134,7 @@ cmd_lint() {
         echo "==> clippy fuzz/$ws"
         # Harness crates need the fuzzing cfg only when built by cargo-fuzz;
         # plain clippy on the manifest is enough for lint purposes.
-        (cd "fuzz/$ws" && cargo clippy --all-targets -- -D warnings)
+        (cd "fuzz/$ws" && cargo clippy --locked --all-targets -- -D warnings)
         echo "==> test fuzz/$ws (harness library unit tests)"
         # Oracle/model regressions; plain `cargo test`, no fuzzing cfg.
         (cd "fuzz/$ws" && cargo test --lib --locked)
@@ -161,7 +161,8 @@ cmd_replay() {
         echo "==> replay $t ($(find "$seeds" -type f | wc -l | tr -d ' ') seeds)"
         # shellcheck disable=SC2046
         run_cargo_fuzz run $(fuzz_dir_args "$ws") "$t" "$seeds" -- \
-            -runs=0 -timeout="$FUZZ_TIMEOUT_SECS" -rss_limit_mb="$FUZZ_RSS_LIMIT_MB"
+            -runs=0 -timeout="$FUZZ_TIMEOUT_SECS" -rss_limit_mb="$FUZZ_RSS_LIMIT_MB" \
+            -max_len="$(target_max_len "$t")"
     done
 }
 
@@ -180,7 +181,8 @@ target_max_len() {
     case "$1" in
         tcp_initial_packets|tcp_probe|tcp_observer|observation_records) echo 524288 ;;
         wire_messages|input_buffer|channel_opening|json_values) echo 65536 ;;
-        key_blobs) echo 8192 ;;  # selector + 4757-byte draft signature and malformed tails
+        key_blobs|spki_conversion|tcp_negotiation|tcp_handshake) echo 16384 ;;  # full composite key + signature and framing
+        known_hosts) echo 20480 ;;  # past the 16 KiB line cap
         openssh_private_key) echo 20480 ;;  # past the 16 KiB key-file cap
         *) echo 4096 ;;
     esac

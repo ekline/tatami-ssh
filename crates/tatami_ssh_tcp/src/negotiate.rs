@@ -13,7 +13,7 @@
 //!   also lists. Both supported key exchanges require a signature-capable
 //!   host key, which every scheme the client offers provides.
 //!   The client offers a [`HostKeyAlgorithms`] list: by default (see
-//!   `HandshakeConfig::host_key_algorithms`) every scheme it can verify, in
+//!   `HandshakeConfig::host_key_algorithms`) verifiable schemes from
 //!   [`SignatureScheme::PREFERENCE`] order — `ssh-ed25519`,
 //!   `ecdsa-sha2-nistp256`, `rsa-sha2-512`, `rsa-sha2-256` — or exactly the
 //!   configured list, so a caller (or test) can force one scheme. The
@@ -129,8 +129,8 @@ impl HostKeyAlgorithms {
         Ok(out)
     }
 
-    /// Every scheme for which `can_verify` holds, in
-    /// [`SignatureScheme::PREFERENCE`] order; `None` if there is none.
+    /// Filter [`SignatureScheme::PREFERENCE`] by `can_verify`; `None` if empty.
+    /// Opt-in schemes outside the default preference require [`Self::new`].
     pub fn preferred(can_verify: impl Fn(SignatureScheme) -> bool) -> Option<Self> {
         Self::from_schemes(
             SignatureScheme::PREFERENCE
@@ -733,14 +733,32 @@ mod tests {
     #[test]
     fn host_key_algorithm_capacity_and_order() {
         use SignatureScheme::*;
-        let order = [RsaSha2_256, RsaSha2_512, EcdsaP256Sha256, Ed25519];
+        let mut order = SignatureScheme::ALL.to_vec();
+        order.reverse();
         assert_eq!(order.len(), HOST_KEY_CAPACITY);
-        assert_eq!(HostKeyAlgorithms::new(&order).unwrap().as_slice(), order);
+        let algorithms = HostKeyAlgorithms::new(&order).unwrap();
+        assert_eq!(algorithms.as_slice(), order);
+        let bytes = ClientProposal {
+            cookie: [0; 16],
+            kex_policy: KexPolicy::PreferHybrid,
+            advertise_ext_info: true,
+            offer_strict_kex: true,
+            host_key_algorithms: algorithms,
+        }
+        .encode()
+        .unwrap();
+        assert!(
+            KexInit::decode(&bytes)
+                .unwrap()
+                .server_host_key_algorithms
+                .iter()
+                .eq(order.iter().map(|s| s.name()))
+        );
         assert_eq!(
             HostKeyAlgorithms::preferred(|_| true).unwrap().as_slice(),
             [Ed25519, EcdsaP256Sha256, RsaSha2_512, RsaSha2_256]
         );
-        let mut over = order.to_vec();
+        let mut over = order;
         over.push(RsaSha2_512);
         assert_eq!(
             HostKeyAlgorithms::new(&over),
@@ -808,6 +826,8 @@ mod tests {
             ("ecdsa-sha2-nistp256", true),
             ("rsa-sha2-512", true),
             ("rsa-sha2-256", true),
+            ("ssh-mldsa44-ed25519", true),
+            ("ssh-mldsa87-p384", true),
             ("ssh-rsa", false),
             ("ssh-dss", false),
             ("ecdsa-sha2-nistp384", false),

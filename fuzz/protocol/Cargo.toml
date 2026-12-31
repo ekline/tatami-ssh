@@ -11,6 +11,11 @@ cargo-fuzz = true
 # Isolated workspace: not a member of the production workspace.
 [workspace]
 
+[features]
+default = ["composite-44", "composite-87"]
+composite-44 = ["tatami_ssh_keys/composite-44"]
+composite-87 = ["tatami_ssh_keys/composite-87"]
+
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }

@@ -26,6 +26,9 @@ rsa = ["fingerprint"]
 # ECDSA P-256 host keys (RFC 5656), same division of labour as `rsa`. With
 # `openssh-key`, enables ssh-key's ECDSA key parsing (sec1).
 ecdsa-p256 = ["fingerprint", "ssh-key?/ecdsa"]
+# Draft composite host keys: portable structural checks, host-provided verification.
+composite-44 = ["fingerprint"]
+composite-87 = ["fingerprint"]
 # Read-only OpenSSH known_hosts parsing, matching and trust decisions
 # (portable). Plaintext host patterns only: a hashed `|1|salt|hash` entry is
 # an explicit unsupported-format error unless `openssh-hashed-hosts` is on.

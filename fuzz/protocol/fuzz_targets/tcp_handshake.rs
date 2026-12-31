@@ -4,7 +4,9 @@
 //!
 //! # Server side (all harness, providers called directly)
 //!
-//! The server has an X25519 key pair and an Ed25519 host key from fuzz bytes.
+//! The server normally uses Ed25519. Prefix cd 44 or cd 87 selects an
+//! explicit composite offer and transcript-bound mock proof for valid and
+//! bit-flipped replies, including the subsequent live rekey.
 //! For RFC 10042 it encapsulates to the client's ML-KEM-768 key with `fips203`
 //! and encodes `K` as `string(SHA256(K_PQ || K_CL))`; for RFC 8731 it encodes
 //! `K_CL` as an `mpint`. The harness hashes the transcript itself, signs `H`, builds
@@ -91,7 +93,12 @@ use tatami_ssh_fuzz_protocol::kex_support::crypto::{
 };
 use tatami_ssh_fuzz_protocol::kex_support::lists::{CLASSICAL, HYBRID, Lists, gen_lists};
 use tatami_ssh_fuzz_protocol::kex_support::negotiate_ref;
+use tatami_ssh_fuzz_protocol::keys_support::{
+    composite_info, composite_key, composite_signature,
+    mock::{RecordingProvider, Request, Verdict},
+};
 use tatami_ssh_fuzz_protocol::tcp_support::{ChunkMode, Cursor};
+use tatami_ssh_keys::composite::Composite;
 use tatami_ssh_keys::error::{BlobError, KeyError};
 use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
 use tatami_ssh_keys::trust::{
@@ -104,6 +111,7 @@ use tatami_ssh_tcp::handshake::{
     ServiceStep, ServiceTransport, SkippedMessage, Step,
 };
 use tatami_ssh_tcp::ident::IdentError;
+use tatami_ssh_tcp::negotiate::HostKeyAlgorithms;
 use tatami_ssh_tcp::negotiate::{KexPolicy, Negotiated, StrictKex};
 use tatami_ssh_tcp::packet::PacketError;
 use tatami_ssh_tcp::transcript::KexError;
@@ -311,6 +319,7 @@ enum Prot {
 
 #[derive(Clone, Debug)]
 struct Scenario {
+    composite: Option<Composite>,
     rng_seed: u64,
     server_secret: [u8; 32],
     host_seed: [u8; 32],
@@ -345,12 +354,25 @@ struct Scenario {
 
 impl Scenario {
     fn client_proposal(&self, cookie: [u8; 16]) -> Lists {
-        Lists::tatami_client(
+        Lists::tatami_client_with_host_keys(
             cookie,
             self.kex_policy,
             self.advertise_ext_info,
             self.offer_strict_kex,
+            &[self.host_name()],
         )
+    }
+
+    fn host_name(&self) -> &'static [u8] {
+        self.composite
+            .map_or(b"ssh-ed25519", |c| composite_info(c).0)
+    }
+
+    fn host_blob(&self, pk: &[u8; 32]) -> Vec<u8> {
+        match self.composite {
+            Some(c) => composite_key(c, self.host_seed[0]),
+            None => ed25519_key_blob(pk),
+        }
     }
 }
 
@@ -465,6 +487,11 @@ fn gen_prot(cur: &mut Cursor<'_>) -> Prot {
 }
 
 fn gen_scenario(data: &[u8]) -> Scenario {
+    let (composite, data) = match data {
+        [0xcd, 0x44, rest @ ..] => (Some(Composite::MlDsa44Ed25519), rest),
+        [0xcd, 0x87, rest @ ..] => (Some(Composite::MlDsa87P384), rest),
+        _ => (None, data),
+    };
     let mut cur = Cursor::new(data);
     let rng_seed = u64::from_le_bytes(cur.take_filled(8, 1).try_into().expect("8"));
     let server_secret: [u8; 32] = cur.take_filled(32, 2).try_into().expect("32");
@@ -577,7 +604,12 @@ fn gen_scenario(data: &[u8]) -> Scenario {
         _ => KexPolicy::RequireHybrid,
     };
     let encaps_seed = cur.take_filled(32, 4).try_into().expect("32");
+    let composite = composite.filter(|_| matches!(reply, Reply::Valid | Reply::WrongSig(_)));
+    if let Some(c) = composite {
+        server.host_key = vec![composite_info(c).0.to_vec()];
+    }
     Scenario {
+        composite,
         rng_seed,
         server_secret,
         host_seed,
@@ -1457,7 +1489,7 @@ impl Driver<'_> {
                     self.trust_asked = true;
                     assert_eq!(self.hs.phase(), Phase::TrustDecision);
                     assert_eq!(id.blob, self.k_s, "the identity is the presented K_S");
-                    assert_eq!(id.algorithm, "ssh-ed25519");
+                    assert_eq!(id.algorithm.as_bytes(), self.sc.host_name());
                     let digest: [u8; 32] = Sha256::digest(&self.k_s).into();
                     assert_eq!(id.sha256, Sha256Fingerprint::from_bytes(digest));
                     let identity = id.as_identity();
@@ -1575,6 +1607,9 @@ fn run(sc: &Scenario, hybrid: bool) -> Run {
 
 fn drive(sc: &Scenario, hybrid: bool, live: Option<u8>) -> Option<Run> {
     let config = HandshakeConfig {
+        host_key_algorithms: sc
+            .composite
+            .map(|c| HostKeyAlgorithms::new(&[c.scheme()]).unwrap()),
         software_version: String::from(SOFTWARE),
         kex_policy: sc.kex_policy,
         advertise_ext_info: sc.advertise_ext_info,
@@ -1587,7 +1622,16 @@ fn drive(sc: &Scenario, hybrid: bool, live: Option<u8>) -> Option<Run> {
         ..HandshakeConfig::default()
     };
     let mut rng = HarnessRng::new(sc.rng_seed);
-    let mut hs = ClientHandshake::new(config.clone(), &mut rng).expect("valid config and entropy");
+    let provider = sc
+        .composite
+        .map(|c| RecordingProvider::new(&[c.scheme()], Verdict::MockSignature));
+    let mut hs = match &provider {
+        Some(p) => {
+            ClientHandshake::with_signature_provider(config.clone(), &mut rng, Box::new(p.clone()))
+        }
+        None => ClientHandshake::new(config.clone(), &mut rng),
+    }
+    .expect("valid config and entropy");
     assert_eq!(hs.phase(), Phase::ServerIdentification);
     // A trust decision outside the trust phase is ignored.
     hs.provide_trust(TrustDecision::Untrusted {
@@ -1606,7 +1650,7 @@ fn drive(sc: &Scenario, hybrid: bool, live: Option<u8>) -> Option<Run> {
 
     let host = SigningKey::from_bytes(&sc.host_seed);
     let host_pk: [u8; 32] = host.verifying_key().to_bytes();
-    let k_s = ed25519_key_blob(&host_pk);
+    let k_s = sc.host_blob(&host_pk);
     let mut d = Driver {
         hs,
         sc,
@@ -1711,6 +1755,13 @@ fn drive(sc: &Scenario, hybrid: bool, live: Option<u8>) -> Option<Run> {
         });
         let sig: [u8; 64] = host.sign(&h).to_bytes();
         let sig_blob: Vec<u8> = match sc.reply {
+            _ if let Some(c) = sc.composite => {
+                let mut proof = composite_signature(c, &k_s, &h);
+                if let Reply::WrongSig(flip) = sc.reply {
+                    proof[8 + sc.host_name().len() + usize::from(flip)] ^= 1;
+                }
+                proof
+            }
             Reply::WrongSig(flip) => {
                 let mut s = sig;
                 s[usize::from(flip) % 64] ^= 1 << (flip % 8);
@@ -1761,6 +1812,25 @@ fn drive(sc: &Scenario, hybrid: bool, live: Option<u8>) -> Option<Run> {
             wire.extend(frame(&[21]));
         }
         d.feed(&wire);
+
+        if let (Some(c), Some(p)) = (sc.composite, &provider) {
+            let calls = p.calls();
+            assert_eq!(
+                calls.len(),
+                usize::from(d.hs.report().signature_valid.is_some())
+            );
+            if let Some(call) = calls.first() {
+                assert_eq!(call.message, h);
+                assert_eq!(
+                    call.request,
+                    Request::Composite {
+                        scheme: c,
+                        key: k_s.clone(),
+                        signature: sig_blob
+                    }
+                );
+            }
+        }
 
         // Phase 3: protected messages under the harness's derived keys.
         if d.outcome.is_none() && d.hs.phase() == Phase::Service {
@@ -2090,12 +2160,19 @@ impl LivePeer {
         ));
         assert_eq!(
             *i_c,
-            Lists::tatami_client(cookie, sc.kex_policy, false, false).payload()
+            Lists::tatami_client_with_host_keys(
+                cookie,
+                sc.kex_policy,
+                false,
+                false,
+                &[sc.host_name()]
+            )
+            .payload()
         );
         let q_c = client_share(init, hybrid);
         let (q_s, encoded_k) = server_agreement(&next, q_c);
         let host = SigningKey::from_bytes(&sc.host_seed);
-        let k_s = ed25519_key_blob(&host.verifying_key().to_bytes());
+        let k_s = sc.host_blob(&host.verifying_key().to_bytes());
         let h = crypto::exchange_hash(&HashInputs {
             v_c: format!("SSH-2.0-{SOFTWARE}").as_bytes(),
             v_s: &ident_line(sc).0,
@@ -2107,14 +2184,17 @@ impl LivePeer {
             encoded_k: &encoded_k,
         });
         assert_ne!(h, first);
-        let mut sig = host.sign(&h).to_bytes();
+        let mut sig = match sc.composite {
+            Some(c) => composite_signature(c, &k_s, &h),
+            None => ed25519_sig_blob(&host.sign(&h).to_bytes()),
+        };
         if fault == 1 {
-            sig[0] ^= 1;
+            sig[8 + sc.host_name().len()] ^= 1;
         }
         let mut reply = vec![31];
         reply.extend(string(&k_s));
         reply.extend(string(&q_s));
-        reply.extend(string(&ed25519_sig_blob(&sig)));
+        reply.extend(string(&sig));
         let wire = self.sealer.seal(&reply);
         if fault == 1 {
             assert_eq!(
@@ -2267,8 +2347,15 @@ fn check_report(r: &HandshakeReport, m: &Model, sc: &Scenario, run: &Run) {
     match &r.host_key {
         Some(hk) => {
             assert!(m.host_key_seen);
-            assert_eq!(hk.algorithm, "ssh-ed25519");
-            assert_eq!(hk.blob_len, 51);
+            assert_eq!(hk.algorithm.as_bytes(), sc.host_name());
+            assert_eq!(
+                hk.blob_len,
+                match sc.composite {
+                    None => 51,
+                    Some(Composite::MlDsa44Ed25519) => 1371,
+                    Some(Composite::MlDsa87P384) => 2717,
+                }
+            );
             let digest: [u8; 32] = Sha256::digest(&run.k_s).into();
             assert_eq!(
                 hk.fingerprint,
@@ -2433,6 +2520,24 @@ fn check_entropy_failure(sc: &Scenario) {
 
 fuzz_target!(|data: &[u8]| {
     let sc = gen_scenario(data);
+    if let Some(c) = sc.composite {
+        let scheme = c.scheme();
+        let config = HandshakeConfig {
+            host_key_algorithms: Some(HostKeyAlgorithms::new(&[scheme]).unwrap()),
+            ..HandshakeConfig::default()
+        };
+        let mut empty = HarnessRng::failing_after(sc.rng_seed, 0);
+        assert!(
+            matches!(ClientHandshake::new(config.clone(), &mut empty), Err(HandshakeInitError::HostKeyAlgorithm(s)) if s == scheme)
+        );
+        if !composite_info(c).1 {
+            let p = RecordingProvider::all(Verdict::Accept);
+            assert!(
+                matches!(ClientHandshake::with_signature_provider(config, &mut empty, Box::new(p)), Err(HandshakeInitError::HostKeyAlgorithm(s)) if s == scheme)
+            );
+            return;
+        }
+    }
     if sc.entropy_fail {
         check_entropy_failure(&sc);
         return;

@@ -13,6 +13,7 @@
 //! type's Cargo feature) plus, for everything but Ed25519, a
 //! [`crate::provider::SignatureProvider`] supplied by the host.
 
+use crate::composite::Composite;
 use core::fmt;
 
 use tatami_ssh_wire::algorithms;
@@ -27,6 +28,10 @@ pub enum KeyType {
     Rsa,
     /// `ecdsa-sha2-nistp256` (RFC 5656 §3.1). Feature `ecdsa-p256`.
     EcdsaP256,
+    /// `ssh-mldsa44-ed25519`. Feature `composite-44`.
+    MlDsa44Ed25519,
+    /// `ssh-mldsa87-p384`. Feature `composite-87`.
+    MlDsa87P384,
 }
 
 impl KeyType {
@@ -37,14 +42,18 @@ impl KeyType {
             KeyType::Ed25519 => algorithms::SSH_ED25519,
             KeyType::Rsa => algorithms::SSH_RSA,
             KeyType::EcdsaP256 => algorithms::ECDSA_SHA2_NISTP256,
+            Self::MlDsa44Ed25519 => Composite::MlDsa44Ed25519.name(),
+            Self::MlDsa87P384 => Composite::MlDsa87P384.name(),
         }
     }
 
     /// The key type named `name`, whether or not it is enabled.
     #[must_use]
     pub fn from_name(name: &[u8]) -> Option<Self> {
-        [KeyType::Ed25519, KeyType::Rsa, KeyType::EcdsaP256]
-            .into_iter()
+        SignatureScheme::ALL
+            .iter()
+            .copied()
+            .map(SignatureScheme::key_type)
             .find(|k| k.name() == name)
     }
 
@@ -56,17 +65,20 @@ impl KeyType {
             KeyType::Ed25519 => cfg!(feature = "ed25519"),
             KeyType::Rsa => cfg!(feature = "rsa"),
             KeyType::EcdsaP256 => cfg!(feature = "ecdsa-p256"),
+            Self::MlDsa44Ed25519 => cfg!(feature = "composite-44"),
+            Self::MlDsa87P384 => cfg!(feature = "composite-87"),
         }
     }
 
     /// SSHFP algorithm number (RFC 4255 §3.1.1, RFC 6594 §5.1, RFC 7479
-    /// §3.1).
+    /// §3.1). Composite keys have no assigned number.
     #[must_use]
-    pub const fn sshfp_algorithm(self) -> u8 {
+    pub const fn sshfp_algorithm(self) -> Option<u8> {
         match self {
-            KeyType::Rsa => 1,
-            KeyType::EcdsaP256 => 3,
-            KeyType::Ed25519 => 4,
+            KeyType::Rsa => Some(1),
+            KeyType::EcdsaP256 => Some(3),
+            KeyType::Ed25519 => Some(4),
+            Self::MlDsa44Ed25519 | Self::MlDsa87P384 => None,
         }
     }
 }
@@ -89,6 +101,10 @@ pub enum SignatureScheme {
     RsaSha2_512,
     /// `rsa-sha2-256`: RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8332 §3).
     RsaSha2_256,
+    /// `ssh-mldsa44-ed25519`.
+    MlDsa44Ed25519,
+    /// `ssh-mldsa87-p384`.
+    MlDsa87P384,
 }
 
 impl SignatureScheme {
@@ -98,6 +114,8 @@ impl SignatureScheme {
         Self::EcdsaP256Sha256,
         Self::RsaSha2_512,
         Self::RsaSha2_256,
+        Self::MlDsa44Ed25519,
+        Self::MlDsa87P384,
     ];
 
     /// Tatami's default client preference order: Ed25519 first,
@@ -118,6 +136,7 @@ impl SignatureScheme {
             SignatureScheme::EcdsaP256Sha256 => algorithms::ECDSA_SHA2_NISTP256,
             SignatureScheme::RsaSha2_512 => algorithms::RSA_SHA2_512,
             SignatureScheme::RsaSha2_256 => algorithms::RSA_SHA2_256,
+            Self::MlDsa44Ed25519 | Self::MlDsa87P384 => self.key_type().name(),
         }
     }
 
@@ -135,6 +154,18 @@ impl SignatureScheme {
             SignatureScheme::Ed25519 => KeyType::Ed25519,
             SignatureScheme::EcdsaP256Sha256 => KeyType::EcdsaP256,
             SignatureScheme::RsaSha2_512 | SignatureScheme::RsaSha2_256 => KeyType::Rsa,
+            Self::MlDsa44Ed25519 => KeyType::MlDsa44Ed25519,
+            Self::MlDsa87P384 => KeyType::MlDsa87P384,
+        }
+    }
+
+    /// Composite format for this scheme, independent of feature selection.
+    #[must_use]
+    pub const fn composite(self) -> Option<Composite> {
+        match self {
+            Self::MlDsa44Ed25519 => Some(Composite::MlDsa44Ed25519),
+            Self::MlDsa87P384 => Some(Composite::MlDsa87P384),
+            Self::Ed25519 | Self::EcdsaP256Sha256 | Self::RsaSha2_512 | Self::RsaSha2_256 => None,
         }
     }
 
@@ -175,7 +206,11 @@ mod tests {
             assert_eq!(SignatureScheme::from_name(s.name()), Some(s));
             assert_eq!(s.to_string().as_bytes(), s.name());
         }
-        for k in [KeyType::Ed25519, KeyType::Rsa, KeyType::EcdsaP256] {
+        for k in SignatureScheme::ALL
+            .iter()
+            .copied()
+            .map(SignatureScheme::key_type)
+        {
             assert_eq!(KeyType::from_name(k.name()), Some(k));
         }
         // `ssh-rsa` is a key type, never a signature scheme.
@@ -207,8 +242,13 @@ mod tests {
         assert_eq!(SignatureScheme::RsaSha2_512.key_type(), KeyType::Rsa);
         assert!(!SignatureScheme::Ed25519.needs_provider());
         assert!(SignatureScheme::RsaSha2_512.needs_provider());
-        assert_eq!(KeyType::Rsa.sshfp_algorithm(), 1);
-        assert_eq!(KeyType::EcdsaP256.sshfp_algorithm(), 3);
-        assert_eq!(KeyType::Ed25519.sshfp_algorithm(), 4);
+        assert_eq!(KeyType::Rsa.sshfp_algorithm(), Some(1));
+        assert_eq!(KeyType::EcdsaP256.sshfp_algorithm(), Some(3));
+        assert_eq!(KeyType::Ed25519.sshfp_algorithm(), Some(4));
+        assert!(
+            SignatureScheme::PREFERENCE
+                .iter()
+                .all(|s| s.composite().is_none())
+        );
     }
 }

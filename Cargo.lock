@@ -286,6 +286,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fips204"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "686fa7143ab7926c3e84a2bbe09714e91c21712da1ad03797faf7d5c6ce5e16f"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
+ "zeroize",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -840,7 +851,10 @@ name = "tatami_ssh"
 version = "0.1.0"
 dependencies = [
  "base64ct",
+ "ed25519-dalek",
+ "fips204",
  "ring",
+ "sha2 0.10.9",
  "tatami_ssh_auth",
  "tatami_ssh_connection",
  "tatami_ssh_keys",

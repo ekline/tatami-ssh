@@ -1,4 +1,4 @@
-//! The narrow hook through which a host supplies RSA and ECDSA P-256
+//! The narrow hook through which a host supplies RSA, ECDSA P-256 and composite
 //! signature verification.
 //!
 //! This crate stays `no_std` and links no C or assembly, so it does not
@@ -7,9 +7,9 @@
 //! `mpint` rules, the RSA key-size and exponent policy, binding to the
 //! negotiated scheme, and conversion to the fixed encodings a provider
 //! expects. The host then answers one question per signature through
-//! [`SignatureProvider::verify`]. Tatami's host adapter implements it with
-//! `ring` (the provider rustls already uses); a bare-metal build can supply
-//! its own or offer Ed25519 only.
+//! [`SignatureProvider::verify`]. Tatami's hosted adapter uses `ring` for
+//! RSA and NIST curves and `fips204` with strict dalek or `ring` for
+//! composites. A bare-metal build can supply its own or offer Ed25519 only.
 //!
 //! Requests are fully validated before they reach a provider:
 //!
@@ -24,8 +24,18 @@
 //!   each left-padded to 32 bytes from strict non-zero SSH `mpint`s. Whether
 //!   the point is on the curve and `r`, `s` are below the group order is the
 //!   provider's to decide.
+//! - [`ProviderRequest::Composite`]: both complete SSH blobs are structurally
+//!   validated. The provider must verify both components per the draft; a
+//!   single valid component is never sufficient.
 
 use crate::algorithm::SignatureScheme;
+use crate::composite::Composite;
+
+impl core::fmt::Debug for ProviderRequest<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ProviderRequest(..)")
+    }
+}
 
 /// Hash used under RSASSA-PKCS1-v1_5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +49,7 @@ pub enum RsaHash {
 /// A signature check, in the provider-neutral form described in the module
 /// documentation. The message is passed separately and is hashed by the
 /// provider.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProviderRequest<'a> {
     /// RSASSA-PKCS1-v1_5 (RFC 8017 §8.2.2) — not RSA-PSS.
     RsaPkcs1v15 {
@@ -59,6 +69,15 @@ pub enum ProviderRequest<'a> {
         /// `r || s`, 32 bytes each, big-endian.
         signature: &'a [u8; 64],
     },
+    /// Draft composite signature over the supplied message.
+    Composite {
+        /// Negotiated composite format.
+        scheme: Composite,
+        /// Complete SSH public-key blob, including its algorithm string.
+        key: &'a [u8],
+        /// Complete SSH signature blob, including its algorithm string.
+        signature: &'a [u8],
+    },
 }
 
 /// The provider refused the signature (or could not evaluate it). Carries
@@ -66,7 +85,7 @@ pub enum ProviderRequest<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderRejected;
 
-/// Host-supplied RSA / ECDSA P-256 signature verification.
+/// Host-supplied RSA, ECDSA P-256 and composite signature verification.
 ///
 /// Implementations must be pure verification: no key generation, signing,
 /// decryption or I/O.

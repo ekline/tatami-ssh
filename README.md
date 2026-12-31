@@ -120,7 +120,9 @@ With `kex`, Rust applications can drive one Ed25519 `publickey` attempt via
 automatic rekeying, the second RFC 8308 §2.4 `EXT_INFO` opportunity, and one
 live Ed25519 `publickey` login returning a live `AuthenticatedTcpClient`; on
 Unix, `tatami_ssh::host::agent` pairs with it to sign through an existing SSH
-agent without reading the user's private key. The
+agent without reading the user's private key. With `composite-44` or
+`composite-87`, callers can explicitly select a [composite host key and/or
+user identity](docs/agent-and-key-policy.md#9d--post-quantum-signatures). The
 [scripted exchange](crates/tatami_ssh/tests/publickey.rs) tests the portable
 engine and Unix agent codec, while the
 [OpenSSH agent login test](crates/tatami_ssh/tests/openssh_agent_login.rs)
@@ -130,7 +132,7 @@ remains diagnostic-only and still stops at service acceptance. See the
 [architecture guide](docs/architecture.md#embedding-tatami) for the public call
 sequence and library boundaries.
 
-Not implemented: CLI login flags, RSA/ECDSA/composite user authentication, a TCP SSH server handshake,
+Not implemented: CLI login flags, standalone RSA/ECDSA user authentication, a TCP SSH server handshake,
 writing or enrolling `known_hosts` (or reading `~/.ssh` implicitly),
 `@cert-authority` and host certificates, encrypted host keys, any SSH cipher
 other than `aes128-gcm@openssh.com`, live channels and data flow (only the
@@ -485,6 +487,12 @@ TATAMI_REQUIRE_OPENSSH_HYBRID=1 cargo test --locked -p tatami_ssh_tcp \
 TATAMI_REQUIRE_OPENSSH_HYBRID=1 make test-login
 ```
 
+**[Round 9D.2](docs/tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability):**
+The optional `tatami_ssh` features `composite-44` and `composite-87` passed
+host-only, user-only and combined TCP logins with a stock OpenSSH 10.7p2
+agent and server. Both combined logins rekeyed with mandatory hybrid KEX.
+These features do not change default offers or enable CLI login.
+
 **[Round 9D.0](docs/agent-and-key-policy.md#9d--post-quantum-signatures):**
 The TCP library completed a stock-agent login against OpenSSH 10.6p1 with
 mandatory `mlkem768x25519-sha256` and classical Ed25519 host and user
@@ -547,7 +555,7 @@ Ordinary `cargo test` never depends on nightly, cargo-fuzz or the corpora.
    and windows, stdout/stderr, `EOF`/`CLOSE` and exit status against OpenSSH,
    then over QUIC.
    [Round 9D](docs/agent-and-key-policy.md#9d--post-quantum-signatures)
-   will test `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` for user and host
+   tested `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` for user and host
    authentication with [mandatory hybrid key exchange](docs/tatami-ssh-pqc-roadmap.md).
 5. **[Git server and SSHFS interoperability](docs/architecture.md#git-server-and-sshfs-interoperability):**
    test clone, fetch and push via non-PTY `exec`, and real SSHFS mounts via

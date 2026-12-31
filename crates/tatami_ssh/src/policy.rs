@@ -2,7 +2,7 @@
 //! Evaluate each role separately, including each completed rekey. The caller
 //! supplies classifications and capability evidence; neither replaces trust.
 
-use crate::keys::{SignatureScheme, composite::Composite};
+use crate::keys::SignatureScheme;
 use crate::tcp::negotiate::KexMethod;
 
 /// An exact role and algorithm. No implicit component or cross-role grants.
@@ -14,10 +14,6 @@ pub enum Selection {
     Host(SignatureScheme),
     /// User signature.
     User(SignatureScheme),
-    /// Offline host candidate only.
-    DraftHost(Composite),
-    /// Offline user candidate only.
-    DraftUser(Composite),
 }
 
 /// Permission class, independent of the caller's ordered list of offers.
@@ -106,8 +102,8 @@ impl Constraints {
                 Kex(KexMethod::Curve25519 | KexMethod::MlKem768X25519)
                     | Host(SignatureScheme::Ed25519 | SignatureScheme::EcdsaP256Sha256)
                     | User(SignatureScheme::Ed25519 | SignatureScheme::EcdsaP256Sha256)
-                    | DraftHost(Composite::MlDsa44Ed25519)
-                    | DraftUser(Composite::MlDsa44Ed25519)
+                    | Host(SignatureScheme::MlDsa44Ed25519)
+                    | User(SignatureScheme::MlDsa44Ed25519)
             )
         {
             return Err(Denial::Prohibited);
@@ -120,7 +116,7 @@ impl Constraints {
 
     /// Assess an offer or completed selection. Pass `None` for unrecognized
     /// input. `available` includes external provider/signer evidence; it
-    /// cannot activate a disabled key type or an offline-only scheme.
+    /// cannot activate a disabled key type.
     pub fn assess(
         self,
         candidate: Option<Grant<'_>>,
@@ -134,7 +130,7 @@ impl Constraints {
         let implemented = match candidate.selection {
             Selection::Kex(_) | Selection::User(SignatureScheme::Ed25519) => true,
             Selection::Host(s) => s.is_enabled(),
-            Selection::User(_) | Selection::DraftHost(_) | Selection::DraftUser(_) => false,
+            Selection::User(s) => s.composite().is_some() && s.is_enabled(),
         };
         if !available || !implemented {
             return Err(Denial::Unavailable);
@@ -255,12 +251,36 @@ mod tests {
             exclude_small_components: true,
             ..p
         };
-        let grant = at(DraftHost(Composite::MlDsa44Ed25519));
+        let grant = at(Host(SignatureScheme::MlDsa44Ed25519));
         assert_eq!(p.permission(grant, Class::ExplicitOnly, &[grant]), Ok(()));
-        assert_eq!(
-            p.assess(Some(grant), Class::ExplicitOnly, &[grant], true, false),
-            Err(Denial::Unavailable)
-        );
+        for scheme in [
+            SignatureScheme::MlDsa44Ed25519,
+            SignatureScheme::MlDsa87P384,
+        ] {
+            for candidate in [at(Host(scheme)), at(User(scheme))] {
+                let assess = |available| {
+                    p.assess(
+                        Some(candidate),
+                        Class::ExplicitOnly,
+                        &[candidate],
+                        available,
+                        false,
+                    )
+                };
+                assert_eq!(assess(false), Err(Denial::Unavailable));
+                assert_eq!(
+                    assess(true),
+                    scheme
+                        .is_enabled()
+                        .then_some(None)
+                        .ok_or(Denial::Unavailable)
+                );
+            }
+            assert_eq!(
+                p.permission(at(User(scheme)), Class::ExplicitOnly, &[at(Host(scheme))]),
+                Err(Denial::GrantRequired)
+            );
+        }
         assert_eq!(
             p.permission(at(Host(Ed25519)), Class::ExplicitOnly, &[grant]),
             Err(Denial::GrantRequired)
@@ -275,7 +295,7 @@ mod tests {
         );
         assert!(
             strict
-                .permission(at(DraftUser(Composite::MlDsa87P384)), Class::Allowed, &[])
+                .permission(at(User(SignatureScheme::MlDsa87P384)), Class::Allowed, &[])
                 .is_ok()
         );
         for method in [MlKem768X25519, Curve25519] {

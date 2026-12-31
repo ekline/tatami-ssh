@@ -1,6 +1,8 @@
 use crate::wire::{Reader, msg};
 use crate::*;
 
+mod composite;
+
 // RFC 8032 §7.1 TEST 1 public key, echoed in a public-key acknowledgement.
 const OK: &[u8; 71] = b"\x3c\0\0\0\x0bssh-ed25519\0\0\0\x33\0\0\0\x0bssh-ed25519\0\0\0\x20\
     \xd7\x5a\x98\x01\x82\xb1\x0a\xb7\xd5\x4b\xfe\xd3\xc9\x64\x07\x3a\

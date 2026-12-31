@@ -64,6 +64,15 @@ ecdsa-p256 = [
     "tatami_ssh_keys/ecdsa-p256",
     "tatami_ssh_quic?/ecdsa-p256",
 ]
+# Hosted draft-04 verification only. Keep ML-DSA levels independently selectable.
+composite-44 = [
+    "std", "kex", "tatami_ssh_keys/composite-44",
+    "dep:fips204", "fips204/ml-dsa-44", "dep:sha2", "dep:ed25519-dalek",
+]
+composite-87 = [
+    "std", "kex", "tatami_ssh_keys/composite-87",
+    "dep:fips204", "fips204/ml-dsa-87", "dep:sha2", "dep:ring",
+]
 # Legacy OpenSSH hashed host names (`|1|salt|hash`, HMAC-SHA1) in
 # `--known-hosts` files. Off by default and deliberately not part of `kex` or
 # `quic-diag`: without it a hashed entry is an explicit
@@ -77,8 +86,10 @@ tatami_ssh_auth = { workspace = true }
 tatami_ssh_connection = { workspace = true }
 tatami_ssh_tcp = { workspace = true, optional = true }
 tatami_ssh_quic = { workspace = true, optional = true }
-# Host adapter only (features `rsa` / `ecdsa-p256`): RSA PKCS#1 v1.5 and
-# ECDSA P-256 signature *verification* for the TCP handshake. The same
+fips204 = { version = "=0.5.2", default-features = false, optional = true }
+sha2 = { version = "0.10.9", default-features = false, optional = true }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["zeroize"], optional = true }
+# Host adapter only: RSA PKCS#1 v1.5, ECDSA P-256 and composite P-384. The same
 # version rustls already uses; no signing or key generation happens here.
 ring = { version = "0.17.14", default-features = false, features = ["alloc"], optional = true }
 

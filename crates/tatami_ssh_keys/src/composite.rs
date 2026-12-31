@@ -1,8 +1,9 @@
-//! Offline draft-ietf-sshm-composite-sigs-04 formats. Recognition here does
-//! not enable a live signature scheme, SSHFP mapping, or trust decision.
+//! Draft-ietf-sshm-composite-sigs-04 structural parsers. Available even
+//! without the corresponding host-key features; parsing is not verification.
 
 use tatami_ssh_wire::Reader;
 
+use crate::SignatureScheme;
 use crate::blob::{
     ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, PublicKeyBlob, SignatureBlob, field, finish,
     positive_mpint,
@@ -57,7 +58,7 @@ impl core::fmt::Debug for CompositeSignature<'_> {
     }
 }
 
-/// A draft composite, distinct from either component and all live schemes.
+/// A draft composite, distinct from either component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Composite {
     /// ML-DSA-44 and Ed25519.
@@ -67,6 +68,14 @@ pub enum Composite {
 }
 
 impl Composite {
+    /// Negotiated signature scheme for this composite.
+    #[must_use]
+    pub const fn scheme(self) -> SignatureScheme {
+        match self {
+            Self::MlDsa44Ed25519 => SignatureScheme::MlDsa44Ed25519,
+            Self::MlDsa87P384 => SignatureScheme::MlDsa87P384,
+        }
+    }
     /// Exact SSH key and signature label in draft-04.
     pub const fn name(self) -> &'static [u8] {
         match self {
@@ -139,7 +148,13 @@ impl Composite {
 
     /// Decode one complete draft-04 §4.2.2.3 signature blob for this scheme.
     pub fn decode_signature(self, bytes: &[u8]) -> Result<CompositeSignature<'_>, KeyError> {
-        let blob = SignatureBlob::decode(bytes)?;
+        self.parse_signature(&SignatureBlob::decode(bytes)?)
+    }
+
+    pub(crate) fn parse_signature<'a>(
+        self,
+        blob: &SignatureBlob<'a>,
+    ) -> Result<CompositeSignature<'a>, KeyError> {
         self.check_label(blob.algorithm)?;
         let mut rd = Reader::new(blob.signature);
         let components = match self {

@@ -16,6 +16,9 @@ default = []
 # Exposes the `io` module: OS socket and runtime adapters, plus OS entropy.
 # Portable binding state does not require this feature.
 std = ["dep:getrandom"]
+# Enable composite host-key formats, not a verifier or a default offer.
+composite-44 = ["tatami_ssh_keys/composite-44"]
+composite-87 = ["tatami_ssh_keys/composite-87"]
 # Portable RFC 8731 and RFC 10042 key exchange and packet protection.
 # Pure Rust, no_std + alloc; only `std` enables OS entropy.
 kex = [

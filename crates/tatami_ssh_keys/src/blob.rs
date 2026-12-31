@@ -71,12 +71,18 @@ impl<'a> PublicKeyBlob<'a> {
 }
 
 /// Borrowed view of a signature blob: `string algorithm, string signature`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SignatureBlob<'a> {
     /// Signature algorithm name, e.g. `ssh-ed25519` or `rsa-sha2-256`.
     pub algorithm: &'a [u8],
     /// Raw signature bytes; format depends on the algorithm.
     pub signature: &'a [u8],
+}
+
+impl core::fmt::Debug for SignatureBlob<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SignatureBlob(..)")
+    }
 }
 
 impl<'a> SignatureBlob<'a> {

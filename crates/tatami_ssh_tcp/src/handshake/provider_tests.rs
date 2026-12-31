@@ -36,10 +36,11 @@ pub(super) struct Ring;
 
 impl SignatureProvider for Ring {
     fn supports(&self, scheme: SignatureScheme) -> bool {
-        scheme.needs_provider()
+        scheme.needs_provider() && scheme.composite().is_none()
     }
     fn verify(&self, m: &[u8], r: &ProviderRequest<'_>) -> Result<(), ProviderRejected> {
         match r {
+            ProviderRequest::Composite { .. } => return Err(ProviderRejected),
             ProviderRequest::RsaPkcs1v15 {
                 hash,
                 modulus,

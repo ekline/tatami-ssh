@@ -135,6 +135,8 @@ pub mod lists {
         b"ssh-rsa",
         b"ecdsa-sha2-nistp256",
         b"sk-ssh-ed25519@openssh.com",
+        b"ssh-mldsa44-ed25519",
+        b"ssh-mldsa87-p384",
     ];
 
     pub const CIPHERS: &[&[u8]] = &[
@@ -466,13 +468,15 @@ pub mod negotiate_ref {
         })
     }
 
-    /// The four host signature schemes Tatami implements (round 6). RSA/SHA-1
+    /// Recognized host signature schemes, including opt-in composites. RSA/SHA-1
     /// `ssh-rsa` is deliberately absent.
-    pub const HOST_KEY_SCHEMES: [&str; 4] = [
+    pub const HOST_KEY_SCHEMES: [&str; 6] = [
         "ssh-ed25519",
         "ecdsa-sha2-nistp256",
         "rsa-sha2-512",
         "rsa-sha2-256",
+        "ssh-mldsa44-ed25519",
+        "ssh-mldsa87-p384",
     ];
 
     /// The profile check: only implemented selections pass (any of

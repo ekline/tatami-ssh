@@ -15,7 +15,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt 
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -130,7 +130,92 @@ fn is_executable(path: &str) -> bool {
         .unwrap_or(false)
 }
 
+// Explicit opt-in to a trusted test build, never PATH discovery or a partial
+// fallback to system tools. Freeze the selection for the entire test binary.
+struct Installation {
+    root: PathBuf,
+    sshd: String,
+}
+
+fn installation() -> Option<&'static Installation> {
+    static INSTALL: OnceLock<Option<Installation>> = OnceLock::new();
+    INSTALL
+        .get_or_init(|| {
+            let root = PathBuf::from(std::env::var_os("TATAMI_OPENSSH_PREFIX")?);
+            assert!(root.is_absolute(), "TATAMI_OPENSSH_PREFIX must be absolute");
+            let root = root.canonicalize().expect("resolve TATAMI_OPENSSH_PREFIX");
+            let tools = [
+                "bin/ssh",
+                "bin/ssh-keygen",
+                "bin/ssh-agent",
+                "bin/ssh-add",
+                "sbin/sshd",
+                "libexec/sshd-session",
+                "libexec/sshd-auth",
+            ];
+            for tool in tools {
+                let path = root.join(tool);
+                assert_eq!(
+                    path.canonicalize()
+                        .unwrap_or_else(|e| panic!("{tool}: {e}")),
+                    path,
+                    "unexpected symlink in {tool}"
+                );
+                assert!(
+                    is_executable(path.to_str().expect("UTF-8 prefix")),
+                    "not executable: {tool}"
+                );
+            }
+            // Compare the fixed tool list, not arbitrary paths supplied by a manifest.
+            let hashes = run_short(
+                Command::new("/usr/bin/sha256sum")
+                    .env_clear()
+                    .current_dir(&root)
+                    .args(tools),
+                COMMAND_TIMEOUT,
+            )
+            .expect("hash pinned OpenSSH tools");
+            assert!(
+                hashes.status.success()
+                    && hashes.stdout
+                        == fs::read(root.join("openssh-10.7p2.sha256")).expect(
+                            "missing build manifest; use scripts/build-openssh-composite.sh"
+                        ),
+                "OpenSSH installation does not match its build manifest"
+            );
+            for (tool, version) in [
+                ("sbin/sshd", "OpenSSH_10.7p2,"),
+                ("libexec/sshd-session", "OpenSSH_10.7p2,"),
+                ("libexec/sshd-auth", "OpenSSH_10.7,"),
+                ("bin/ssh-agent", "OpenSSH_10.7,"),
+            ] {
+                let out = run_short(
+                    Command::new(root.join(tool)).env_clear().arg("-V"),
+                    COMMAND_TIMEOUT,
+                )
+                .expect("probe OpenSSH version");
+                assert!(
+                    out.status.success() && out.stderr.starts_with(version.as_bytes()),
+                    "unexpected {tool} version; expected {version}"
+                );
+            }
+            let sshd = root.join("sbin/sshd").to_str().unwrap().to_owned();
+            Some(Installation { root, sshd })
+        })
+        .as_ref()
+}
+
+fn client_tool(system: &str) -> PathBuf {
+    match installation() {
+        Some(install) => install.root.join(system.strip_prefix("/usr/").unwrap()),
+        None => PathBuf::from(system),
+    }
+}
+
 pub fn find_sshd() -> Option<&'static str> {
+    if let Some(install) = installation() {
+        return Some(&install.sshd);
+    }
     SSHD_CANDIDATES.iter().copied().find(|p| is_executable(p))
 }
 
@@ -210,6 +295,7 @@ impl ServerKex {
             Self::ClassicalOnly => "TATAMI_REQUIRE_OPENSSH",
             Self::HybridOnly => "TATAMI_REQUIRE_OPENSSH_HYBRID",
         };
+        assert!(installation().is_none(), "pinned OpenSSH: {why}");
         assert!(std::env::var_os(flag).is_none(), "{why} ({flag} is set)");
         eprintln!("SKIP {why}");
     }
@@ -225,7 +311,7 @@ pub fn prerequisites(test: &str, kex: ServerKex) -> Option<(&'static str, TestAc
         return skip_or_fail(String::from("sshd is not executable"));
     };
     for bin in [SSH_KEYGEN, SSH_AGENT, SSH_ADD] {
-        if !is_executable(bin) {
+        if !is_executable(client_tool(bin).to_str().unwrap()) {
             return skip_or_fail(format!("{bin} is not executable"));
         }
     }
@@ -270,7 +356,55 @@ impl Drop for PrivateDir {
     }
 }
 
-/// Public portion of a generated Ed25519 keypair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAlgorithm {
+    Ed25519,
+    MlDsa44Ed25519,
+    MlDsa87P384,
+}
+
+impl KeyAlgorithm {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ssh-ed25519",
+            Self::MlDsa44Ed25519 => "ssh-mldsa44-ed25519",
+            Self::MlDsa87P384 => "ssh-mldsa87-p384",
+        }
+    }
+}
+
+/// Older system peers may support just one scheme. A pinned installation or
+/// mandatory job must never turn missing capabilities into passing rows.
+#[cfg(any(feature = "composite-44", feature = "composite-87"))]
+pub fn composite_available(algorithm: KeyAlgorithm) -> bool {
+    let ssh = client_tool("/usr/bin/ssh");
+    let usable = run_short(
+        Command::new(ssh).env_clear().args(["-Q", "key"]),
+        COMMAND_TIMEOUT,
+    )
+    .is_ok_and(|out| {
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|key| key == algorithm.name())
+    });
+    if !usable {
+        assert!(
+            installation().is_none() && !composite_required(),
+            "OpenSSH lacks {}",
+            algorithm.name()
+        );
+        eprintln!("SKIP OpenSSH lacks {}", algorithm.name());
+    }
+    usable
+}
+
+pub fn composite_required() -> bool {
+    std::env::var_os("TATAMI_REQUIRE_OPENSSH_COMPOSITE").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Public portion of a generated keypair.
 pub struct PublicIdentity {
     pub pub_line: String,
     pub pub_b64: String,
@@ -285,28 +419,50 @@ pub fn generate_ed25519_key(
     passphrase: &str,
     comment: &str,
 ) -> PublicIdentity {
+    generate_key(
+        home_dir,
+        private_path,
+        passphrase,
+        comment,
+        KeyAlgorithm::Ed25519,
+    )
+}
+
+pub fn generate_key(
+    home_dir: &Path,
+    private_path: &Path,
+    passphrase: &str,
+    comment: &str,
+    algorithm: KeyAlgorithm,
+) -> PublicIdentity {
+    let key_type = algorithm.name().strip_prefix("ssh-").unwrap();
     let out = run_short(
-        Command::new(SSH_KEYGEN)
+        Command::new(client_tool(SSH_KEYGEN))
             .env_clear()
             .env("HOME", home_dir)
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C")
-            .args(["-q", "-t", "ed25519", "-N", passphrase, "-C", comment, "-f"])
+            .args(["-q", "-t", key_type, "-N", passphrase, "-C", comment, "-f"])
             .arg(private_path),
         COMMAND_TIMEOUT,
     )
     .expect("run ssh-keygen");
-    assert!(out.status.success(), "ssh-keygen failed ({})", out.status);
+    assert!(
+        out.status.success(),
+        "ssh-keygen failed for {key_type} ({})",
+        out.status
+    );
 
-    let pub_path = private_path.with_extension("pub");
+    let mut pub_path = private_path.as_os_str().to_owned();
+    pub_path.push(".pub");
     let pub_line = fs::read_to_string(&pub_path).expect("read generated .pub file");
     let mut parts = pub_line.split_whitespace();
     let alg = parts.next().expect("key type in .pub");
-    assert_eq!(alg, "ssh-ed25519");
+    assert_eq!(alg, algorithm.name());
     let pub_b64 = parts.next().expect("base64 blob in .pub").to_string();
 
     let fp_out = run_short(
-        Command::new(SSH_KEYGEN)
+        Command::new(client_tool(SSH_KEYGEN))
             .env_clear()
             .env("HOME", home_dir)
             .env("PATH", "/usr/bin:/bin")
@@ -410,7 +566,7 @@ pub struct DisposableAgent {
 
 impl DisposableAgent {
     pub fn start(home_dir: &Path, socket_path: PathBuf) -> Self {
-        let mut child = Command::new(SSH_AGENT)
+        let mut child = Command::new(client_tool(SSH_AGENT))
             .env_clear()
             .env("HOME", home_dir)
             .env("PATH", "/usr/bin:/bin")
@@ -497,7 +653,7 @@ impl DisposableAgent {
         }
 
         let add_out = run_short(
-            Command::new(SSH_ADD)
+            Command::new(client_tool(SSH_ADD))
                 .env_clear()
                 .env("HOME", home_dir)
                 .env("PATH", "/usr/bin:/bin")
@@ -557,7 +713,7 @@ fn sshd_config_value<'a>(config: &'a str, directive: &str) -> Option<&'a str> {
     })
 }
 
-fn supports_per_source_penalties(sshd: &str, home_dir: &Path, host_key: &Path) -> bool {
+fn server_defaults(sshd: &str, home_dir: &Path, host_key: &Path) -> String {
     let out = run_short(
         Command::new(sshd)
             .env_clear()
@@ -575,8 +731,7 @@ fn supports_per_source_penalties(sshd: &str, home_dir: &Path, host_key: &Path) -
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    let text = String::from_utf8_lossy(&out.stdout);
-    sshd_config_value(&text, "PerSourcePenalties").is_some()
+    String::from_utf8(out.stdout).expect("UTF-8 sshd defaults")
 }
 
 /// Foreground test-only `sshd` bound to `127.0.0.1:<port>`, permitting only
@@ -599,11 +754,38 @@ impl LoginSshd {
         username: &str,
         kex: ServerKex,
     ) -> Option<Self> {
+        Self::start_with_algorithms(
+            sshd,
+            home_dir,
+            host_key,
+            authorized_keys,
+            username,
+            kex,
+            (KeyAlgorithm::Ed25519, KeyAlgorithm::Ed25519),
+        )
+    }
+
+    /// `algorithms` is (host key, user authentication key), independently pinned.
+    pub fn start_with_algorithms(
+        sshd: &str,
+        home_dir: &Path,
+        host_key: &Path,
+        authorized_keys: &Path,
+        username: &str,
+        kex: ServerKex,
+        (host, user): (KeyAlgorithm, KeyAlgorithm),
+    ) -> Option<Self> {
+        if let Some(install) = installation() {
+            assert_eq!(sshd, install.sshd, "mixed OpenSSH installations");
+        }
         assert!(
             authorized_keys.is_absolute(),
             "AuthorizedKeysFile must be absolute"
         );
-        let penalties = supports_per_source_penalties(sshd, home_dir, host_key);
+        let defaults = server_defaults(sshd, home_dir, host_key);
+        let penalties = sshd_config_value(&defaults, "PerSourcePenalties").is_some();
+        // The portable test build omits PAM entirely, including its -T entry.
+        let pam = installation().is_none() || sshd_config_value(&defaults, "UsePAM").is_some();
 
         let mut last_err = String::new();
         for _ in 0..5 {
@@ -623,7 +805,9 @@ impl LoginSshd {
                 String::from("-o"),
                 String::from("ListenAddress=127.0.0.1"),
                 String::from("-o"),
-                String::from("UsePAM=no"),
+                format!("HostKeyAlgorithms={}", host.name()),
+                String::from("-o"),
+                format!("PubkeyAcceptedAlgorithms={}", user.name()),
                 String::from("-o"),
                 String::from("PidFile=none"),
                 String::from("-o"),
@@ -653,6 +837,9 @@ impl LoginSshd {
                 String::from("-o"),
                 format!("AuthorizedKeysFile={}", authorized_keys.display()),
             ];
+            if pam {
+                common_args.extend([String::from("-o"), String::from("UsePAM=no")]);
+            }
             if penalties {
                 common_args.push(String::from("-o"));
                 common_args.push(String::from("PerSourcePenalties=no"));
@@ -698,7 +885,28 @@ impl LoginSshd {
                 sshd_config_value(&effective, "hostkey"),
                 Some(host_key.to_str().expect("UTF-8 path"))
             );
-            assert_eq!(sshd_config_value(&effective, "usepam"), Some("no"));
+            assert_eq!(sshd_config_value(&effective, "usepam"), pam.then_some("no"));
+            assert_eq!(
+                sshd_config_value(&effective, "HostKeyAlgorithms"),
+                Some(host.name())
+            );
+            assert_eq!(
+                sshd_config_value(&effective, "PubkeyAcceptedAlgorithms"),
+                Some(user.name())
+            );
+            if let Some(install) = installation() {
+                for (directive, helper) in [
+                    ("SshdSessionPath", "sshd-session"),
+                    ("SshdAuthPath", "sshd-auth"),
+                ] {
+                    let path = install.root.join("libexec").join(helper);
+                    assert_eq!(
+                        sshd_config_value(&effective, directive),
+                        path.to_str(),
+                        "wrong {directive}; rebuild at the final prefix"
+                    );
+                }
+            }
             assert_eq!(
                 sshd_config_value(&effective, "hostbasedauthentication"),
                 Some("no")
@@ -787,6 +995,87 @@ impl Drop for LoginSshd {
         let _ = self.child.wait();
         if let Some(h) = self.stderr_reader.take() {
             let _ = h.join();
+        }
+    }
+}
+
+// Peer capability check only; Tatami interop is tested by the caller.
+#[test]
+fn pinned_composite_peer_capabilities() {
+    let Some(install) = installation() else {
+        eprintln!("SKIP composite peer check: TATAMI_OPENSSH_PREFIX is unset");
+        return;
+    };
+    let kex = ServerKex::HybridOnly;
+    let (sshd, account) = prerequisites("composite peer", kex).unwrap();
+    use KeyAlgorithm::{Ed25519, MlDsa44Ed25519, MlDsa87P384};
+    for composite in [MlDsa44Ed25519, MlDsa87P384] {
+        for (host, user) in [
+            (composite, Ed25519),
+            (Ed25519, composite),
+            (composite, composite),
+        ] {
+            let dir = PrivateDir::claim("t9d2");
+            let home = dir.path();
+            let host_path = home.join("host");
+            let user_path = home.join("user");
+            let host_key = generate_key(home, &host_path, "", "host", host);
+            let pass = "disposable-9d2";
+            let user_key = generate_key(home, &user_path, pass, "user", user);
+            let agent = DisposableAgent::start(home, home.join("a.s"));
+            agent.load_and_delete_private_key(home, &user_path, pass);
+            let server = LoginSshd::start_with_algorithms(
+                sshd,
+                home,
+                &host_path,
+                &home.join("user.pub"),
+                &account.username,
+                kex,
+                (host, user),
+            )
+            .unwrap();
+            let known = home.join("known_hosts");
+            fs::write(
+                &known,
+                format!("[127.0.0.1]:{} {}", server.port, host_key.pub_line),
+            )
+            .unwrap();
+            // MaxSessions=0 intentionally rejects the session after authentication.
+            // Request a subsystem, never a shell or command, and check the server log.
+            let out = run_short(
+                Command::new(install.root.join("bin/ssh"))
+                    .env_clear()
+                    .env("HOME", home)
+                    .env("SSH_AUTH_SOCK", agent.socket_path())
+                    .args([
+                        "-F",
+                        "/dev/null",
+                        "-T",
+                        "-s",
+                        "-oBatchMode=yes",
+                        "-oIdentitiesOnly=yes",
+                        "-oStrictHostKeyChecking=yes",
+                        "-oGlobalKnownHostsFile=/dev/null",
+                        "-oPreferredAuthentications=publickey",
+                    ])
+                    .arg(format!("-oUserKnownHostsFile={}", known.display()))
+                    .arg(format!("-oKexAlgorithms={}", kex.method()))
+                    .arg(format!("-oHostKeyAlgorithms={}", host.name()))
+                    .arg(format!("-oPubkeyAcceptedAlgorithms={}", user.name()))
+                    .arg("-i")
+                    .arg(home.join("user.pub"))
+                    .arg("-p")
+                    .arg(server.port.to_string())
+                    .args(["127.0.0.1", "fixture"]),
+                COMMAND_TIMEOUT,
+            )
+            .expect("run pinned ssh");
+            let (accepted, log) = server.wait_for_log("Accepted publickey", Duration::from_secs(2));
+            assert!(
+                accepted && log.contains(&user_key.fingerprint) && !out.status.success(),
+                "host={host:?} user={user:?}: {}; {log}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
     }
 }

@@ -16,20 +16,20 @@
 //!    Keys: K0-K2 Ed25519 (derived), RSA = the `ssh-keygen` RSA 2048
 //!    fixture, P256 = the P-256 fixture, RSA1024 = the 1024-bit fixture
 //!    (structurally valid, outside the RSA policy: an inert entry), P384 =
-//!    the P-384 fixture (a type this crate does not implement: opaque).
+//!    the P-384 fixture (opaque), C44/C87 = hand-built composite keys.
 //!
 //!    ```text
 //!    byte 0   bits 0-1 lookup (host.example:22, HOST.Example:22,
 //!             host.example:2222, other.example:22); bits 2-3 offered key
-//!             K0/K1/K2, 3 = RSA/P256/RSA1024 by (bits 5-7) % 3; bit 4
+//!             K0/K1/K2, 3 = RSA/P256/RSA1024/C44/C87 by (bits 5-7) % 5; bit 4
 //!             inject one malformed line; bits 5-7 malformed kind (unknown
 //!             marker, bad base64, key-type mismatch, missing key, empty
 //!             pattern, Ed25519 key of 31 bytes, @revoked RSA with a
 //!             non-minimal e, P-256 with curve nistp254)
 //!    byte 1   lines: 1 + b % 8
 //!    byte 2   position of the malformed line (b % (lines + 1))
-//!    per line marker (b % 3: none, @revoked, @cert-authority), key (b % 7:
-//!             K0, K1, K2, RSA, P256, RSA1024, P384), hosts h, p1, p2, p3:
+//!    per line marker (b % 3: none, @revoked, @cert-authority), key (b % 9:
+//!             K0, K1, K2, RSA, P256, RSA1024, P384, C44, C87), hosts h, p1, p2, p3:
 //!             h bit 7 = one hashed name (lookup (h >> 3) % 4, HMAC-SHA1 by
 //!             the harness), else 1 + h % 3 patterns from a 10-entry
 //!             vocabulary (bit 7 of p = negated)
@@ -77,10 +77,11 @@ use std::sync::OnceLock;
 use ed25519_dalek::SigningKey;
 use libfuzzer_sys::fuzz_target;
 use tatami_ssh_fuzz_protocol::keys_support::{
-    b64_encode, ed25519_blob, fixtures, glob_ref, hmac_sha1, ssh_string,
+    b64_encode, composite_key, ed25519_blob, fixtures, glob_ref, hmac_sha1, ssh_string,
 };
 use tatami_ssh_fuzz_protocol::tcp_support::Cursor;
 use tatami_ssh_keys::algorithm::KeyType;
+use tatami_ssh_keys::composite::Composite;
 use tatami_ssh_keys::error::KeyError;
 use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
 use tatami_ssh_keys::host_key::HostKey;
@@ -113,9 +114,11 @@ const RSA: usize = 3;
 const P256: usize = 4;
 const RSA1024: usize = 5;
 const P384: usize = 6;
+const C44: usize = 7;
+const C87: usize = 8;
 
 /// Key-type field of each key.
-const ALG: [&str; 7] = [
+const ALG: [&str; 9] = [
     "ssh-ed25519",
     "ssh-ed25519",
     "ssh-ed25519",
@@ -123,10 +126,12 @@ const ALG: [&str; 7] = [
     "ecdsa-sha2-nistp256",
     "ssh-rsa",
     "ecdsa-sha2-nistp384",
+    "ssh-mldsa44-ed25519",
+    "ssh-mldsa87-p384",
 ];
 
-fn keys() -> &'static [Vec<u8>; 7] {
-    static KEYS: OnceLock<[Vec<u8>; 7]> = OnceLock::new();
+fn keys() -> &'static [Vec<u8>; 9] {
+    static KEYS: OnceLock<[Vec<u8>; 9]> = OnceLock::new();
     KEYS.get_or_init(|| {
         let ed = |s: u8| ed25519_blob(SigningKey::from_bytes(&[s; 32]).verifying_key().as_bytes());
         let keys = [
@@ -137,6 +142,8 @@ fn keys() -> &'static [Vec<u8>; 7] {
             fixtures::bytes("P256_PUB"),
             fixtures::bytes("RSA_1024_PUB"),
             fixtures::bytes("P384_PUB"),
+            composite_key(Composite::MlDsa44Ed25519, 7),
+            composite_key(Composite::MlDsa87P384, 8),
         ];
         for (k, alg) in keys.iter().zip(ALG) {
             assert_eq!(&k[4..4 + alg.len()], alg.as_bytes(), "blob names its type");
@@ -322,7 +329,7 @@ fuzz_target!(|data: &[u8]| {
     let flags = cur.u8();
     let lookup = usize::from(flags & 3);
     let offered = match (flags >> 2) & 3 {
-        3 => [RSA, P256, RSA1024][usize::from(flags >> 5) % 3],
+        3 => [RSA, P256, RSA1024, C44, C87][usize::from(flags >> 5) % 5],
         k => usize::from(k),
     };
     let n = 1 + usize::from(cur.u8()) % 8;
@@ -330,7 +337,7 @@ fuzz_target!(|data: &[u8]| {
     let mut lines = Vec::with_capacity(n);
     for i in 0..n {
         let mark = [Mark::None, Mark::Revoked, Mark::Ca][usize::from(cur.u8()) % 3];
-        let key = usize::from(cur.u8()) % 7;
+        let key = usize::from(cur.u8()) % ALG.len();
         let h = cur.u8();
         let p = [cur.u8(), cur.u8(), cur.u8()];
         let hosts = if h & 0x80 != 0 {
@@ -378,6 +385,46 @@ fuzz_target!(|data: &[u8]| {
         );
         assert_eq!(e.blob(), &keys()[l.key][..]);
         assert_eq!(e.is_hashed(), matches!(l.hosts, Hosts::Hashed { .. }));
+    }
+
+    if matches!(offered, C44 | C87) {
+        let (kt, enabled) = if offered == C44 {
+            (KeyType::MlDsa44Ed25519, cfg!(feature = "composite-44"))
+        } else {
+            (KeyType::MlDsa87P384, cfg!(feature = "composite-87"))
+        };
+        let blob = &keys()[offered];
+        let alg = ALG[offered];
+        let bad = format!("@revoked * {alg} {}", b64_encode(&blob[..blob.len() - 1]));
+        let parsed = KnownHosts::parse(bad.as_bytes(), &Limits::default());
+        if !enabled {
+            assert!(parsed.is_ok(), "disabled keys are inert");
+            assert_eq!(
+                HostKey::parse(blob),
+                Err(KeyError::UnsupportedAlgorithm(alg.as_bytes().to_vec()))
+            );
+            return;
+        }
+        assert_eq!(
+            parsed,
+            Err(KnownHostsError::Malformed {
+                line: 1,
+                what: Malformed::InvalidKey(kt)
+            })
+        );
+        let limits = Limits::default();
+        let mut line = format!("* {alg} {} ", b64_encode(blob)).into_bytes();
+        assert!(line.len() < limits.max_line_bytes);
+        line.resize(limits.max_line_bytes, b'x');
+        assert!(KnownHosts::parse(&line, &limits).is_ok());
+        line.push(b'x');
+        assert_eq!(
+            KnownHosts::parse(&line, &limits),
+            Err(KnownHostsError::LineTooLong {
+                line: 1,
+                limit: limits.max_line_bytes
+            })
+        );
     }
 
     // The inert entry: kept, but its key can never be presented.

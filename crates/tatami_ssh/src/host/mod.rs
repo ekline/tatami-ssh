@@ -11,5 +11,10 @@ pub mod environment;
 pub mod files;
 pub mod process;
 pub mod pty;
-#[cfg(any(feature = "rsa", feature = "ecdsa-p256"))]
+#[cfg(any(
+    feature = "rsa",
+    feature = "ecdsa-p256",
+    feature = "composite-44",
+    feature = "composite-87"
+))]
 pub mod signature;

@@ -346,7 +346,9 @@ pub(crate) mod tests {
                     self.0.borrow_mut().push(signature.to_vec());
                     Ok(())
                 }
-                ProviderRequest::EcdsaP256Sha256 { .. } => Err(crate::provider::ProviderRejected),
+                ProviderRequest::EcdsaP256Sha256 { .. } | ProviderRequest::Composite { .. } => {
+                    Err(crate::provider::ProviderRejected)
+                }
             }
         }
     }

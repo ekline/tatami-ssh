@@ -7,7 +7,7 @@
 //! the state machine is never asked to reserialize), reads at most
 //! [`ClientHandshake::room`] bytes at a time, answers the trust question
 //! with the caller's [`HostTrustPolicy`], and shuts the socket down when the
-//! state machine finishes. RSA and ECDSA P-256 host keys are offered and
+//! state machine finishes. RSA, ECDSA P-256 and opt-in composite keys are offered and
 //! verified only when the caller passes a [`SignatureProvider`].
 //!
 //! [`establish_service`] drives the same verified handshake but returns
@@ -19,8 +19,9 @@
 //!
 //! One deadline, [`HandshakeIo::overall_timeout`], runs from the call to
 //! `run_handshake` (connect success) until the state machine finishes and
-//! covers every write and read. The time remaining is recomputed before
-//! each socket operation; a write or read that runs out of it ends the run
+//! covers every write and read. Synchronous verification and trust callbacks
+//! cannot be interrupted; the deadline is checked before asking for trust,
+//! applying the decision, handing off the service and each socket operation; a write or read that runs out of it ends the run
 //! as [`HandshakeEnd::TimedOut`] with the phase reached. A write failure on
 //! the final KEX rejection notice does not replace the protocol failure.
 //!
@@ -691,7 +692,19 @@ fn drive_on<C: Conn, K: Clock>(
 ) -> Option<HandshakeEnd> {
     let mut buf = super::read_buffer(chunk, handshake.room());
     loop {
-        let error = match advance(handshake)? {
+        let step = advance(handshake);
+        // Verification and trust callbacks are synchronous and may consume
+        // the remaining budget even with all peer input already buffered.
+        let timeout = |hs: &ClientHandshake| HandshakeEnd::TimedOut {
+            phase: hs.phase(),
+            pending_bytes: hs.pending_bytes(),
+        };
+        if matches!(step, None | Some(Step::TrustDecisionRequired(_)))
+            && remaining_until(clock, deadline).is_none()
+        {
+            return Some(timeout(handshake));
+        }
+        let error = match step? {
             Step::Finished(outcome) => return Some(HandshakeEnd::Finished(*outcome)),
             Step::Send => match write_all_by(conn, clock, &handshake.take_output(), deadline) {
                 Ok(()) => continue,
@@ -701,15 +714,16 @@ fn drive_on<C: Conn, K: Clock>(
                 Err(e) => e,
             },
             Step::TrustDecisionRequired(identity) => {
-                handshake.provide_trust(policy.decide(&identity.as_identity()));
+                let decision = policy.decide(&identity.as_identity());
+                if remaining_until(clock, deadline).is_none() {
+                    return Some(timeout(handshake));
+                }
+                handshake.provide_trust(decision);
                 continue;
             }
             Step::NeedMore => {
                 let Some(remaining) = remaining_until(clock, deadline) else {
-                    return Some(HandshakeEnd::TimedOut {
-                        phase: handshake.phase(),
-                        pending_bytes: handshake.pending_bytes(),
-                    });
+                    return Some(timeout(handshake));
                 };
                 if let Err(error) = conn.set_read_timeout(Some(remaining)) {
                     return Some(HandshakeEnd::Io {
@@ -775,6 +789,76 @@ mod tests {
             software_version: String::from("tatami_0.1.0"),
             kex_policy: crate::negotiate::KexPolicy::ClassicalOnly,
             ..HandshakeConfig::default()
+        }
+    }
+
+    #[test]
+    #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+    fn composite_deadline_after_provider_or_trust_prevents_newkeys_and_commit() {
+        use crate::handshake::hybrid_rekey_tests::composite::proofs::{
+            enabled, pending_proof, pending_rekey,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tatami_ssh_keys::trust::{HostIdentity, TrustDecision};
+
+        struct ProofClock(Instant, Arc<AtomicUsize>, usize, Duration);
+        impl Clock for ProofClock {
+            fn now(&self) -> Instant {
+                if self.1.load(Ordering::Relaxed) >= self.2 {
+                    self.0 + self.3
+                } else {
+                    self.0
+                }
+            }
+        }
+        impl HostTrustPolicy for ProofClock {
+            fn decide(&self, host: &HostIdentity<'_>) -> TrustDecision {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                PinnedSha256(host.sha256).decide(host)
+            }
+        }
+
+        for c in enabled() {
+            let io_clock = VirtualClock::new();
+            let started = io_clock.now();
+            for expire_at in [1, 2] {
+                let (mut hs, calls) = pending_proof(c);
+                let clock = ProofClock(started, calls, expire_at, ms(1));
+                let mut conn = ScriptedConn::new(&io_clock, Vec::new(), Vec::new());
+                let end =
+                    run_handshake_on(&mut conn, &clock, &mut hs, &clock, started + ms(1), 4096);
+                assert!(matches!(
+                    end,
+                    HandshakeEnd::TimedOut {
+                        phase: Phase::TrustDecision,
+                        ..
+                    }
+                ));
+                assert_eq!(clock.1.load(Ordering::Relaxed), expire_at);
+                assert_eq!(hs.report().trust, None);
+                assert!(!hs.report().newkeys_sent);
+                assert!(conn.written.is_empty());
+            }
+            // The peer's NEWKEYS is already buffered behind its proof. The
+            // completion deadline must still win before our write or commit.
+            let (transport, calls) = pending_rekey(c);
+            let budget = transport.next_wakeup();
+            let mut live = Live {
+                conn: ScriptedConn::new(&io_clock, Vec::new(), Vec::new()),
+                clock: ProofClock(started, calls, 2, budget),
+                started,
+                transport,
+            };
+            let result = live.drive(started + budget + ms(1), &mut client_rng());
+            assert!(matches!(
+                result,
+                Err(ServiceIoError::Schedule(ScheduleError::TimedOut))
+            ));
+            assert_eq!(live.clock.1.load(Ordering::Relaxed), 2);
+            assert!(live.conn.written.is_empty());
+            assert_eq!(live.transport.last_rekey(), None);
         }
     }
 
@@ -1673,6 +1757,7 @@ mod tests {
         // 10ms honors the earlier age-rekey wake-up, sends KEXINIT at 10ms,
         // wakes nonterminally at 12ms, and expires at 16ms.
         let (mut live, mut opener) = scheduled(&[], std::vec![], std::vec![]);
+        let hard = live.started + ms(100);
         assert_eq!(
             live.drive_until(live.started + ms(5), hard, &mut client_rng())
                 .unwrap(),

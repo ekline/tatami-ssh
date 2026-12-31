@@ -1,7 +1,7 @@
 //! Reusable SSH client composition.
 //!
 //! With `std` and `kex`, `tcp` composes verified TCP service establishment,
-//! automatic rekeying (`ServiceConnection`), and one caller-driven Ed25519
+//! automatic rekeying (`ServiceConnection`), and one Ed25519 or opt-in composite
 //! `publickey` authentication attempt (`crate::auth::PublicKeyAttempt`),
 //! returning a live `AuthenticatedTcpClient` on `SSH_MSG_USERAUTH_SUCCESS`.
 //! On Unix, `tcp::select_agent_identity` helps match an expected public key
