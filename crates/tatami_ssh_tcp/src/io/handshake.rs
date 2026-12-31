@@ -256,17 +256,53 @@ fn init_error(error: HandshakeInitError) -> io::Error {
 /// An establishment error drops the socket; no partial session is returned.
 /// This function does not authenticate a user or schedule rekeying.
 pub fn establish_service(
-    mut stream: TcpStream,
+    stream: TcpStream,
     config: HandshakeConfig,
     policy: &dyn HostTrustPolicy,
     provider: Option<Box<dyn SignatureProvider + Send>>,
     io: &HandshakeIo,
 ) -> Result<(TcpStream, ServiceTransport), HandshakeEnd> {
+    establish(stream, config, policy, provider, io, None)
+}
+
+/// Like [`establish_service`], but stops at the earlier of `deadline` and
+/// [`HandshakeIo::overall_timeout`]. Synchronous callbacks cannot be interrupted;
+/// expired results are discarded. The caller owns deadlines after handoff.
+pub fn establish_service_until(
+    stream: TcpStream,
+    config: HandshakeConfig,
+    policy: &dyn HostTrustPolicy,
+    provider: Option<Box<dyn SignatureProvider + Send>>,
+    io: &HandshakeIo,
+    deadline: Instant,
+) -> Result<(TcpStream, ServiceTransport), HandshakeEnd> {
+    establish(stream, config, policy, provider, io, Some(deadline))
+}
+
+fn establish(
+    mut stream: TcpStream,
+    config: HandshakeConfig,
+    policy: &dyn HostTrustPolicy,
+    provider: Option<Box<dyn SignatureProvider + Send>>,
+    io: &HandshakeIo,
+    cap: Option<Instant>,
+) -> Result<(TcpStream, ServiceTransport), HandshakeEnd> {
     let setup = |error| HandshakeEnd::Io {
         phase: Phase::ServerIdentification,
         error,
     };
-    let deadline = super::checked_deadline(Instant::now(), io.overall_timeout).map_err(setup)?;
+    let started = Instant::now();
+    let budget = cap.map_or(io.overall_timeout, |end| {
+        io.overall_timeout
+            .min(end.saturating_duration_since(started))
+    });
+    let deadline = super::checked_deadline(started, budget).map_err(setup)?;
+    if started >= deadline {
+        return Err(HandshakeEnd::TimedOut {
+            phase: Phase::ServerIdentification,
+            pending_bytes: 0,
+        });
+    }
     let read_timeout = stream.read_timeout().map_err(setup)?;
     let write_timeout = stream.write_timeout().map_err(setup)?;
     let mut handshake = new_client(config, provider).map_err(setup)?;
@@ -277,7 +313,7 @@ pub fn establish_service(
         policy,
         deadline,
         io.read_chunk,
-        ClientHandshake::step_until_service,
+        RunMode::Establish,
     ) {
         return Err(end);
     }
@@ -288,12 +324,17 @@ pub fn establish_service(
             phase: Phase::Established,
             error,
         })?;
-    Ok((
-        stream,
-        handshake
-            .into_service()
-            .expect("driver stopped at service acceptance"),
-    ))
+    let pending_bytes = handshake.pending_bytes();
+    let service = handshake
+        .into_service()
+        .expect("driver stopped at service acceptance");
+    if Instant::now() >= deadline {
+        return Err(HandshakeEnd::TimedOut {
+            phase: Phase::Established,
+            pending_bytes,
+        });
+    }
+    Ok((stream, service))
 }
 
 /// A delivered service message or the completion of one key exchange.
@@ -547,8 +588,9 @@ impl<C: Conn, K: Clock> Live<C, K> {
     }
 
     fn send(&mut self, payload: &[u8], deadline: Instant) -> Result<(), ServiceIoError> {
-        let bytes = self.transport.send(self.now(deadline)?, payload)?;
-        self.write(&bytes, deadline)
+        let result = self.transport.send(self.now(deadline)?, payload);
+        self.transport.tick(self.now(deadline)?)?;
+        self.write(&result?, deadline)
     }
 
     fn write(&mut self, mut bytes: &[u8], deadline: Instant) -> Result<(), ServiceIoError> {
@@ -563,6 +605,9 @@ impl<C: Conn, K: Clock> Live<C, K> {
                 continue;
             };
             self.conn.set_write_timeout(Some(timeout))?;
+            if self.timeout(deadline)?.is_none() {
+                continue;
+            }
             match self.conn.write(bytes) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
                 Ok(n) => bytes = &bytes[n..],
@@ -610,14 +655,19 @@ impl<C: Conn, K: Clock> Live<C, K> {
                 .transport
                 .is_rekeying()
                 .then(|| self.transport.next_wakeup());
-            let action = self.transport.step_one(now, rng)?;
+            let action = self.transport.step_one(now, rng);
             // Even buffered input can take time to authenticate. Check the
             // previous deadline before reporting completion or delivering data.
             let after = self.now(deadline)?;
             if completion.is_some_and(|end| after >= end) {
                 return Err(ScheduleError::TimedOut.into());
             }
-            self.transport.tick(after)?;
+            let action = action?;
+            if matches!(action, Some(ServiceStep::Rekeyed)) {
+                self.transport.commit_rekey(after)?;
+            } else {
+                self.transport.tick(after)?;
+            }
             let Some(action) = action else { continue };
             match action {
                 ServiceStep::Write(bytes) => self.write(&bytes, deadline)?,
@@ -650,6 +700,9 @@ impl<C: Conn, K: Clock> Live<C, K> {
                         continue;
                     };
                     self.conn.set_read_timeout(Some(timeout))?;
+                    if self.timeout(deadline)?.is_none() {
+                        continue;
+                    }
                     let want = self.transport.room().min(buf.len());
                     match self.conn.read(&mut buf[..want]) {
                         Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
@@ -674,10 +727,21 @@ pub(crate) fn run_handshake_on<C: Conn, K: Clock>(
     deadline: Instant,
     chunk: usize,
 ) -> HandshakeEnd {
-    drive_on(conn, clock, handshake, policy, deadline, chunk, |h| {
-        Some(h.step())
-    })
+    drive_on(
+        conn,
+        clock,
+        handshake,
+        policy,
+        deadline,
+        chunk,
+        RunMode::Diagnostic,
+    )
     .expect("diagnostic always runs to a terminal outcome")
+}
+
+enum RunMode {
+    Diagnostic,
+    Establish,
 }
 
 /// `None` is the handoff boundary; `Some` is terminal (including a completed diagnostic).
@@ -688,23 +752,35 @@ fn drive_on<C: Conn, K: Clock>(
     policy: &dyn HostTrustPolicy,
     deadline: Instant,
     chunk: usize,
-    advance: fn(&mut ClientHandshake) -> Option<Step>,
+    mode: RunMode,
 ) -> Option<HandshakeEnd> {
     let mut buf = super::read_buffer(chunk, handshake.room());
-    loop {
-        let step = advance(handshake);
-        // Verification and trust callbacks are synchronous and may consume
-        // the remaining budget even with all peer input already buffered.
-        let timeout = |hs: &ClientHandshake| HandshakeEnd::TimedOut {
-            phase: hs.phase(),
-            pending_bytes: hs.pending_bytes(),
-        };
-        if matches!(step, None | Some(Step::TrustDecisionRequired(_)))
+    let timeout = |hs: &ClientHandshake| HandshakeEnd::TimedOut {
+        phase: hs.phase(),
+        pending_bytes: hs.pending_bytes(),
+    };
+    // Only the diagnostic preserves an already recorded failure over a
+    // timeout writing its best-effort rejection notice.
+    let expired = |hs: &ClientHandshake| {
+        !(matches!(mode, RunMode::Diagnostic) && hs.phase() == Phase::Finished)
             && remaining_until(clock, deadline).is_none()
-        {
+    };
+    loop {
+        if expired(handshake) {
             return Some(timeout(handshake));
         }
-        let error = match step? {
+        let core::ops::ControlFlow::Break(step) = handshake.step_once() else {
+            continue;
+        };
+        if expired(handshake) {
+            return Some(timeout(handshake));
+        }
+        let step = match (step, &mode) {
+            (Some(step), _) => step,
+            (None, RunMode::Establish) => return None,
+            (None, RunMode::Diagnostic) => handshake.finish_diagnostic(),
+        };
+        let error = match step {
             Step::Finished(outcome) => return Some(HandshakeEnd::Finished(*outcome)),
             Step::Send => match write_all_by(conn, clock, &handshake.take_output(), deadline) {
                 Ok(()) => continue,
@@ -730,6 +806,9 @@ fn drive_on<C: Conn, K: Clock>(
                         phase: handshake.phase(),
                         error,
                     });
+                }
+                if remaining_until(clock, deadline).is_none() {
+                    return Some(timeout(handshake));
                 }
                 // A zero-room read of one byte lets the handshake report overflow.
                 let want = buf.len().min(handshake.room()).max(1);
@@ -796,7 +875,7 @@ mod tests {
     #[cfg(any(feature = "composite-44", feature = "composite-87"))]
     fn composite_deadline_after_provider_or_trust_prevents_newkeys_and_commit() {
         use crate::handshake::hybrid_rekey_tests::composite::proofs::{
-            enabled, pending_proof, pending_rekey,
+            STARTS, enabled, pending_proof, pending_rekey,
         };
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -823,19 +902,27 @@ mod tests {
         for c in enabled() {
             let io_clock = VirtualClock::new();
             let started = io_clock.now();
-            for expire_at in [1, 2] {
+            for expire_at in [0, 1, 2] {
                 let (mut hs, calls) = pending_proof(c);
                 let clock = ProofClock(started, calls, expire_at, ms(1));
                 let mut conn = ScriptedConn::new(&io_clock, Vec::new(), Vec::new());
-                let end =
-                    run_handshake_on(&mut conn, &clock, &mut hs, &clock, started + ms(1), 4096);
-                assert!(matches!(
-                    end,
-                    HandshakeEnd::TimedOut {
-                        phase: Phase::TrustDecision,
-                        ..
-                    }
-                ));
+                let end = drive_on(
+                    &mut conn,
+                    &clock,
+                    &mut hs,
+                    &clock,
+                    started + ms(1),
+                    4096,
+                    RunMode::Establish,
+                );
+                let expected = if expire_at == 0 {
+                    Phase::EcdhReply
+                } else {
+                    Phase::TrustDecision
+                };
+                assert!(
+                    matches!(end, Some(HandshakeEnd::TimedOut { phase, .. }) if phase == expected)
+                );
                 assert_eq!(clock.1.load(Ordering::Relaxed), expire_at);
                 assert_eq!(hs.report().trust, None);
                 assert!(!hs.report().newkeys_sent);
@@ -843,22 +930,62 @@ mod tests {
             }
             // The peer's NEWKEYS is already buffered behind its proof. The
             // completion deadline must still win before our write or commit.
-            let (transport, calls) = pending_rekey(c);
-            let budget = transport.next_wakeup();
-            let mut live = Live {
-                conn: ScriptedConn::new(&io_clock, Vec::new(), Vec::new()),
-                clock: ProofClock(started, calls, 2, budget),
-                started,
-                transport,
-            };
-            let result = live.drive(started + budget + ms(1), &mut client_rng());
-            assert!(matches!(
-                result,
-                Err(ServiceIoError::Schedule(ScheduleError::TimedOut))
-            ));
-            assert_eq!(live.clock.1.load(Ordering::Relaxed), 2);
-            assert!(live.conn.written.is_empty());
-            assert_eq!(live.transport.last_rekey(), None);
+            for start in STARTS {
+                for caller_first in [true, false] {
+                    let (transport, calls) = pending_rekey(c, start);
+                    let sent = transport.sent();
+                    let budget = transport.next_wakeup();
+                    let mut live = Live {
+                        conn: ScriptedConn::new(&io_clock, Vec::new(), Vec::new()),
+                        clock: ProofClock(
+                            started,
+                            calls,
+                            2,
+                            if caller_first { ms(1) } else { budget },
+                        ),
+                        started,
+                        transport,
+                    };
+                    if caller_first {
+                        assert!(matches!(
+                            live.drive_until(started, started + ms(1), &mut client_rng()),
+                            Err(ServiceIoError::TimedOut)
+                        ));
+                    } else {
+                        assert!(matches!(
+                            live.drive(started + budget + ms(1), &mut client_rng()),
+                            Err(ServiceIoError::Schedule(ScheduleError::TimedOut))
+                        ));
+                    }
+                    assert_eq!(live.clock.1.load(Ordering::Relaxed), 2);
+                    assert!(live.conn.written.is_empty());
+                    assert_eq!(live.transport.sent(), sent);
+                    assert_eq!(live.transport.last_rekey(), None);
+                    assert_eq!(live.transport.completed_rekeys(), 0);
+                }
+
+                // Expire while opening an already-buffered peer NEWKEYS.
+
+                let (mut transport, _) = pending_rekey(c, start);
+                assert!(matches!(
+                    transport.step(Duration::ZERO, &mut client_rng()),
+                    Ok(ServiceStep::Write(_))
+                ));
+                let clock = VirtualClock::new();
+                let started = clock.now();
+                let mut live = Live {
+                    conn: ScriptedConn::new(&clock, Vec::new(), Vec::new()),
+                    clock: AdvancingClock(clock),
+                    started,
+                    transport,
+                };
+                assert!(matches!(
+                    live.drive(started + ms(1), &mut client_rng()),
+                    Err(ServiceIoError::TimedOut)
+                ));
+                assert_eq!(live.transport.last_rekey(), None);
+                assert_eq!(live.transport.completed_rekeys(), 0);
+            }
         }
     }
 
@@ -1002,7 +1129,7 @@ mod tests {
                 &pin(),
                 started + ms(100),
                 4096,
-                ClientHandshake::step_until_service,
+                RunMode::Establish,
             )
             .is_none()
         );
@@ -1173,6 +1300,58 @@ mod tests {
         );
         assert_eq!(live.conn.unread_events(), 1);
         assert_eq!(live.conn.write_calls, 1);
+    }
+
+    struct AdvancingClock(VirtualClock);
+    impl Clock for AdvancingClock {
+        fn now(&self) -> Instant {
+            let sample = self.0.now();
+            self.0.advance(ms(1));
+            sample
+        }
+    }
+
+    #[test]
+    fn hard_expiry_suppresses_buffered_success_and_busy_or_sealed_sends() {
+        let mut peer = Sealer::new(&strict().key_d, &strict().iv_b);
+        let _ = peer.seal(&ext_info_payload());
+        let _ = peer.seal(&service_accept_payload(b"ssh-userauth"));
+        let buffered = peer.seal(&[52]);
+        let setup = || {
+            let Live {
+                conn,
+                clock,
+                started,
+                transport,
+            } = scheduled(&buffered, Vec::new(), Vec::new()).0;
+            let deadline = clock.now() + ms(1);
+            (
+                Live {
+                    conn,
+                    clock: AdvancingClock(clock),
+                    started,
+                    transport,
+                },
+                deadline,
+            )
+        };
+        let (mut live, deadline) = setup();
+        assert!(matches!(
+            live.drive_until(live.started, deadline, &mut client_rng()),
+            Err(ServiceIoError::TimedOut)
+        ));
+        assert!(live.conn.read_requests.is_empty());
+        for busy in [false, true] {
+            let (mut live, deadline) = setup();
+            if busy {
+                live.transport.request_rekey(ms(2)).unwrap();
+            }
+            assert!(matches!(
+                live.send(&[50], deadline),
+                Err(ServiceIoError::TimedOut)
+            ));
+            assert_eq!(live.conn.write_calls, 0);
+        }
     }
 
     #[test]
@@ -1675,6 +1854,28 @@ mod tests {
             matches!(err.get_ref().unwrap().downcast_ref::<HandshakeInitError>(),
             Some(HandshakeInitError::Entropy(e)) if e.code() == Some(code))
         );
+    }
+
+    #[test]
+    fn earlier_establishment_deadline_prevents_even_identification() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for (overall_timeout, cap) in [(ms(1000), Duration::ZERO), (Duration::ZERO, ms(1000))] {
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            let io = HandshakeIo {
+                overall_timeout,
+                ..HandshakeIo::default()
+            };
+            assert!(matches!(
+                establish_service_until(stream, config(), &pin(), None, &io, Instant::now() + cap),
+                Err(HandshakeEnd::TimedOut {
+                    phase: Phase::ServerIdentification,
+                    ..
+                })
+            ));
+            assert_eq!(Read::read(&mut peer, &mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]

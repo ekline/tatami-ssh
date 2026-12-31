@@ -211,6 +211,18 @@ may involve other processes.
 Keep the facade roles (W-05), distinct transport drivers (W-06), blocking
 adapters (W-14), private test seam (W-28), CLI split and defaults (W-48/W-49).
 
+## W-51 — Checked TCP connections (9D.3)
+
+**Accepted constraint.** Freeze the logical host, port, TCP transport, effective rules, trust sources and exact user blob for one connection. Apply mandatory denials before exact role grants; cap every operation at the snapshot's monotonic expiry. Retain W-46 through every rekey. Changing trust requires reconnect, not in-band enrollment. Report completed uses, not offers. This [checked contract](agent-and-key-policy.md#checked-tcp-policy) neither changes W-45 defaults nor makes low-level composition policy-enforcing.
+
+## W-52 — QUIC binding boundary (9D.3)
+
+**Accepted separation, not approval of P-04.** Bind SSH directly to QUIC. Separate TLS provider access, readiness checks and fixed versioned profiles from the opaque SSH identifier consumed by authentication. No TLS secrets or general exporter in SSH auth. Preserve conventional TCP derivation and the RPK v0 control. The [binding review](quic-bootstrap.md#binding-review-plan) must precede live SSH derivation, service acceptance or authentication; PKIX variants remain proposals.
+
+## W-53 — Connection identity and mobility (9D.3)
+
+**Accepted constraint, not migration evidence.** Path and key changes do not replace the logical endpoint, SSH identity or application channel handles. Keep transport IDs, credit and key phases inside the binding. Reachability does not confer authorization. [Migration tests](quic-migration.md) must exclude reconnect; recovery after connection loss is separate work.
+
 ## Package naming (2026-09-27)
 
 All Cargo packages and Rust crate identifiers use the `tatami_ssh` prefix.

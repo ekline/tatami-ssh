@@ -132,7 +132,7 @@ pub struct AgentIdentity {
 }
 
 impl AgentIdentity {
-    /// Complete canonical `ssh-ed25519` public-key blob (51 bytes).
+    /// Complete canonical SSH public-key blob, including the scheme name.
     #[must_use]
     pub fn key_blob(&self) -> &[u8] {
         &self.key_blob
@@ -712,6 +712,41 @@ mod tests {
             Composite::MlDsa87P384 => include_bytes!(
                 "../../../tatami_ssh_keys/tests/fixtures/composite/ssh-mldsa87-p384.pub"
             ),
+        }
+    }
+
+    #[test]
+    fn composite_identity_errors_do_not_assume_ed25519() {
+        use crate::client::{IdentitySelectError, select_agent_identity};
+        use alloc::string::ToString;
+        let key = composite_key(Composite::MlDsa44Ed25519);
+        let supported = IdentityList::Supported {
+            identities: alloc::vec![AgentIdentity {
+                scheme: SignatureScheme::Ed25519,
+                key_blob: Box::new(key_blob()),
+            }],
+            total: 1,
+        };
+        for (list, expected, text) in [
+            (
+                IdentityList::Empty,
+                IdentitySelectError::EmptyAgent,
+                "SSH agent holds no identities",
+            ),
+            (
+                IdentityList::NoSupportedKeys { total: 2 },
+                IdentitySelectError::NoSupportedIdentities { total: 2 },
+                "SSH agent holds 2 identities, none of which is a supported user key",
+            ),
+            (
+                supported,
+                IdentitySelectError::IdentityNotFound,
+                "requested user key is not loaded in the SSH agent",
+            ),
+        ] {
+            let error = select_agent_identity(&list, key).unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(error.to_string(), text);
         }
     }
 

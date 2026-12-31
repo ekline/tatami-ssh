@@ -18,7 +18,7 @@ pub mod tcp;
 #[cfg(all(feature = "std", feature = "kex"))]
 pub use tcp::{
     AuthenticatedTcpClient, EstablishError, LoginError, LoginProgress, TcpClientConfig,
-    TcpPublicKeyLogin, TcpSession,
+    TcpPublicKeyLogin, TcpSession, checked,
 };
 
 #[cfg(all(unix, feature = "std", feature = "kex"))]

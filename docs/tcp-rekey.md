@@ -98,7 +98,7 @@ fn schedule(service: ServiceTransport, initial_at: Duration, now: Duration)
 
 In `io/handshake.rs` the virtual clock starts live I/O at 2 ms: idle age produces one `KEXINIT` at 10 ms and silence expires at 16 ms. A request at 2 ms expires at 8 ms despite a stalled first write, interruptions or trickled reads. An earlier caller deadline wins. These are synthetic timelines, not wall-clock measurements.
 
-**OpenSSH:** initial handshake and handoff interoperability do not prove rekey. OpenSSH 10.2p1's [`ssh_packet_need_rekeying`](https://github.com/openssh/openssh-portable/blob/V_10_2_P1/packet.c) skips automatic rekey before authentication, even with a small `RekeyLimit`. After public-key login and `exec` exist, force each initiator separately and check server logs, command bytes and exit status across the change.
+**OpenSSH:** the [10.7p2 matrix](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability) demonstrates client-requested protected rekey after login for both combined composite rows and both separate composite-host/Ed25519-user `known_hosts` cases. These are not automatic or peer-initiated rekeys under load. OpenSSH 10.2p1's [`ssh_packet_need_rekeying`](https://github.com/openssh/openssh-portable/blob/V_10_2_P1/packet.c) skips automatic rekey before authentication even with a small `RekeyLimit`. In 10B force each initiator separately during sustained bidirectional command traffic; check server logs, exact bytes and exit status across rollover.
 
 ## What this unlocks for QUIC and services
 

@@ -6,7 +6,9 @@ This is the current design and implementation handoff. The historical checkpoint
 
 **Inputs:** the complete `tatami-ssh-design-state-checkpoint.md` through its 2026-09-13 channel-framing update, and the user's newer `Pasted markdown(1).md` handoff. The handoff controls current intent. Protocol claims below were checked against primary RFC text; recommendations are our analysis, not requirements imposed by those RFCs.
 
-## 0. Implementation status — through round 7B
+## 0. Implementation status — through round 9D.2
+
+**Current update · 31 December 2026.** The [canonical roadmap](roadmap.md) supersedes older task lists below. [9D.2 TCP evidence](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability) includes agent-backed composite login and client-requested rekey. [Checked policy](agent-and-key-policy.md#checked-tcp-policy) and rotation are the 9D.3 gate. QUIC remains diagnostic only.
 
 **[Structure review follow-ups](decisions.md#w-48--structure-review-follow-ups-2026-12-20) (W-48).**
 The command-line programs moved to `tatami_ssh_cli`. The TCP handshake state
@@ -17,10 +19,7 @@ public API or wire change. No protocol decision changed.
 P-04 remains open. The synthetic example is for independent review;
 implementation still stops at binding inputs ready.
 
-**[Round 8A.4 — agent and key policy](agent-and-key-policy.md) — planned.**
-Round 9 targets TCP `publickey` login with an existing local agent and no
-private-key file accessible to the client. Round 8B must review [restricted-key
-proofs and RSA scheme separation](quic-bootstrap.md#agent-compatibility-question).
+**[Agent and key policy](agent-and-key-policy.md).** TCP login works with an existing local agent after deleting the user private-key file. QUIC still needs review of [restricted-key proofs and RSA scheme separation](quic-bootstrap.md#agent-compatibility-question).
 A native daemon, forwarding and server host-key signing are independent later
 milestones.
 
@@ -108,7 +107,7 @@ The round summaries retain the executable names used at the time. For current
 | **TLS exporter (round 4)** | Availability shown: `export_keying_material` fails before completion, agrees at both ends, differs by label/context/length/connection; experimental label, output discarded. **Binding construction not defined (P-04, AQ-003).** | evidence `tatami_ssh_quic/tests/exporter.rs` |
 | SFTP / file transfer | Direction recorded (W-25); nothing implemented | — |
 | Git server and SSHFS interoperability | Planned: Git clone, fetch and push with restricted accounts after `exec`; SSHFS mounts and filesystem operations with SFTP v3. Verify both OpenSSH roles over TCP, then Tatami over TCP and QUIC. | [Acceptance tests](architecture.md#git-server-and-sshfs-interoperability) |
-| Userauth, channels/data/window/EOF/close, PTY/exec/forwarding | Not started. Milestones: (1) automated TCP rekey scheduling (7B, implemented); (2) QUIC mapping proposal then implementation (below); (3) hostname resolution review (explicit shared resolver interface, DNSSEC/SSHFP policy explicit, logical trust name kept separate); (4) first authenticated command (`publickey`, channel data/windows, stdout/stderr, EOF/CLOSE, exit status against OpenSSH, then QUIC; process boundaries specified first); (5) Git server and SSHFS interoperability (above). PTY/shell and forwarding/SOCKS remain separate milestones. | — |
+| Userauth and channels | Library TCP login implemented; channel opening only. Data, windows, EOF/close, PTY, commands and forwarding remain future work. | [Acceptance targets](roadmap.md#acceptance-targets) |
 | Deferred host-identity work | Encrypted host keys, server host-key signing via agent/HSM, `@cert-authority`/host certificates, implicit `~/.ssh` files and enrollment, SSHFP/DNSSEC verification | — |
 | QUIC bootstrap and mapping (AQ-015, AQ-018–AQ-023, AQ-026, P-04) | Control framing, ALPN and identification proposed, not adopted. Exporter construction, channel framing and association remain open; observer (b) still blocked. | [Round 8A proposal](quic-bootstrap.md) |
 
@@ -118,7 +117,7 @@ The round summaries retain the executable names used at the time. For current
 
 **Protocol notes from host identity (round 5):** "Familiar host-key trust" over TLS needs a defined, strict conversion from the presented SPKI to the SSH blob, not a hash of whatever TLS presents; with it, one `known_hosts` entry and one fingerprint cover both transports, and the SSHFP value is identical. A key match is never proof of possession: TCP verifies the signature over `H`, QUIC verifies `CertificateVerify`, separately. OpenSSH's lookup rule (lowercase, bare name only for port 22) makes TCP 22 + UDP 22 share an entry; the UDP 4433 default is an experiment convenience. RustCrypto `ssh-key` without its `ed25519` feature does not check that the stored public key derives from the seed, so the loader does. None of this settles AQ-015/AQ-018–AQ-023/AQ-026 or the P-04 binding construction.
 
-Item 1 of "Next concrete work" in §5 is complete. Validation rows "Message codecs" and "Opening state" in §5 have executable evidence in package tests; "Interoperability" now has automated Tatami-client ↔ OpenSSH-sshd tests for the transport handshake only (`tatami_ssh_tcp/tests/openssh_handshake.rs`) and, since round 5, for host-key trust continuity against the same key served over QUIC (`tatami_ssh_cli/tests/host_identity.rs`; skips without OpenSSH locally, required in CI via `TATAMI_REQUIRE_OPENSSH=1`), not full-session interoperability and not the server role.
+Item 1 of "Next concrete work" in §5 is complete. Validation rows "Message codecs" and "Opening state" in §5 have executable evidence in package tests; "Interoperability" now has automated Tatami-client ↔ OpenSSH-sshd tests for the transport handshake and [agent login](agent-and-key-policy.md) (`tatami_ssh_tcp/tests/openssh_handshake.rs`) and, since round 5, for host-key trust continuity against the same key served over QUIC (`tatami_ssh_cli/tests/host_identity.rs`; skips without OpenSSH locally, required in CI via `TATAMI_REQUIRE_OPENSSH=1`), not full-session interoperability and not the server role.
 
 ## 1. Reconstructed decision ledger
 
@@ -355,6 +354,8 @@ The historical checkpoint covered Draft 00 Sections 1–6. Round 8A adds a provi
 This paragraph is editorial scaffolding, not a normative definition. Keep the open issues adjacent when incorporating it into a draft.
 
 ### Next concrete work
+
+Historical sequence from the original checkpoint; see the [roadmap](roadmap.md) for current work.
 
 1. **Implement the first transport-independent slice:** create the documented workspace with `wire` and `connection`, encode/decode the three opening messages against bounded payloads, and implement pending/accepted/refused state with distinct local/peer IDs. Keep optional channel-type tails intact. Do not choose a QUIC record format implicitly.
 2. **Continue the protocol matrix:** audit WINDOW_ADJUST, DATA and EXTENDED_DATA, including extended-data accounting and maximum-packet-size interpretation; then EOF/CLOSE and REQUEST/SUCCESS/FAILURE. Use the four classifications, leaving unresolved items explicitly unclassified.

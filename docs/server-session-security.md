@@ -49,6 +49,8 @@ An [embedded SSH server](architecture.md#embedding-tatami) can map an authentica
 
 ## QUIC migration: open protocol review
 
+The [migration test plan](quic-migration.md) separates transport continuity from authorization. A successful path test cannot clear a login restriction.
+
 Keep logical identity stable across [migration (RFC 9000 §9)](https://www.rfc-editor.org/rfc/rfc9000.html#section-9). Evaluate `authorized_keys` `from=` and other source restrictions separately. NAT port rebinding is not an IP change; path validation does not authorize a new address. Refuse address-restricted QUIC logins until policy specifies how to handle both cases, including running commands.
 
 ## Planned acceptance tests

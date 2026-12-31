@@ -1,8 +1,7 @@
 # Workspace architecture
 
-Implementation: round 7B (scheduled TCP client rekey). Round 8A is a
-[QUIC bootstrap proposal](quic-bootstrap.md) under review. Open
-protocol choices are tracked in `tatami-ssh-design-state-checkpoint.md`.
+The TCP client library supports scheduled rekey and opt-in composite login.
+QUIC carries no SSH records; the [bootstrap](quic-bootstrap.md) is a proposal.
 
 All nine workspace libraries declare `no_std`; host adapters opt into `std`.
 The original seven packages are joined by `tatami_ssh_openssh_compat` (W-42)
@@ -19,7 +18,7 @@ diagnostic only.
 | Allocation permitted, no OS | `tatami_ssh_keys`, `tatami_ssh_auth`, `tatami_ssh_connection` | Always `no_std` with `alloc`; no `std` feature. `tatami_ssh_keys/ed25519` adds pure-Rust verification, fingerprints, strict SPKI conversion and SSHFP values; `known-hosts` (parser/policy over bytes) and `openssh-key` (private-key decoding from bytes) stay `no_std` and do no I/O. |
 | Portable binding state with optional host integration | `tatami_ssh_tcp`, `tatami_ssh_quic` | Always `no_std` with `alloc`; `std` exposes `io` modules. `tatami_ssh_tcp/kex` is **portable `no_std` crypto** (pure Rust, entropy injected via `rand_core`; `getrandom` only under `std`). |
 | Host-only backend | `tatami_ssh_quic/quinn-backend` | Enables `std`; pulls `quinn-proto`, `rustls`, `ring` (C/assembly), `rcgen`. Never present in default, `tcp`-only or portable builds (`check-workspace.sh` verifies both directions). |
-| Application composition | `tatami_ssh` | `client` (`std,kex`: verified TCP session establishment, scheduled rekeying, caller-driven Ed25519 `publickey` login returning a live `AuthenticatedTcpClient`) and `server` (documentation-only scaffold); `std` exposes `host::{agent,environment,files,process,pty}` (`files`: bounded reads of explicitly named files, owner-only private keys on Unix; `agent`: Unix + `kex` RFC 9987 client) and, with `kex` or `quic-diag`, `trust` (pin or `known_hosts` selection); `kex` = `tcp` + portable crypto + `known-hosts` + Ed25519 client authentication; `quic-diag` = `std` + `quic` + backend + `known-hosts` + `openssh-key`. |
+| Application composition | `tatami_ssh` | `client` (`std,kex`: verified TCP session establishment, scheduled rekeying, caller-driven Ed25519 or opt-in composite `publickey` login returning a live `AuthenticatedTcpClient`) and `server` (documentation-only scaffold); `std` exposes `host::{agent,environment,files,process,pty}` (`files`: bounded reads of explicitly named files, owner-only private keys on Unix; `agent`: Unix + `kex` RFC 9987 client) and, with `kex` or `quic-diag`, `trust` (pin or `known_hosts` selection); `kex` = `tcp` + portable crypto + `known-hosts` + Ed25519 client authentication; `quic-diag` = `std` + `quic` + backend + `known-hosts` + `openssh-key`. |
 | Command-line application | `tatami_ssh_cli` | Depends on `tatami_ssh` only; each feature forwards to the facade feature of the same name. Portable `json`/`text` modules; `std,tcp` exposes `client::probe`, `server::observe` and the `tatami`/`tatamid` binaries; `kex` (with `std`) adds `client::handshake`; `quic-diag` adds `quic_diag` and `--transport quic` to both binaries (W-35). |
 
 `alloc` provides owned collections without requiring `std`. A final application
@@ -140,7 +139,7 @@ Ed25519 client attempt with an application-supplied signer. With `std,kex`,
 `tatami_ssh::client` (`TcpSession`, `TcpPublicKeyLogin`,
 `AuthenticatedTcpClient`) composes `establish_service`, `ServiceConnection`,
 the second RFC 8308 §2.4 `EXT_INFO` opportunity, and `PublicKeyAttempt` into a
-live TCP Ed25519 login while keeping agent discovery (`host::agent::UnixAgent`
+live TCP Ed25519 or opt-in composite login while keeping agent discovery (`host::agent::UnixAgent`
 on Unix), key selection, prompts, and worker threading under caller control.
 The [OpenSSH agent login test](../crates/tatami_ssh/tests/openssh_agent_login.rs)
 proves end-to-end TCP login against stock `sshd`, `ssh-agent` and `ssh-add`
@@ -260,7 +259,7 @@ conformance.
 | `docs/openssh-cve-review.md` | Pre-release OpenSSH CVE review requirement and initial log |
 | `docs/quic-observer-readiness.md` | QUIC handshake observer: backend decision, implementation corrections, what remains for an SSH-over-QUIC observer |
 | `crates/tatami_ssh/src/host/` | Bounded file reads (`files`), Unix SSH agent client (`agent`, Unix + `kex`, 9B); future environment, process and PTY adapters |
-| `crates/tatami_ssh/src/client.rs`, `src/client/tcp.rs` (`std,kex`) | Reusable TCP client session establishment, live Ed25519 `publickey` login driver, and `AuthenticatedTcpClient` (9C) |
+| `crates/tatami_ssh/src/client.rs`, `src/client/tcp.rs` (`std,kex`) | Reusable TCP client session establishment, Ed25519 and opt-in composite `publickey` login driver, and `AuthenticatedTcpClient` (9C) |
 | `crates/tatami_ssh/src/server.rs` | Documentation-only scaffold for reusable server composition |
 | `crates/tatami_ssh/tests/openssh_agent_login.rs` (Unix, `std,kex`) | Live TCP login acceptance and negative tests against disposable stock OpenSSH `sshd`, `ssh-agent` and `ssh-add` with deleted user private key (9C) |
 | `docs/` | Architecture, decisions, protocol checkpoint and existing Draft 00 |
@@ -456,7 +455,7 @@ Only a subsequent `USERAUTH_SUCCESS` authenticates. Rejection and partial
 success end this attempt without choosing another method.
 
 **Unix SSH agent adapter (9B).** `tatami_ssh::host::agent` (Unix, `std` +
-`kex`) implements the RFC 9987 identity-list and Ed25519 signing subset over a
+`kex`) implements the RFC 9987 identity-list and signing subset (Ed25519 and enabled composites) over a
 Unix-domain socket (`UnixAgent::connect` with explicit `AgentSource` discovery
 or `UnixAgent::from_stream`). Message bodies and identity counts are bounded
 before allocation (`MAX_MESSAGE_BYTES = 256 KiB`, `MAX_IDENTITIES = 256`),
@@ -537,48 +536,16 @@ for key-size/import limits and the [verified gates](../README.md#checks).
 
 ### Next implementation slices
 
+The [canonical roadmap](roadmap.md) orders the remaining work. The [checked TCP contract](agent-and-key-policy.md#checked-tcp-policy) belongs at the facade; clocks, sockets and workers stay outside the portable evaluator.
+
 All slices retain W-44: no SSH transport compression, including at rekey,
 after user authentication, or in the proposed QUIC record layer.
 
-1. **[TCP rekey scheduling](tcp-rekey.md) (7B, implemented):** portable
-   scheduling and a blocking driver after client service acceptance, including
-   nonterminal `drive_until` wake-ups and the pre-`USERAUTH_SUCCESS` `EXT_INFO`
-   gate (9C).
-2. **QUIC mapping proposal and implementation:** [Round 8A](quic-bootstrap.md)
-   proposes client-opened stream 0, length-prefixed identification content
-   from `tatami_ssh_wire::ident` and bounded SSH messages. Framing and state
-   belong in `tatami_ssh_quic`, not the shared codec or TCP binding. Review
-   the exporter binding and userauth inputs (8B), then channel/stream
-   association (one channel per
-   bidirectional stream, in-stream normal/extended data), ordering and error
-   handling — security-sensitive binding decisions recorded in the
-   checkpoint and reviewed before code. Observer (b) starts only then.
-3. **Hostname resolution review:** an explicit shared interface replacing
-   synchronous `ToSocketAddrs` (TCP) and first-returned-address (QUIC);
-   deadlines, cancellation, A/AAAA ordering/racing, caching, hosts files,
-   search domains, split DNS; explicit DNSSEC/SSHFP policy (an AD bit from an
-   arbitrary resolver is not validation); DNS I/O outside the portable core;
-   a pure-Rust stub resolver evaluated, none selected.
-4. **First authenticated command:** [Round 9](agent-and-key-policy.md) has the
-   portable `publickey` attempt (9A), Unix agent adapter (9B), and live TCP
-   Ed25519 login against stock OpenSSH (9C) implemented; post-quantum composite
-   signatures (9D) and CLI login flags remain planned.
-   The [proposed server session policy](server-session-security.md) defines
-   launch and cleanup conditions for a same-account fixture before multi-user
-   privilege separation. After login, test one non-PTY `session` channel with
-   `exec`, data, window accounting (EID 3878), stdout/stderr, `EOF`/`CLOSE`
-   and exit status against OpenSSH, then over QUIC.
-5. **[Git server and SSHFS interoperability](#git-server-and-sshfs-interoperability):**
-   Git hosting via authenticated non-PTY `exec` and SSHFS mounts via the
-   SFTP v3 subsystem (W-25).
-
-PTY/`shell` and forwarding/SOCKS remain separate milestones. A second cipher
-and `hmac-sha2-256` require a specified negotiation path (W-30 gap).
-
-A native agent daemon and agent forwarding are independent later milestones.
-Deferred host-identity work: encrypted host keys, server host-key signing via agents/HSMs,
-`@cert-authority` and host certificates, implicit `~/.ssh` files and
-enrollment, SSHFP/DNSSEC verification.
+Both [TCP composites](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability)
+passed host-only, user-only and combined logins. The combined cases include
+client-requested protected rekey after login. Live automatic and peer-initiated
+rekeys under sustained command traffic remain 10B work. A second cipher and
+`hmac-sha2-256` require a specified negotiation path (W-30 gap).
 
 The workspace still deliberately does not define QUIC record framing, window
 mapping, stream association, session-binding construction or a crypto

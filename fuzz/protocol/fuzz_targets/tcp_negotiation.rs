@@ -22,6 +22,10 @@
 //!          all six markers, unknown names, fuzz names, empty lists), flags
 //! ```
 //!
+//! The proposal cookie doubles as a bounded facade policy: requirements,
+//! admin/revoked/unavailable/granted masks, clock, rotation, omission mask,
+//! then eight class bytes. This does not consume any server-list bytes.
+//!
 //! # Oracles
 //!
 //! - `negotiate(client, server)` equals an INDEPENDENT model of RFC 4253
@@ -57,7 +61,12 @@
 //! - `NegotiationError::code()` is from the closed six-string set and
 //!   `Display` is non-empty for every error and direction.
 
+use std::time::Duration;
+
 use libfuzzer_sys::fuzz_target;
+use tatami_ssh::policy::{
+    Candidate, Class, Grant, PolicyError, Requirements, Selection, TcpPolicy,
+};
 use tatami_ssh_fuzz_protocol::kex_support::lists::{CLASSICAL, HYBRID, Lists, gen_lists, methods};
 use tatami_ssh_fuzz_protocol::kex_support::negotiate_ref;
 use tatami_ssh_fuzz_protocol::tcp_support::Cursor;
@@ -237,6 +246,122 @@ fn gen_host_key_algorithms(cur: &mut Cursor<'_>) -> HostKeyAlgorithms {
     }
 }
 
+// Model eligibility as sets of inventory slots, independently of the
+// facade's permission checks, sorting, and scheme introspection.
+fn check_compilation(b: [u8; 16]) -> Option<(KexPolicy, HostKeyAlgorithms)> {
+    use Class::*;
+    use Selection::*;
+    use SignatureScheme::{Ed25519, MlDsa44Ed25519 as C44, MlDsa87P384 as C87};
+    let slots = [
+        Kex(KexMethod::MlKem768X25519),
+        Kex(KexMethod::Curve25519),
+        Host(Ed25519),
+        Host(C44),
+        Host(C87),
+        User(Ed25519),
+        User(C44),
+        User(C87),
+    ];
+    let req = Requirements {
+        require_hybrid: b[0] & 1 != 0,
+        composite_host: b[0] & 2 != 0,
+        composite_user: b[0] & 4 != 0,
+        exclude_small_standalone: b[0] & 8 != 0,
+        exclude_small_components: b[0] & 16 != 0,
+    };
+    let tiers = [Allowed, Recommended, Deprecated, ExplicitOnly, Prohibited];
+    let class = |i: usize| tiers[usize::from(b[8 + i]) % tiers.len()];
+    let mut order = [0usize, 1, 2, 3, 4, 5, 6, 7];
+    order.rotate_left(usize::from(b[6] % 8));
+    let rules = order.into_iter().filter(|i| b[7] & (1 << i) == 0).map(|i| {
+        let mut rule = Candidate::new(slots[i], class(i), "local", "test");
+        rule.admin_denied = b[1] & (1 << i) != 0;
+        rule.revoked = b[2] & (1 << i) != 0;
+        rule
+    });
+    let mut policy = TcpPolicy::new("HOST.example", 2222, req, rules).unwrap();
+    let now = b[5] % 12;
+    let mut blocked = b[1] | b[2] | b[3] | b[7];
+    for (bit, mask) in [(1, 0x02), (2, 0x04), (4, 0x20), (8, 0x26), (16, 0x6f)] {
+        if b[0] & bit != 0 {
+            blocked |= mask;
+        }
+    }
+    if !cfg!(feature = "composite-44") {
+        blocked |= 0x48;
+    }
+    if !cfg!(feature = "composite-87") {
+        blocked |= 0x90;
+    }
+    let deadline = |i: usize| Duration::from_secs(i as u64 + 2);
+    for (i, &selection) in slots.iter().enumerate() {
+        let bit = 1 << i;
+        if class(i) != ExplicitOnly || b[7] & bit != 0 {
+            continue;
+        }
+        if b[4] & bit != 0 {
+            let grant = Grant {
+                host: "host.example",
+                port: if b[5] & 128 == 0 { 2222 } else { 22 },
+                selection,
+            };
+            let result = policy.add_grant(grant, deadline(i), "local", "migration");
+            if grant.port == 22 {
+                assert_eq!(result, Err(PolicyError::GrantMismatch(selection)));
+            } else {
+                result.unwrap();
+                if now != 11 && usize::from(now) < i + 2 {
+                    continue;
+                }
+            }
+        }
+        blocked |= bit;
+    }
+    let result = policy.compile((now != 11).then(|| Duration::from_secs(now.into())), |s| {
+        let i = slots.iter().position(|&slot| slot == s).unwrap();
+        b[3] & (1 << i) == 0
+    });
+    let mut methods = Vec::new();
+    let mut hosts = Vec::new();
+    let mut user = None;
+    let mut expiry = None;
+    for tier in [Recommended, Allowed, Deprecated, ExplicitOnly] {
+        for i in order {
+            if blocked & (1 << i) != 0 || class(i) != tier {
+                continue;
+            }
+            match slots[i] {
+                Kex(k) => methods.push(k),
+                Host(h) => hosts.push(h),
+                User(u) if user.is_none() => user = Some(u),
+                User(_) => continue,
+            }
+            if tier == ExplicitOnly {
+                expiry = Some(deadline(i).min(expiry.unwrap_or(Duration::MAX)));
+            }
+        }
+    }
+    if methods.is_empty() || hosts.is_empty() || user.is_none() {
+        assert!(result.is_err(), "empty role must not restore defaults");
+        return None;
+    }
+    let expected = match methods.as_slice() {
+        [KexMethod::MlKem768X25519] => KexPolicy::RequireHybrid,
+        [KexMethod::Curve25519] => KexPolicy::ClassicalOnly,
+        [KexMethod::MlKem768X25519, KexMethod::Curve25519] => KexPolicy::PreferHybrid,
+        _ => {
+            assert_eq!(result.unwrap_err(), PolicyError::UnrepresentableKexOrder);
+            return None;
+        }
+    };
+    let compiled = result.unwrap();
+    assert_eq!(compiled.kex_policy(), expected);
+    assert_eq!(compiled.host_algorithms().as_slice(), hosts);
+    assert_eq!(Some(compiled.user_scheme()), user);
+    assert_eq!(compiled.valid_until(), expiry);
+    Some((compiled.kex_policy(), compiled.host_algorithms()))
+}
+
 fn check_proposal(
     cookie: [u8; 16],
     ext_info: bool,
@@ -385,6 +510,16 @@ fuzz_target!(|data: &[u8]| {
         };
         let server = gen_lists(&mut cur);
         check_proposal(cookie, flags & 2 != 0, flags & 4 != 0, host_keys, &server);
+        if let Some((policy, hosts)) = check_compilation(cookie) {
+            check_policy(
+                cookie,
+                policy,
+                flags & 2 != 0,
+                flags & 4 != 0,
+                hosts,
+                &server,
+            );
+        }
     } else {
         let client = gen_lists(&mut cur);
         let server = gen_lists(&mut cur);

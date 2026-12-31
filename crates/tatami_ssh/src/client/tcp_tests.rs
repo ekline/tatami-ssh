@@ -641,7 +641,11 @@ mod composite {
             hold_busy(&mut core, &case.prefix(false), 0);
             let req = case.sign_request(&mut core);
             banner_then_rekey(&mut core);
-            assert!(matches!(poll(&mut core), Ok(CoreProgress::Idle)));
+            let mut observed = Vec::new();
+            let until = core.clock.now() + Duration::from_millis(50);
+            let result = core.step_observing(until, |conn| observed.push(conn.rekey_count));
+            assert!(matches!(result, Ok(CoreProgress::Idle)));
+            assert_eq!(observed, [2]);
             let conn = core.connection.as_mut().unwrap();
             assert_eq!(conn.rekey_count, 2);
             assert_eq!(conn.sent.len(), 1);

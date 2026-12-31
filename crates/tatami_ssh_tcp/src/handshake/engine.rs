@@ -67,6 +67,10 @@ impl Exchange {
         }
     }
 
+    pub(super) fn has_pending_keys(&self) -> bool {
+        self.keys.is_some()
+    }
+
     /// The negotiation result, once the peer's proposal was accepted.
     pub(super) const fn negotiated(&self) -> Option<&Negotiated> {
         self.negotiated.as_ref()

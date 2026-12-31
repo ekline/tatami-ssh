@@ -120,7 +120,13 @@ def lists(cookie_seed, kex, hk, ec, es, mc, ms, cc, cs, lc=(), ls=(), flags=0, r
 
 AEAD_SERVER = dict(hk=(0,), ec=(0,), es=(0,), mc=(0,), ms=(0,), cc=(0,), cs=(0,))
 
+# Strict hybrid, explicit C44 host (deadline 5), independent C87 user.
+STRICT = bytes([7, 0, 0, 0, 8, 4, 0, 0x50, 0, 0, 0, 3, 0, 0, 0, 0])
+PEER = lists(54, (12, 7, 9), **dict(AEAD_SERVER, hk=(6, 0)))
 NEGOTIATION = {
+    "policy_mixed": u8(7) + STRICT + PEER,
+    "policy_expired": u8(7) + STRICT[:5] + u8(5) + STRICT[6:] + PEER,
+    "policy_classical_first": u8(7) + bytes(6) + u8(1) + bytes(9) + PEER,
     # Prefer/Require select hybrid even though the server guessed classical;
     # ClassicalOnly accepts that guess. The marker is never a method.
     "proposal_classical_guess_before_hybrid": u8(0x07) + lcg_bytes(16, 50) + lists(51, (7, 0, 12, 11), flags=1, **AEAD_SERVER),

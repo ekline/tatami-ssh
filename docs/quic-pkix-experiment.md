@@ -1,6 +1,6 @@
 # PKIX server authentication and session binding for SSH over QUIC
 
-**Proposed experiment · 30 December 2026.** [Round 8B](quic-bootstrap.md#5-round-8b-session-binding-review) remains the raw-public-key (RPK) control. P-04 stays open. The [implementation stop](quic-bootstrap.md#receiver-transitions) at binding inputs ready remains in force. This note proposes tests for later review. It changes no default, wire assignment, or Round 9 milestone.
+**Proposed experiment · 30 December 2026.** [Round 8B](quic-bootstrap.md#5-round-8b-session-binding-review) remains the raw-public-key (RPK) control. P-04 stays open. The [implementation stop](quic-bootstrap.md#receiver-transitions) at binding inputs ready remains in force. This note proposes tests for later review. It changes no default or wire assignment. Follow the [9E review gates](quic-bootstrap.md#binding-review-plan); use synthetic vectors until approval and only a test label for live exporter comparisons.
 
 ## What we should test
 
@@ -27,7 +27,7 @@ For the first comparison use an Ed25519 test leaf and the canonical SSH public-k
 
 Give incompatible PKIX trials distinct private [experimental labels](https://www.rfc-editor.org/rfc/rfc5705.html#section-4) and distinct versioned ALPNs if exercised on the wire. For offline comparisons, vary one input at a time on a fixed synthetic fixture. The profile-specific ALPN already distinguishes these trials. Keep actual names and registrations open.
 
-Use exact validated identification payloads in client/server order, including spaces and comments, excluding CRLF and record framing. Each field has a four-octet big-endian byte count. Pass the concatenation directly, with no outer wrapper or prehash. Request 32 octets from the provider. Never use the early exporter or repurpose the fixed [RFC 9266 channel binding](https://www.rfc-editor.org/rfc/rfc9266.html#section-2).
+Use exact validated identification payloads in client/server order, including spaces and comments, excluding CRLF and record framing. Each field has a four-octet big-endian byte count. Pass the concatenation directly, with no outer wrapper or prehash. For these comparison fixtures request 32 octets from the provider, not a universal SID length. Never use the early exporter or repurpose the fixed [RFC 9266 channel binding](https://www.rfc-editor.org/rfc/rfc9266.html#section-2).
 
 If a repeated TLS key proves necessary without an SSH mapping, compare the exact leaf SPKI DER. Define accepted parameters and extraction before testing. Repeating the entire leaf DER adds certificate-instance coupling. Neither construction binds a particular name among several SANs. Never serialize the locally built chain, trust anchors, local aliases, or current path. If two services sharing one certificate need distinct authorization, specify how both ends agree on a service identifier before adding it to the context.
 

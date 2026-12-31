@@ -191,6 +191,12 @@ impl ServiceTransport {
 }
 
 impl ScheduledTransport {
+    /// Number of successfully committed rekeys since service acceptance.
+    /// Excludes the initial exchange and any pending or failed exchange.
+    pub fn completed_rekeys(&self) -> u64 {
+        self.inner.completed_rekeys
+    }
+
     /// Absolute age wake-up, or the fixed completion deadline during rekey.
     pub fn next_wakeup(&self) -> Duration {
         self.wakeup
@@ -290,9 +296,23 @@ impl ScheduledTransport {
     ) -> Result<ServiceStep, ScheduleError> {
         loop {
             if let Some(event) = self.step_one(now, rng)? {
+                if matches!(event, ServiceStep::Rekeyed) {
+                    self.commit_rekey(now)?;
+                }
                 return Ok(event);
             }
         }
+    }
+
+    // Rekeyed is provisional until the caller checks its hard deadline and
+    // the old completion deadline, including time spent opening peer NEWKEYS.
+    pub(crate) fn commit_rekey(&mut self, now: Duration) -> Result<(), ScheduleError> {
+        self.run(now, |s| {
+            if now >= deadline(s.sent.installed_at, s.policy.max_age)? {
+                return Err(ScheduleError::TimedOut);
+            }
+            Ok(s.inner.commit_rekey()?)
+        })
     }
 
     // The blocking driver samples its clock between even unreported packets.
@@ -311,11 +331,6 @@ impl ScheduledTransport {
                 s.sent.installed_at = now;
             }
             if matches!(action, Some(ServiceStep::Rekeyed)) {
-                // If the outbound key already aged out, immediately starting
-                // another exchange could starve a pending send indefinitely.
-                if now >= deadline(s.sent.installed_at, s.policy.max_age)? {
-                    return Err(ScheduleError::TimedOut);
-                }
                 s.received.installed_at = now;
             }
             if !was_active && s.inner.is_rekeying() {
@@ -323,9 +338,6 @@ impl ScheduledTransport {
                 s.wakeup = deadline(now, s.policy.completion_timeout)?;
             }
             s.evaluate(now)?;
-            if matches!(action, Some(ServiceStep::Rekeyed)) {
-                s.inner.commit_rekey()?;
-            }
             Ok(action)
         })
     }
@@ -427,6 +439,7 @@ impl ScheduledTransport {
 fn inbound_packets_needed(core: &Core) -> Option<u64> {
     match core.phase {
         Phase::Established | Phase::ServerKexInit => Some(3),
+        Phase::EcdhReply if core.exchange.has_pending_keys() => Some(1),
         Phase::EcdhReply => Some(2 + u64::from(core.exchange.wrong_guess_pending())),
         Phase::ServerNewKeys => Some(1),
         Phase::ServerIdentification | Phase::TrustDecision | Phase::Service | Phase::Finished => {

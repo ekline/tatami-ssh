@@ -109,6 +109,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::ControlFlow;
 
 use rand_core::CryptoRngCore;
 use tatami_ssh_keys::provider::SignatureProvider;
@@ -386,6 +387,10 @@ impl ClientHandshake {
         if let Some(step) = self.step_until_service() {
             return step;
         }
+        self.finish_diagnostic()
+    }
+
+    pub(crate) fn finish_diagnostic(&mut self) -> Step {
         match self
             .core
             .send_disconnect(disconnect_reason::BY_APPLICATION, COMPLETE_DESCRIPTION)
@@ -407,39 +412,46 @@ impl ClientHandshake {
     /// input is consumed until the caller takes the transport with [`Self::into_service`].
     pub fn step_until_service(&mut self) -> Option<Step> {
         loop {
-            if self.core.link.has_output() {
-                return Some(Step::Send);
+            if let ControlFlow::Break(step) = self.step_once() {
+                return step;
             }
-            if let Some(o) = &self.outcome {
-                return Some(Step::Finished(Box::new(o.clone())));
-            }
-            if let Some(o) = self.pending_outcome.take() {
-                self.finish(o);
-                continue;
-            }
-            let flow = match self.core.phase {
-                Phase::ServerIdentification => self.step_identification(),
-                Phase::ServerKexInit => self.step_message(Self::handle_before_kexinit),
-                Phase::EcdhReply | Phase::ServerNewKeys => {
-                    self.step_message(Self::handle_kex_message)
+        }
+    }
+
+    // Let the blocking driver check time between coalesced packets.
+    pub(crate) fn step_once(&mut self) -> ControlFlow<Option<Step>> {
+        if self.core.link.has_output() {
+            return ControlFlow::Break(Some(Step::Send));
+        }
+        if let Some(o) = &self.outcome {
+            return ControlFlow::Break(Some(Step::Finished(Box::new(o.clone()))));
+        }
+        if let Some(o) = self.pending_outcome.take() {
+            self.finish(o);
+            return ControlFlow::Continue(());
+        }
+        let flow = match self.core.phase {
+            Phase::ServerIdentification => self.step_identification(),
+            Phase::ServerKexInit => self.step_message(Self::handle_before_kexinit),
+            Phase::EcdhReply | Phase::ServerNewKeys => self.step_message(Self::handle_kex_message),
+            Phase::TrustDecision => match &self.identity {
+                Some(identity) => {
+                    return ControlFlow::Break(Some(Step::TrustDecisionRequired(identity.clone())));
                 }
-                Phase::TrustDecision => match &self.identity {
-                    Some(identity) => {
-                        return Some(Step::TrustDecisionRequired(identity.clone()));
-                    }
-                    // Only a verified reply enters this phase, and it
-                    // supplies the identity in the same step.
-                    None => self.unexpected(msg::KEX_ECDH_REPLY),
-                },
-                Phase::Service if self.record.service_accepted.is_some() => return None,
-                Phase::Service => self.step_message(Self::handle_service_message),
-                Phase::Established => unreachable!("owned by the accepted service"),
-                Phase::Finished => unreachable!("finished without an outcome"),
-            };
-            match flow {
-                Flow::Continue => {}
-                Flow::NeedMore => return Some(Step::NeedMore),
+                // Only a verified reply enters this phase, and it
+                // supplies the identity in the same step.
+                None => self.unexpected(msg::KEX_ECDH_REPLY),
+            },
+            Phase::Service if self.record.service_accepted.is_some() => {
+                return ControlFlow::Break(None);
             }
+            Phase::Service => self.step_message(Self::handle_service_message),
+            Phase::Established => unreachable!("owned by the accepted service"),
+            Phase::Finished => unreachable!("finished without an outcome"),
+        };
+        match flow {
+            Flow::Continue => ControlFlow::Continue(()),
+            Flow::NeedMore => ControlFlow::Break(Some(Step::NeedMore)),
         }
     }
 

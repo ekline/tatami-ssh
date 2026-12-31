@@ -6,6 +6,19 @@
 
 [Future PKIX authentication](tatami-ssh-long-term-goals.md#2-explore-pkix-server-authentication-for-ssh-over-quic) is a separate research question. The profile below still requires a raw public key. See the [PKIX experiment plan](quic-pkix-experiment.md) for the separate certificate trial and its evidence requirements.
 
+## Binding review plan
+
+**9E experiments, not implementation results.** After [dependency triage](crypto-provider-audit.md#quic-dependency-review), test direct SSH over QUIC with the existing Quinn/rustls/ring family. Keep these boundaries distinct:
+
+1. **Provider adapter.** For each full handshake record actual TLS group, `CertificateVerify` scheme, credential type, validated identity and regular exporter availability separately. Compare [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) `X25519MLKEM768` and `SecP384r1MLKEM1024` where supported. Separate unsupported, untested and failed cases. TCP composites prove nothing about TLS.
+2. **Versioned profile.** Fix credential requirements, label, ordered fields, canonical encoding, output length and failure rules together. Select exactly one profile before connecting. Preserve the [RPK v0 example](#public-synthetic-example) unchanged. Compare [PKIX with and without a repeated leaf key](quic-pkix-experiment.md#which-bytes-belong-in-the-exporter-context) using distinct experimental ALPNs and labels for incompatible trials. Test wrong names and invalid chains. No caller-defined fields, early exporter, 0-RTT, resumption, fallback or weaker trust retry.
+3. **Readiness.** Enforce §1 independently of provider availability. Exercise test-only client-opened stream 0, bounded records, exact identifications, partial I/O, ordering and fatal errors. Stop at **binding inputs ready** pending independent P-04 review: no dummy SID, live SSH derivation, service acceptance or userauth. Compare regular [RFC 8446 §7.5](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.5) outputs only in memory under a test-only label, including [migration](quic-migration.md). Use synthetic offline vectors for proposed bindings.
+4. **Authentication boundary.** After approval pass an opaque SID, never TLS secrets or general exporter access. Only RPK v0 fixes 32 bytes here; do not bake that size into shared code. Each future exporter purpose needs its own reviewed label and specification. Resolve service identity with shared certificates, destination-restricted agent proofs and how peers demonstrate agreement before relying on them.
+
+### Incremental credit experiment
+
+Use generic test records, not live authentication. Start with 4,096 bytes each of stream and connection credit; reduce each independently, fragment records and account cumulatively for identification, service and query bytes. With a 256-byte username the [signed payload maxima](tatami-ssh-pqc-roadmap.md#9d1--offline-infrastructure) are 4,206 and 7,795 bytes, or 4,210 and 7,799 with the proposed prefix. Check both with 32- and 1,024-byte SIDs: only signing input length changes. Consume into bounded storage and return credit before the full record arrives or both sides can stall. Require control progress under channel pressure. Maximum fixtures alone do not justify increasing startup credit.
+
 ## 1. Transport and trust gate
 
 - Use QUIC v1 directly over UDP, without HTTP/3. Default to configurable port **22**. [IANA assigns UDP/22 to SSH](https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.xhtml?page=1); that does not standardize this binding.

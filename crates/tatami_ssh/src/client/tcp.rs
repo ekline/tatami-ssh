@@ -4,6 +4,9 @@
 //! with `tatami_ssh_auth::PublicKeyAttempt`. Agent discovery, key selection,
 //! confirmation prompts, and worker threading remain under caller control.
 //!
+//! For enforced endpoint policy use [`checked::CheckedPlan`]. The lower-level
+//! entry points below leave selection, trust composition and expiry to the caller.
+//!
 //! # Typical call sequence
 //!
 //! 1. Call [`TcpSession::connect`] (or [`TcpSession::establish`] on an existing
@@ -93,6 +96,9 @@
 //! ```
 
 use alloc::boxed::Box;
+#[path = "checked.rs"]
+pub mod checked;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -512,7 +518,7 @@ impl AuthenticatedTcpClient {
     }
 }
 
-/// Caller-driven live Ed25519 `publickey` authentication state machine over an
+/// Caller-driven live `publickey` authentication state machine over an
 /// established [`ServiceConnection`].
 pub struct TcpPublicKeyLogin {
     core: LoginCore<ServiceConnection, RealClock>,
@@ -547,7 +553,21 @@ impl TcpPublicKeyLogin {
     /// short `poll_until` interval so banners, peer rekeys, and rekey timers
     /// continue progressing without closing the connection.
     pub fn step(&mut self, poll_until: Instant) -> Result<LoginProgress, LoginError> {
-        match self.core.step(poll_until)? {
+        self.step_observing(poll_until, |_| {})
+    }
+
+    fn step_observing(
+        &mut self,
+        poll_until: Instant,
+        mut on_rekey: impl FnMut(&ScheduledTransport),
+    ) -> Result<LoginProgress, LoginError> {
+        match self.core.step_observing(poll_until, |connection| {
+            on_rekey(
+                connection
+                    .transport()
+                    .expect("completed rekey on live connection"),
+            );
+        })? {
             CoreProgress::Banner {
                 message,
                 language_tag,
@@ -598,12 +618,12 @@ impl TcpPublicKeyLogin {
 pub enum IdentitySelectError {
     /// The agent reported zero identities.
     EmptyAgent,
-    /// The agent reported identities, none of which is a supported Ed25519 key.
+    /// The agent reported identities, none of which is a supported user key.
     NoSupportedIdentities {
         /// Total identities advertised by the agent.
         total: usize,
     },
-    /// The agent holds supported Ed25519 keys, but none matched
+    /// The agent holds supported user keys, but none matched
     /// `expected_key_blob`.
     IdentityNotFound,
 }
@@ -615,10 +635,10 @@ impl fmt::Display for IdentitySelectError {
             Self::EmptyAgent => f.write_str("SSH agent holds no identities"),
             Self::NoSupportedIdentities { total } => write!(
                 f,
-                "SSH agent holds {total} identities, none of which is a supported Ed25519 key"
+                "SSH agent holds {total} identities, none of which is a supported user key"
             ),
             Self::IdentityNotFound => {
-                f.write_str("requested Ed25519 user key is not loaded in the SSH agent")
+                f.write_str("requested user key is not loaded in the SSH agent")
             }
         }
     }
@@ -807,7 +827,16 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
         }
     }
 
+    #[cfg(test)]
     fn step(&mut self, poll_until: Instant) -> Result<CoreProgress<C>, LoginError> {
+        self.step_observing(poll_until, |_| {})
+    }
+
+    fn step_observing(
+        &mut self,
+        poll_until: Instant,
+        mut on_rekey: impl FnMut(&C),
+    ) -> Result<CoreProgress<C>, LoginError> {
         loop {
             self.check_active()?;
 
@@ -878,6 +907,8 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
                     return Ok(CoreProgress::Idle);
                 }
                 DriveOutcome::Event(ServiceEvent::Rekeyed) => {
+                    // Report each commit, even if several rekeys occur in one poll.
+                    on_rekey(self.connection.as_ref().expect("live connection"));
                     // Retry any pending send immediately after rekey finishes.
                     continue;
                 }

@@ -105,6 +105,9 @@ pub(crate) fn write_all_by<C: Conn, K: Clock>(
         let remaining = remaining_until(clock, deadline)
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "deadline passed"))?;
         conn.set_write_timeout(Some(remaining))?;
+        if remaining_until(clock, deadline).is_none() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         match conn.write(&data[written..]) {
             Ok(0) => {
                 return Err(io::Error::new(

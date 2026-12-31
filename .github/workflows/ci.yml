@@ -94,7 +94,7 @@ jobs:
           EOF
 
   openssh-composite:
-    name: OpenSSH 10.7p2 composite login (9D.2)
+    name: OpenSSH 10.7p2 composite login and checked rotation (9D.2–9D.3)
     runs-on: ubuntu-24.04
     container: debian:trixie-slim
     steps:
@@ -108,7 +108,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build pinned OpenSSH and require all six composite logins
+      - name: Require six composite controls and both checked rotation sequences
         run: |
           # An invalid but unlocked password hash keeps the account eligible for public keys.
           useradd --create-home --shell /bin/sh --password NP tatami-test

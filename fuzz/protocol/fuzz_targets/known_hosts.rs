@@ -64,6 +64,9 @@
 //!      reversing the lines keeps the outcome code; appending an applicable
 //!      `@revoked` line for the offered key turns any decision into
 //!      `Revoked` at that line; a CA line with the offered key never trusts.
+//!    - `TrustSnapshot` combines two files split at byte 2's position,
+//!      with a matching or unrelated pin. Check source-local line numbers,
+//!      refusal precedence and mandatory parse failures even with a pin.
 //!    - `glob_match` equals `glob_ref`.
 //!
 //!    Exact semantics (OpenSSH `ssh-keygen -F` agreement, limits, bounded
@@ -76,6 +79,7 @@ use std::sync::OnceLock;
 
 use ed25519_dalek::SigningKey;
 use libfuzzer_sys::fuzz_target;
+use tatami_ssh::policy::{TrustError, TrustSnapshot};
 use tatami_ssh_fuzz_protocol::keys_support::{
     b64_encode, composite_key, ed25519_blob, fixtures, glob_ref, hmac_sha1, ssh_string,
 };
@@ -263,11 +267,67 @@ fn decide(text: &str, lookup: usize, offered: usize) -> TrustDecision {
     // Presented keys are parsed before any decision (handshake, QUIC).
     let presented = HostKey::parse(blob).expect("only parseable keys reach decide");
     assert_eq!(presented.algorithm(), ALG[offered].as_bytes());
-    policy.decide(&HostIdentity {
+    policy.decide(&identity(offered))
+}
+
+fn identity(offered: usize) -> HostIdentity<'static> {
+    let blob = &keys()[offered];
+    HostIdentity {
         algorithm: ALG[offered].as_bytes(),
         blob,
         sha256: Sha256Fingerprint::of_blob(blob),
-    })
+    }
+}
+
+fn check_snapshot(lines: &[Line], split: usize, lookup: usize, offered: usize, pinned: bool) {
+    use TrustDecision::{Trusted, Untrusted};
+    use UntrustedReason::*;
+    let (host, port, _) = LOOKUPS[lookup];
+    let id = identity(offered);
+    let pin = if pinned {
+        id.sha256
+    } else {
+        identity((offered + 1) % 3).sha256
+    };
+    let (a, b) = lines.split_at(split);
+    let left = render(a);
+    let right = render(b);
+    let files = [("left", left.as_bytes()), ("right", right.as_bytes())];
+    let snapshot = TrustSnapshot::new(host, port, &[pin], &files).unwrap();
+    let choices = [
+        (expected(a, lookup, offered), Some("left")),
+        (expected(b, lookup, offered), Some("right")),
+    ];
+    // First source wins ties, including multiple applicable revocations.
+    let mut want = choices
+        .into_iter()
+        .min_by_key(|(decision, _)| match decision {
+            Untrusted {
+                reason: Revoked { .. },
+            } => 0,
+            Trusted { .. } => 1,
+            Untrusted {
+                reason: KeyChanged { .. },
+            } => 2,
+            Untrusted {
+                reason: NoKeyForAlgorithm,
+            } => 3,
+            Untrusted {
+                reason: CertificateAuthorityOnly,
+            } => 4,
+            _ => 5,
+        })
+        .unwrap();
+    if pinned && matches!(want.0, Untrusted { reason } if !matches!(reason, Revoked { .. })) {
+        want = (
+            Trusted {
+                source: TrustSource::PinnedFingerprint,
+            },
+            None,
+        );
+    }
+    assert_eq!(snapshot.decide_with_source(&id), want);
+    assert_eq!(snapshot.decide(&id), want.0);
 }
 
 fn render(lines: &[Line]) -> String {
@@ -370,6 +430,18 @@ fuzz_target!(|data: &[u8]| {
             }),
             "{text}"
         );
+        let (host, port, _) = LOOKUPS[lookup];
+        let files = [("valid", b"".as_slice()), ("broken", text.as_bytes())];
+        assert_eq!(
+            TrustSnapshot::new(host, port, &[identity(offered).sha256], &files).unwrap_err(),
+            TrustError::KnownHosts {
+                source: "broken".into(),
+                error: KnownHostsError::Malformed {
+                    line: bad_at + 1,
+                    what: kind
+                },
+            }
+        );
         return;
     }
 
@@ -443,6 +515,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
+    check_snapshot(&lines, bad_at, lookup, offered, flags & 0x20 != 0);
     let got = decide(&text, lookup, offered);
     assert_eq!(
         got,

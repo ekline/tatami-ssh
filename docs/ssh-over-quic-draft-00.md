@@ -278,9 +278,15 @@ In conventional SSH, the session identifier is derived from the initial SSH key 
 
 A QUIC connection does not perform the RFC 4253 key exchange and therefore does not naturally produce the same SSH exchange hash.
 
-Tatami consequently investigates an SSH/QUIC-specific session-binding construction based on the established TLS/QUIC security context. A TLS exporter with an SSH-specific context is a leading candidate, but the exact construction remains subject to protocol analysis and implementation testing.
+Tatami consequently investigates an SSH/QUIC-specific session-binding construction based on the established TLS/QUIC security context. A regular [TLS 1.3 exporter (RFC 8446 §7.5)](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.5) with an SSH-specific context is a leading candidate, but the exact construction remains subject to protocol analysis and implementation testing.
 
 The binding must also explicitly account for the SSH identification exchange. The fact that the RFC 4253 exchange hash includes the client and server identification strings means that simply discarding those strings would change an important part of the SSH security model.
+
+The [RPK candidate and public vectors](quic-bootstrap.md#derivation-and-encoding) use ordered SSH strings. Selected ALPN identifies the agreed profile, not an offer. Exact client and server identifications bind application bytes outside the TLS transcript; fixed role order prevents ambiguity. The canonical SSH host blob makes the authenticated raw key explicit in SSH form. Record headers are framing, not identity. Local trust paths and aliases need not agree, and addresses, connection IDs and key phases can change during one session.
+
+The [certificate trials](quic-pkix-experiment.md#which-bytes-belong-in-the-exporter-context) compare repeating the authenticated leaf key for SSH identity continuity with omitting it: the full handshake already commits to the credential through server Finished, and omission avoids requiring an SSH encoding for every TLS key. Neither selects a particular service among names on a shared certificate. Agreement on that service and proof of binding agreement remain open.
+
+An ALPN registration would identify a wire protocol. Exporter-label registration is a separate consideration for purpose separation; a new exporter purpose needs its own label and specification. Experimental identifiers imply neither registration.
 
 The resulting architecture is therefore:
 
@@ -482,7 +488,7 @@ After verifying client Finished, the server validates `V_C` and promptly sends `
 
 Process each direction in order, not by read boundaries or inferred peer timing. Keep a bounded suffix under backpressure; apply no authentication effects before handoff. Discard pending data and close on malformed or out-of-phase records when processed, or on timeout (proposed application error `0x01`). The base grammar admits no other bootstrap messages.
 
-Implementation stops at binding inputs ready pending Round 8B (§5.3). A separate SSH host proof for agent use is a review question, not a record in this grammar. Channel opening, window mapping and cross-stream ordering remain open.
+Implementation stops at binding inputs ready pending independent binding review (§5.3). A separate SSH host proof for agent use is a review question, not a record in this grammar. Channel opening, window mapping and cross-stream ordering remain open.
 
 ### 7.4. Stream limits and user authentication
 
@@ -492,9 +498,9 @@ After success the server SHOULD promptly grant sufficient credit for operations 
 
 The client MUST NOT initiate a channel stream until it has processed `SSH_MSG_USERAUTH_SUCCESS` and has sufficient QUIC stream credit. Neither condition implies the other. Stream credit does not authorize a channel or an operation on it. Each endpoint MUST enforce SSH admission policy independently.
 
-## Appendix A. Implementation Status and Evidence (2026-09-20, updated 2026-09-26)
+## Appendix A. Implementation Status and Evidence (2026-09-20, updated 2026-12-31)
 
-This appendix records what the Tatami implementation has actually done as of round 5, so that later sections of this document can cite implementation experience rather than intent. It is a status report inside an Informational draft intended for the Independent Submission Stream; nothing here has been adopted, reviewed or accepted by any IETF working group, and no interoperability with any implementation other than OpenSSH (TCP transport handshake, client role only) is claimed. Terms: **decided** refers to a workspace decision (`W-nn`) or checkpoint entry (`P-nn`, `AQ-nnn`) in the project's ledgers; **open** means no wire behaviour has been selected.
+The matrix preserves the round 5 snapshot (2026-09-26). See [A.2](#a2-implementation-experience) for subsequent results. It is a status report inside an Informational draft intended for the Independent Submission Stream; nothing here has been adopted, reviewed or accepted by any IETF working group, and no interoperability with any implementation other than OpenSSH (Tatami TCP client only) is claimed. Terms: **decided** refers to a workspace decision (`W-nn`) or checkpoint entry (`P-nn`, `AQ-nnn`) in the project's ledgers; **open** means no wire behaviour has been selected.
 
 > Subsequent implementation: round 6 extended host identity to RSA/SHA-2
 > and ECDSA P-256. Tatami also rules out SSH transport compression on either
@@ -537,15 +543,18 @@ Concrete findings from round 4 that bear on the design text:
 - **0-RTT is on by default in convenience paths.** quinn-proto's `ServerConfig::with_single_cert` sets `max_early_data_size = u32::MAX` and its client constructors set `enable_early_data = true`. A binding that has not analysed replay must build its TLS configuration explicitly (Tatami: early data 0, no tickets, resumption disabled). This is a requirement to state in the eventual bootstrap section, not an implementation detail.
 - **Validation is three facts.** QUIC address validation (Retry token or NEW_TOKEN), the Retry mechanism itself, and TLS peer identity are independent; a report or a policy that collapses them is wrong. quinn-proto sends NEW_TOKEN frames only with its optional `bloom` feature.
 
-<!-- Editor’s note for Round 9D. Replace this note with implementation
-experience for ssh-mldsa44-ed25519 and ssh-mldsa87-p384. Record the
-specification revision, peer and provider versions, actual TCP key exchange
-(including rekeys), QUIC TLS group, and server signature scheme.
-Report SSH user authentication and host authentication separately for
-TCP and QUIC. State whether the same host identity worked with TLS raw
-public keys and whether agent-backed login succeeded. Distinguish failed
-tests from untested cases. Hybrid key exchange alone proves neither
-signature capability. Remove this note before submission. -->
+#### Current evidence — 31 December 2026
+
+**SSH/TCP.** The [six login cases](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability) used OpenSSH portable 10.7p2 and [composite signatures draft-04](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-04.html). Although the peer cited draft-01 for P-384, no alternate encoding was needed. Each of `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` succeeded as host signature only, user signature only (other role `ssh-ed25519`), and in both roles with distinct keys. Every initial exchange and tested rekey negotiated `mlkem768x25519-sha256`. Earlier OpenSSH 10.6p1 logins used Ed25519 in both roles with classical or required hybrid KEX.
+
+The [hosted verifiers](crypto-provider-audit.md#integrated-hosted-verification-9d2) used `fips204` 0.5.2 and `sha2` 0.10.9 with `ed25519-dalek` 2.2.0 or `ring` 0.17.14 (P-384/SHA-384). Both components had to verify. Each pinned case used one stock-agent setup and one signature after removal of the user private-key file, with server acceptance checked against the user and fingerprint. Both combined cases and two additional `known_hosts` cases (composite host, Ed25519 user) completed client-requested protected rekey after login: fresh host proof, identical full host blob, original SID, unchanged user scheme and no further signing. A [mixed-role TCP login](tatami-ssh-pqc-roadmap.md#9d3--checked-tcp-policy-and-rotation) with an `ssh-mldsa44-ed25519` host and an `ssh-mldsa87-p384` user also completed a client-requested rekey without another agent signature. These tests did not exercise automatic or peer-initiated rekey under command load.
+
+**QUIC/TLS.** The historical Ed25519 RPK result above does not extend to SSH composites. Outstanding experiments, not failed handshakes:
+
+- Measure negotiated hybrid TLS group, TLS server signature, credential type, validated identity and regular exporter availability independently. No corresponding composite RPK mapping or same-key result is established.
+- Compare RPK and certificate binding profiles, test name and chain failures, independent vector reproduction, agreement and control-record progress under limited credit.
+- Demonstrate signed SSH user authentication, including ordinary agent login and separate destination-restriction review. Diagnostic exporter agreement is not an SSH SID or a login.
+- Verify continuity through path migration and QUIC key updates and freshness on reconnect. TCP rekey is not evidence for these properties.
 
 ### A.3. Constraints from the next use cases (directions, not support)
 

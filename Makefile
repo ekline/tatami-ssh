@@ -56,7 +56,7 @@ test-login: ## Require live OpenSSH agent login on Unix
 	TATAMI_REQUIRE_OPENSSH=1 $(CARGO) test --locked -p tatami_ssh --no-default-features --features std,kex --test openssh_agent_login -- --nocapture
 
 test-login-composite: export TATAMI_OPENSSH_PREFIX ?= $(CURDIR)/target/openssh-9d2
-test-login-composite: ## Require six live logins with the pinned composite OpenSSH build
+test-login-composite: ## Require compatibility and strict logins with pinned composite OpenSSH
 	@set -eu; \
 	case "$$TATAMI_OPENSSH_PREFIX" in /*) ;; *) echo 'TATAMI_OPENSSH_PREFIX must be absolute' >&2; exit 2;; esac; \
 	logs=$$(mktemp -d); trap 'rm -rf "$$logs"' EXIT; \
@@ -71,6 +71,8 @@ test-login-composite: ## Require six live logins with the pinned composite OpenS
 			marker="9D.2 OK $$level $$role"; \
 			grep -Fxq "$$marker" "$$logs/out" "$$logs/err" || { echo "Missing: $$marker" >&2; exit 1; }; \
 		done; \
+		marker="9D.3 OK $$level strict"; \
+		grep -Fxq "$$marker" "$$logs/out" "$$logs/err" || { echo "Missing: $$marker" >&2; exit 1; }; \
 	done
 
 test-openssh: test-login ## Require OpenSSH login and handshake interoperability

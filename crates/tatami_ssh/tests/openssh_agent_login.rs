@@ -73,6 +73,7 @@ impl RunningFixture {
             server_kex,
             KeyAlgorithm::Ed25519,
             KeyAlgorithm::Ed25519,
+            false,
         )
     }
 
@@ -81,6 +82,7 @@ impl RunningFixture {
         server_kex: ServerKex,
         host: KeyAlgorithm,
         user: KeyAlgorithm,
+        ed_first: bool,
     ) -> Option<Self> {
         let (sshd_bin, account) = prerequisites(test_name, server_kex)?;
         assert_ne!(account.uid, 0, "fixture must not run as root");
@@ -104,6 +106,11 @@ impl RunningFixture {
 
         let agent_sock = dir.path().join("a.s");
         let agent = DisposableAgent::start(dir.path(), agent_sock);
+        if ed_first {
+            let ed = dir.path().join("other_ed25519");
+            generate_ed25519_key(dir.path(), &ed, DISPOSABLE_PASSPHRASE, "first-not-selected");
+            agent.load_and_delete_private_key(dir.path(), &ed, DISPOSABLE_PASSPHRASE);
+        }
         agent.load_and_delete_private_key(dir.path(), &user_priv_path, DISPOSABLE_PASSPHRASE);
 
         let auth_keys_path = dir.path().join("authorized_keys");
@@ -135,7 +142,7 @@ impl RunningFixture {
                 &host_key_path,
                 &auth_keys_path,
                 &account.username,
-                server_kex,
+                (server_kex, None),
                 (host, user),
             )
         }?;
@@ -496,21 +503,23 @@ mod composite {
         Combined,
     }
 
-    fn fixture(scheme: SignatureScheme, role: Role) -> Option<RunningFixture> {
+    fn composite_key(scheme: SignatureScheme) -> Option<KeyAlgorithm> {
         let key = match scheme {
             SignatureScheme::MlDsa44Ed25519 => KeyAlgorithm::MlDsa44Ed25519,
             SignatureScheme::MlDsa87P384 => KeyAlgorithm::MlDsa87P384,
             _ => unreachable!(),
         };
-        if !composite_available(key) {
-            return None;
-        }
+        composite_available(key).then_some(key)
+    }
+
+    fn fixture(scheme: SignatureScheme, role: Role) -> Option<RunningFixture> {
+        let key = composite_key(scheme)?;
         let (host, user) = match role {
             Role::Host => (key, KeyAlgorithm::Ed25519),
             Role::User => (KeyAlgorithm::Ed25519, key),
             Role::Combined => (key, key),
         };
-        let fx = RunningFixture::with_keys("9D.2", ServerKex::HybridOnly, host, user);
+        let fx = RunningFixture::with_keys("9D.2", ServerKex::HybridOnly, host, user, false);
         assert!(
             fx.is_some() || !composite_required(),
             "mandatory 9D.2 peer unavailable for {scheme}"
@@ -565,11 +574,23 @@ mod composite {
         let transport = client.transport().unwrap();
         let initial = transport.initial_exchange();
         let sid = *transport.session_id().as_bytes();
-        let deadline = Instant::now() + Duration::from_secs(10);
         client.request_rekey().expect("request protected rekey");
+        drive_rekey(|deadline| client.drive(deadline).expect("drive protected rekey"));
+        let transport = client.transport().unwrap();
+        assert!(
+            transport.session_id().as_bytes() == &sid,
+            "session ID changed on rekey"
+        );
+        assert_eq!(transport.initial_exchange(), initial);
+        assert_rekey(transport, fx);
+        assert_eq!(client.user_signature_scheme(), fx.user_scheme);
+    }
+
+    fn drive_rekey(mut drive: impl FnMut(Instant) -> ServiceEvent) {
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             assert!(Instant::now() < deadline, "rekey deadline");
-            match client.drive(deadline).expect("drive protected rekey") {
+            match drive(deadline) {
                 ServiceEvent::Rekeyed => break,
                 // OpenSSH may announce additional host keys after authentication.
                 ServiceEvent::Payload(payload) => {
@@ -580,19 +601,15 @@ mod composite {
                 }
             }
         }
-        let transport = client.transport().unwrap();
+    }
+
+    fn assert_rekey(transport: &ScheduledTransport, fx: &RunningFixture) {
         assert!(!transport.is_rekeying());
-        assert!(
-            transport.session_id().as_bytes() == &sid,
-            "session ID changed on rekey"
-        );
-        assert_eq!(transport.initial_exchange(), initial);
         let last = transport.last_rekey().expect("completed rekey metadata");
         assert_eq!(last.kex_method(), KexMethod::MlKem768X25519);
         assert_eq!(last.host_key_scheme(), fx.host_scheme);
         assert_eq!(transport.current_exchange(), last);
         fx.assert_host(transport);
-        assert_eq!(client.user_signature_scheme(), fx.user_scheme);
     }
 
     fn success(fx: &RunningFixture, trust: &dyn HostTrustPolicy, do_rekey: bool) {
@@ -763,6 +780,622 @@ mod composite {
         assert!(!log.contains("Postponed publickey"));
     }
 
+    mod checked {
+        use super::*;
+        use std::net::TcpStream;
+        use std::sync::Mutex;
+        use tatami_ssh::client::checked::{CheckedError, CheckedPlan, CheckedProgress, UseEvent};
+        use tatami_ssh::host::signature::provider;
+        use tatami_ssh::policy::{
+            Candidate, Class, Denial, DeprecatedUse, Grant, PolicyError, Requirements, Selection,
+            TcpPolicy, TrustSnapshot,
+        };
+
+        const HOST: &str = "rotation.example";
+        const HYBRID: Selection = Selection::Kex(KexMethod::MlKem768X25519);
+        const ED: SignatureScheme = SignatureScheme::Ed25519;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Action {
+            Login,
+            WrongUser,
+            Cancel,
+            Timeout,
+            InvalidSignature,
+            MissingIdentity,
+            RejectedQuery,
+        }
+
+        #[derive(Default)]
+        struct Attempt {
+            setups: usize,
+            signs: usize,
+            events: Arc<Mutex<Vec<UseEvent>>>,
+        }
+
+        impl Attempt {
+            fn run(
+                &mut self,
+                fx: &RunningFixture,
+                policy: &TcpPolicy,
+                trust: TrustSnapshot,
+                action: Action,
+            ) -> Result<(), CheckedError> {
+                let events = Arc::clone(&self.events);
+                let plan = CheckedPlan::new(
+                    policy,
+                    trust,
+                    &fx.user_key_blob,
+                    provider(),
+                    provider(),
+                    Some(Instant::now()),
+                )?
+                .on_use(move |event| events.lock().unwrap().push(event));
+                // The caller resolves the logical reference name, not the checked session.
+                let stream = TcpStream::connect_timeout(
+                    &([127, 0, 0, 1], fx.sshd.port).into(),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                let session = plan.establish(stream)?;
+                let transport = session.transport().unwrap();
+                fx.assert_initial_exchange(transport);
+                let sid = *transport.session_id().as_bytes();
+                let initial = transport.initial_exchange();
+
+                assert!(!fx.user_priv_path.exists());
+                let list_deadline =
+                    session.agent_deadline(Instant::now() + Duration::from_secs(10))?;
+                self.setups += 1;
+                let mut agent =
+                    UnixAgent::connect(&AgentSource::SocketPath(fx.agent.socket_path().into()))
+                        .unwrap();
+                let list = agent.list_identities(list_deadline).unwrap();
+                let mixed = fx.user_scheme != ED && action != Action::MissingIdentity;
+                assert_eq!(list.total(), if mixed { 2 } else { 1 });
+                assert_eq!(list.identities().len(), list.total());
+                let first = &list.identities()[0];
+                assert_eq!(first.scheme(), ED);
+                let selected = session.select_agent_identity(&list)?;
+                assert_eq!(selected.scheme(), fx.user_scheme);
+                assert_eq!(selected.fingerprint().to_string(), fx.user_pub.fingerprint);
+                assert!(selected.key_blob() == fx.user_key_blob);
+                let deadline = Instant::now()
+                    + Duration::from_secs(if action == Action::Timeout { 2 } else { 10 });
+                let mut login = if action == Action::WrongUser || fx.user_scheme == ED {
+                    session.begin_publickey(&fx.username, first.key_blob(), deadline)?
+                } else {
+                    session.begin_composite_publickey(
+                        &fx.username,
+                        selected.key_blob(),
+                        selected.scheme(),
+                        deadline,
+                    )?
+                };
+                assert_eq!(login.deadline(), deadline);
+                let mut client = loop {
+                    match login.step(deadline)? {
+                        CheckedProgress::Idle | CheckedProgress::Banner { .. } => continue,
+                        CheckedProgress::Sign(req) => {
+                            assert!(!matches!(
+                                action,
+                                Action::RejectedQuery | Action::WrongUser | Action::MissingIdentity
+                            ));
+                            assert_eq!(self.signs, 0, "second signing request");
+                            assert_eq!(req.scheme(), fx.user_scheme);
+                            assert!(req.key_blob() == fx.user_key_blob);
+                            assert!(
+                                tatami_ssh::keys::wire::Reader::new(req.input())
+                                    .read_string()
+                                    .unwrap()
+                                    == sid
+                            );
+                            self.signs += 1;
+                            let mut signature =
+                                agent.sign(&req, deadline).unwrap().as_bytes().to_vec();
+                            // Hold the genuine result outside the login until it is too late.
+                            match action {
+                                Action::Cancel => login.cancel().expect("cancel pending signing"),
+                                Action::Timeout => thread::sleep(
+                                    deadline.saturating_duration_since(Instant::now()),
+                                ),
+                                Action::InvalidSignature => *signature.last_mut().unwrap() ^= 1,
+                                _ => {}
+                            }
+                            login.complete_signing(req, SignerReply::Signature(&signature))?;
+                            assert!(
+                                action == Action::Login,
+                                "accepted stale or invalid signature"
+                            );
+                        }
+                        CheckedProgress::Authenticated(client) => break client,
+                    }
+                };
+                assert!(action == Action::Login);
+                assert_eq!((self.setups, self.signs), (1, 1));
+                assert_eq!(client.user_signature_scheme(), fx.user_scheme);
+                fx.assert_initial_exchange(client.transport().unwrap());
+                assert!(client.transport().unwrap().session_id().as_bytes() == &sid);
+                client.request_rekey()?;
+                drive_rekey(|until| client.drive(until).expect("checked protected rekey"));
+                let transport = client.transport().unwrap();
+                assert!(transport.session_id().as_bytes() == &sid);
+                assert_eq!(transport.initial_exchange(), initial);
+                assert_rekey(transport, fx);
+                assert_eq!(client.user_signature_scheme(), fx.user_scheme);
+                client.disconnect(Instant::now() + Duration::from_secs(5))?;
+                assert_single_auth_log(fx, "Accepted");
+                Ok(())
+            }
+
+            fn check_events(
+                &self,
+                fx: &RunningFixture,
+                authenticated: bool,
+                deprecated: Option<Selection>,
+            ) {
+                let host = Selection::Host(fx.host_scheme);
+                let mut expected = vec![(HYBRID, None), (host, None)];
+                if authenticated {
+                    expected.extend([
+                        (Selection::User(fx.user_scheme), None),
+                        (HYBRID, Some(1)),
+                        (host, Some(1)),
+                    ]);
+                }
+                let events = self.events.lock().unwrap();
+                assert_eq!(events.len(), expected.len());
+                for (event, (selection, rekey)) in events.iter().zip(expected) {
+                    assert_eq!((event.selection, event.rekey), (selection, rekey));
+                    assert_eq!(
+                        event.finding,
+                        (deprecated == Some(selection)).then_some(DeprecatedUse(selection))
+                    );
+                }
+            }
+        }
+
+        fn pins(fx: &RunningFixture, keys: &[Sha256Fingerprint]) -> TrustSnapshot {
+            TrustSnapshot::new(HOST, fx.sshd.port, keys, &[]).unwrap()
+        }
+
+        fn strict(fx: &RunningFixture) -> TcpPolicy {
+            TcpPolicy::strict(HOST, fx.sshd.port, fx.user_scheme, fx.user_scheme).unwrap()
+        }
+
+        fn refuse(
+            fx: &RunningFixture,
+            policy: &TcpPolicy,
+            trust: TrustSnapshot,
+            expected: HandshakeOutcome,
+        ) {
+            let mut attempt = Attempt::default();
+            let result = attempt.run(fx, policy, trust, Action::Login);
+            assert_eq!((attempt.setups, attempt.signs), (0, 0));
+            assert!(attempt.events.lock().unwrap().is_empty());
+            let Err(CheckedError::Establish(EstablishError::Handshake(HandshakeEnd::Finished(
+                actual,
+            )))) = result
+            else {
+                panic!("expected checked handshake refusal, got {result:?}");
+            };
+            assert!(actual == expected, "expected {expected:?}, got {actual:?}");
+        }
+
+        fn candidate(selection: Selection, class: Class) -> Candidate {
+            Candidate::new(selection, class, "managed", "rotation rehearsal")
+        }
+
+        fn compatibility(fx: &RunningFixture) -> TcpPolicy {
+            TcpPolicy::new(
+                HOST,
+                fx.sshd.port,
+                Requirements::default(),
+                [
+                    candidate(HYBRID, Class::Recommended),
+                    candidate(Selection::Kex(KexMethod::Curve25519), Class::Deprecated),
+                    candidate(Selection::Host(ED), Class::Deprecated),
+                    candidate(Selection::User(fx.user_scheme), Class::ExplicitOnly),
+                ],
+            )
+            .unwrap()
+        }
+
+        fn granted(fx: &RunningFixture) -> TcpPolicy {
+            let mut policy = compatibility(fx);
+            let selection = Selection::User(fx.user_scheme);
+            let grant = Grant {
+                host: HOST,
+                port: fx.sshd.port,
+                selection,
+            };
+            let add = |p: &mut TcpPolicy, g, duration| {
+                p.add_grant(g, duration, "operator", "temporary migration")
+            };
+            assert_eq!(
+                add(
+                    &mut policy,
+                    Grant {
+                        host: "127.0.0.1",
+                        ..grant
+                    },
+                    Duration::from_secs(60)
+                ),
+                Err(PolicyError::GrantMismatch(selection))
+            );
+            let mut expired = policy.clone();
+            add(&mut expired, grant, Duration::ZERO).unwrap();
+            for (p, expected) in [
+                (
+                    &policy,
+                    PolicyError::Denied(selection, Denial::GrantRequired),
+                ),
+                (&expired, PolicyError::Expired(selection)),
+            ] {
+                assert!(
+                    matches!(CheckedPlan::new(p, pins(fx, &[fx.host_pin]), &fx.user_key_blob, provider(), provider(), Some(Instant::now())), Err(CheckedError::Policy(reason)) if reason == expected)
+                );
+            }
+            add(&mut policy, grant, Duration::from_secs(60)).unwrap();
+            policy
+        }
+
+        fn fixture(
+            host: KeyAlgorithm,
+            user: KeyAlgorithm,
+            kex: ServerKex,
+        ) -> Option<RunningFixture> {
+            let fx = RunningFixture::with_keys("9D.3", kex, host, user, true);
+            assert!(
+                fx.is_some() || !composite_required(),
+                "mandatory 9D.3 fixture unavailable"
+            );
+            fx
+        }
+
+        pub(super) fn rotation(scheme: SignatureScheme, marker: &str) {
+            let Some(key) = composite_key(scheme) else {
+                return;
+            };
+            let Some(mut fx) = fixture(KeyAlgorithm::Ed25519, key, ServerKex::HybridOnly) else {
+                return;
+            };
+            let port = fx.sshd.port;
+            let strict = strict(&fx);
+            let old = fx.host_pin;
+            let legacy = pins(&fx, &[old]);
+            refuse(
+                &fx,
+                &strict,
+                legacy.clone(),
+                HandshakeOutcome::NegotiationFailed(NegotiationError::NoCommonHostKey),
+            );
+
+            // Provision out of band, before the replacement daemon ever listens.
+            let path = fx.dir.path().join("next_host");
+            let next = generate_key(fx.dir.path(), &path, "", "replacement", key);
+            let pin = next.fingerprint.parse().unwrap();
+            let positive = format!("[{HOST}]:{port} {}", next.pub_line);
+            let managed = ("managed", positive.as_bytes());
+            let overlap = TrustSnapshot::new(HOST, port, &[old], &[managed]).unwrap();
+            let retired = TrustSnapshot::new(HOST, port, &[], &[managed]).unwrap();
+            let compatible = granted(&fx);
+            let mut attempt = Attempt::default();
+            attempt
+                .run(&fx, &compatible, overlap.clone(), Action::Login)
+                .unwrap();
+            attempt.check_events(&fx, true, Some(Selection::Host(ED)));
+            refuse(
+                &fx,
+                &compatible,
+                retired.clone(),
+                HandshakeOutcome::HostNotTrusted {
+                    reason: UntrustedReason::NoKeyForAlgorithm,
+                },
+            );
+
+            drop(fx.sshd);
+            fx.sshd = LoginSshd::start_with_algorithms(
+                openssh_login::find_sshd().unwrap(),
+                fx.dir.path(),
+                &path,
+                &fx.dir.path().join("authorized_keys"),
+                &fx.username,
+                (fx.server_kex, Some(port)),
+                (key, key),
+            )
+            .expect("restart on original port");
+            assert_eq!(fx.sshd.port, port);
+            fx.host_scheme = scheme;
+            fx.host_blob = Base64::decode_vec(&next.pub_b64).unwrap();
+            fx.host_pin = pin;
+            assert_eq!(Sha256Fingerprint::of_blob(&fx.host_blob), pin);
+            assert_ne!(old, pin);
+            refuse(
+                &fx,
+                &strict,
+                legacy,
+                HandshakeOutcome::HostNotTrusted {
+                    reason: UntrustedReason::FingerprintMismatch,
+                },
+            );
+            let revoked = format!("@revoked {HOST} {}", next.pub_line);
+            let admin = ("admin", revoked.as_bytes());
+            for files in [[managed, admin], [admin, managed]] {
+                let trust = TrustSnapshot::new(HOST, port, &[pin], &files).unwrap();
+                refuse(
+                    &fx,
+                    &strict,
+                    trust,
+                    HandshakeOutcome::HostNotTrusted {
+                        reason: UntrustedReason::Revoked { line: 1 },
+                    },
+                );
+            }
+            // Verify both overlap and retirement against the actual new host.
+            let mut attempt = Attempt::default();
+            assert!(matches!(
+                attempt.run(&fx, &strict, overlap, Action::WrongUser),
+                Err(CheckedError::UserMismatch)
+            ));
+            assert_eq!((attempt.setups, attempt.signs), (1, 0));
+            attempt.check_events(&fx, false, None);
+            let mut attempt = Attempt::default();
+            attempt.run(&fx, &strict, retired, Action::Login).unwrap();
+            attempt.check_events(&fx, true, None);
+            eprintln!("{marker}");
+        }
+
+        pub(super) fn no_hybrid(scheme: SignatureScheme) {
+            let Some(key) = composite_key(scheme) else {
+                return;
+            };
+            let Some(fx) = fixture(key, key, ServerKex::ClassicalOnly) else {
+                return;
+            };
+            refuse(
+                &fx,
+                &strict(&fx),
+                pins(&fx, &[fx.host_pin]),
+                HandshakeOutcome::NegotiationFailed(NegotiationError::NoCommonKex),
+            );
+            assert!(!fx.sshd.log_text().contains("publickey for"));
+        }
+
+        fn local_denials(fx: &RunningFixture) {
+            let host = Selection::Host(fx.host_scheme);
+            let user = Selection::User(fx.user_scheme);
+            let trust = pins(fx, &[fx.host_pin]);
+            let check = |policy: &TcpPolicy, hp, up, expected| {
+                let result =
+                    CheckedPlan::new(policy, trust.clone(), &fx.user_key_blob, hp, up, None);
+                assert!(
+                    matches!(result, Err(CheckedError::Policy(reason)) if reason == expected),
+                    "expected {expected:?}"
+                );
+            };
+            check(
+                &strict(fx),
+                None,
+                provider(),
+                PolicyError::Unavailable(host),
+            );
+            check(
+                &strict(fx),
+                provider(),
+                None,
+                PolicyError::Unavailable(user),
+            );
+            for (admin_denied, revoked, exclude_small_components, selection, denial) in [
+                (true, false, false, user, Denial::Prohibited),
+                (false, true, false, user, Denial::Revoked),
+                (false, false, true, HYBRID, Denial::Prohibited),
+            ] {
+                let rule = Candidate {
+                    admin_denied,
+                    revoked,
+                    ..candidate(user, Class::Recommended)
+                };
+                let policy = TcpPolicy::new(
+                    HOST,
+                    fx.sshd.port,
+                    Requirements {
+                        exclude_small_components,
+                        ..Requirements::default()
+                    },
+                    [
+                        candidate(HYBRID, Class::Recommended),
+                        candidate(host, Class::Recommended),
+                        rule,
+                    ],
+                )
+                .unwrap();
+                check(
+                    &policy,
+                    provider(),
+                    provider(),
+                    PolicyError::Denied(selection, denial),
+                );
+            }
+            assert!(!fx.sshd.log_text().contains("Connection from"));
+        }
+
+        pub(super) fn user_refusals(scheme: SignatureScheme) {
+            let Some(key) = composite_key(scheme) else {
+                return;
+            };
+            let Some(fx) = fixture(key, key, ServerKex::HybridOnly) else {
+                return;
+            };
+            local_denials(&fx);
+            let policy = strict(&fx);
+            let trust = pins(&fx, &[fx.host_pin]);
+            // A rejected query must not produce a deprecated user finding.
+            let migration = TcpPolicy::new(
+                HOST,
+                fx.sshd.port,
+                Requirements::default(),
+                [
+                    candidate(HYBRID, Class::Recommended),
+                    candidate(Selection::Host(scheme), Class::Recommended),
+                    candidate(Selection::User(scheme), Class::Deprecated),
+                ],
+            )
+            .unwrap();
+            let mut failed_queries = 0;
+            for (i, action) in [
+                Action::Cancel,
+                Action::Timeout,
+                Action::InvalidSignature,
+                Action::RejectedQuery,
+                Action::MissingIdentity,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if action == Action::RejectedQuery {
+                    std::fs::write(fx.dir.path().join("authorized_keys"), b"").unwrap();
+                } else if action == Action::MissingIdentity {
+                    fx.agent
+                        .remove_identity(fx.dir.path(), &fx.dir.path().join("user.pub"));
+                }
+                let active = if action == Action::RejectedQuery {
+                    &migration
+                } else {
+                    &policy
+                };
+                let mut attempt = Attempt::default();
+                let err = attempt.run(&fx, active, trust.clone(), action).unwrap_err();
+                let signs = match (action, &err) {
+                    (Action::Cancel, CheckedError::Login(LoginError::Cancelled))
+                    | (Action::Timeout, CheckedError::Login(LoginError::TimedOut))
+                    | (
+                        Action::InvalidSignature,
+                        CheckedError::Login(LoginError::Auth(AuthError::InvalidSignature)),
+                    ) => 1,
+                    (Action::RejectedQuery, CheckedError::Login(LoginError::Rejected { .. }))
+                    | (
+                        Action::MissingIdentity,
+                        CheckedError::Identity(IdentitySelectError::IdentityNotFound),
+                    ) => 0,
+                    _ => panic!("unexpected checked refusal: {err:?}"),
+                };
+                assert_eq!((attempt.setups, attempt.signs), (1, signs));
+                attempt.check_events(&fx, false, None);
+                let log = fx.sshd.wait_for_preauth_close(i + 1);
+                assert_eq!(log.matches("Connection from 127.0.0.1 ").count(), i + 1);
+                assert!(!log.contains("Accepted publickey"));
+                if action == Action::RejectedQuery {
+                    failed_queries += 1;
+                    assert_single_auth_log(&fx, "Failed");
+                }
+                assert_eq!(log.matches("Failed publickey").count(), failed_queries);
+            }
+        }
+
+        #[cfg(all(feature = "composite-44", feature = "composite-87"))]
+        #[test]
+        fn independently_pinned_roles() {
+            let host = SignatureScheme::MlDsa44Ed25519;
+            let user = SignatureScheme::MlDsa87P384;
+            let (Some(h), Some(u)) = (composite_key(host), composite_key(user)) else {
+                return;
+            };
+            let Some(fx) = fixture(h, u, ServerKex::HybridOnly) else {
+                return;
+            };
+            let policy = TcpPolicy::strict(HOST, fx.sshd.port, host, user).unwrap();
+            let mut attempt = Attempt::default();
+            attempt
+                .run(&fx, &policy, pins(&fx, &[fx.host_pin]), Action::Login)
+                .unwrap();
+            attempt.check_events(&fx, true, None);
+        }
+
+        #[test]
+        fn grant_expiry_discards_pending_signature() {
+            let Some(fx) = RunningFixture::setup("9D.3 expiry", ServerKex::HybridOnly) else {
+                return;
+            };
+            let host = "127.0.0.1";
+            let port = fx.sshd.port;
+            let trust = TrustSnapshot::new(host, port, &[fx.host_pin], &[]).unwrap();
+            let selection = Selection::User(ED);
+            let mut rules = TcpPolicy::new(
+                host,
+                port,
+                Requirements::default(),
+                [
+                    candidate(HYBRID, Class::Recommended),
+                    candidate(Selection::Host(ED), Class::Allowed),
+                    candidate(selection, Class::ExplicitOnly),
+                ],
+            )
+            .unwrap();
+            let ttl = Duration::from_secs(3);
+            rules
+                .add_grant(
+                    Grant {
+                        host,
+                        port,
+                        selection,
+                    },
+                    ttl,
+                    "test",
+                    "short-lived login",
+                )
+                .unwrap();
+            let epoch = Instant::now();
+            let plan = CheckedPlan::new(&rules, trust, &fx.user_key_blob, None, None, Some(epoch))
+                .unwrap();
+            assert_eq!(plan.expires_at(), Some(epoch + ttl));
+            let session = plan.connect().unwrap();
+            let caller = epoch + Duration::from_secs(30);
+            let mut agent =
+                UnixAgent::connect(&AgentSource::SocketPath(fx.agent.socket_path().into()))
+                    .unwrap();
+            let list = agent
+                .list_identities(session.agent_deadline(caller).unwrap())
+                .unwrap();
+            let key = session.select_agent_identity(&list).unwrap();
+            let mut login = session
+                .begin_publickey(&fx.username, key.key_blob(), caller)
+                .unwrap();
+            assert_eq!(login.deadline(), epoch + ttl);
+            let req = loop {
+                match login.step(caller).unwrap() {
+                    CheckedProgress::Sign(req) => break req,
+                    CheckedProgress::Authenticated(_) => panic!("premature login"),
+                    _ => continue,
+                }
+            };
+            let proof = agent.sign(&req, login.deadline()).unwrap();
+            thread::sleep(login.deadline().saturating_duration_since(Instant::now()));
+            assert!(matches!(
+                login.complete_signing(req, SignerReply::Signature(proof.as_bytes())),
+                Err(CheckedError::Expired)
+            ));
+            assert!(matches!(login.step(caller), Err(CheckedError::Expired)));
+            assert!(
+                !fx.sshd
+                    .wait_for_preauth_close(1)
+                    .contains("Accepted publickey")
+            );
+        }
+
+        #[test]
+        fn historical_ed25519_login() {
+            let Some(fx) = RunningFixture::setup("9D.3 historical", ServerKex::HybridOnly) else {
+                return;
+            };
+            let mut attempt = Attempt::default();
+            attempt
+                .run(&fx, &granted(&fx), pins(&fx, &[fx.host_pin]), Action::Login)
+                .unwrap();
+            attempt.check_events(&fx, true, Some(Selection::Host(ED)));
+        }
+    }
+
     macro_rules! rows {
         ($module:ident, $scheme:ident, $number:literal) => {
             mod $module {
@@ -795,6 +1428,18 @@ mod composite {
                 #[test]
                 fn query_rejected_without_retry() {
                     query_rejection(SCHEME);
+                }
+                #[test]
+                fn checked_strict_rotation() {
+                    checked::rotation(SCHEME, concat!("9D.3 OK ", $number, " strict"));
+                }
+                #[test]
+                fn checked_requires_hybrid_before_agent() {
+                    checked::no_hybrid(SCHEME);
+                }
+                #[test]
+                fn checked_user_refusals() {
+                    checked::user_refusals(SCHEME);
                 }
             }
         };

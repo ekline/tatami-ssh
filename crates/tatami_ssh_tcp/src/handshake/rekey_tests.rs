@@ -866,6 +866,7 @@ mod scheduled {
                 c.feed(now, &tail).unwrap();
                 assert_eq!(c.step(now, &mut rng).unwrap(), ServiceStep::Rekeyed);
                 rekeys += 1;
+                assert_eq!(c.completed_rekeys(), u64::from(rekeys));
                 assert!(!c.is_rekeying());
                 assert_eq!(c.sent().installed_at, now - SECOND);
                 assert_eq!(

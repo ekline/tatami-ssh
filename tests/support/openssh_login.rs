@@ -616,6 +616,21 @@ impl DisposableAgent {
         agent
     }
 
+    #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+    pub fn remove_identity(&self, home: &Path, public_key: &Path) {
+        let out = run_short(
+            Command::new(client_tool(SSH_ADD))
+                .env_clear()
+                .env("HOME", home)
+                .env("SSH_AUTH_SOCK", &self.socket_path)
+                .args(["-d"])
+                .arg(public_key),
+            COMMAND_TIMEOUT,
+        )
+        .expect("remove disposable agent identity");
+        assert!(out.status.success(), "ssh-add -d failed: {}", out.status);
+    }
+
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -760,19 +775,20 @@ impl LoginSshd {
             host_key,
             authorized_keys,
             username,
-            kex,
+            (kex, None),
             (KeyAlgorithm::Ed25519, KeyAlgorithm::Ed25519),
         )
     }
 
-    /// `algorithms` is (host key, user authentication key), independently pinned.
+    /// Pin host and user independently. Rotation can reuse a previous fixture's
+    /// loopback port; never silently move to a different endpoint on failure.
     pub fn start_with_algorithms(
         sshd: &str,
         home_dir: &Path,
         host_key: &Path,
         authorized_keys: &Path,
         username: &str,
-        kex: ServerKex,
+        (kex, fixed_port): (ServerKex, Option<u16>),
         (host, user): (KeyAlgorithm, KeyAlgorithm),
     ) -> Option<Self> {
         if let Some(install) = installation() {
@@ -789,11 +805,13 @@ impl LoginSshd {
 
         let mut last_err = String::new();
         for _ in 0..5 {
-            let port = TcpListener::bind("127.0.0.1:0")
-                .expect("reserve loopback port")
-                .local_addr()
-                .unwrap()
-                .port();
+            let port = fixed_port.unwrap_or_else(|| {
+                TcpListener::bind("127.0.0.1:0")
+                    .expect("reserve loopback port")
+                    .local_addr()
+                    .unwrap()
+                    .port()
+            });
 
             let mut common_args: Vec<String> = vec![
                 String::from("-f"),
@@ -969,7 +987,7 @@ impl LoginSshd {
                 return Some(daemon);
             }
             let status = daemon.child.try_wait().ok().flatten();
-            if text.contains("Address already in use") {
+            if fixed_port.is_none() && text.contains("Address already in use") {
                 last_err = text;
                 continue;
             }
@@ -982,6 +1000,25 @@ impl LoginSshd {
         self.log.wait_until(Instant::now() + timeout, |lines| {
             lines.iter().any(|l| l.contains(needle))
         })
+    }
+
+    #[cfg(any(feature = "composite-44", feature = "composite-87"))]
+    pub fn wait_for_preauth_close(&self, count: usize) -> String {
+        let (closed, text) =
+            self.log
+                .wait_until(Instant::now() + Duration::from_secs(5), |lines| {
+                    lines
+                        .iter()
+                        .filter(|line| {
+                            line.contains("[preauth]")
+                                && (line.contains("Connection closed")
+                                    || line.contains("Connection reset"))
+                        })
+                        .count()
+                        >= count
+                });
+        assert!(closed, "sshd did not confirm preauth close {count}: {text}");
+        text
     }
 
     pub fn log_text(&self) -> String {
@@ -1030,7 +1067,7 @@ fn pinned_composite_peer_capabilities() {
                 &host_path,
                 &home.join("user.pub"),
                 &account.username,
-                kex,
+                (kex, None),
                 (host, user),
             )
             .unwrap();

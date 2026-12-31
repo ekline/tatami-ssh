@@ -114,17 +114,21 @@ fn composite_requires_explicit_policy_enabled_format_and_matching_provider_befor
 #[cfg(any(feature = "composite-44", feature = "composite-87"))]
 pub(crate) mod proofs {
     use super::*;
+    use core::time::Duration;
     use tatami_ssh_keys::fingerprint::Sha256Fingerprint;
-    use tatami_ssh_wire::kexinit::KexInit;
+    use tatami_ssh_keys::trust::{HostIdentity, HostTrustPolicy, PinnedSha256};
 
-    fn check_offer(i_c: &[u8], c: Composite) {
-        assert!(
-            KexInit::decode(i_c)
-                .unwrap()
-                .server_host_key_algorithms
-                .iter()
-                .eq([c.name()])
-        );
+    struct Rotation([PinnedSha256; 2]);
+
+    impl HostTrustPolicy for Rotation {
+        fn decide(&self, host: &HostIdentity<'_>) -> TrustDecision {
+            let first = self.0[0].decide(host);
+            if first.is_trusted() {
+                first
+            } else {
+                self.0[1].decide(host)
+            }
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -134,11 +138,17 @@ pub(crate) mod proofs {
         WrongLabel,
     }
 
-    // Leave the last fragment buffered so the next step processes the proof.
-    fn pending(c: Composite, kind: Proof) -> (ClientHandshake, Peer, Arc<AtomicUsize>) {
+    fn propose(
+        c: Composite,
+        policy: KexPolicy,
+        server: &[u8],
+    ) -> (ClientHandshake, Vec<u8>, Arc<AtomicUsize>) {
         let calls = Arc::default();
         let mut hs = ClientHandshake::with_signature_provider(
-            config(c),
+            HandshakeConfig {
+                kex_policy: policy,
+                ..config(c)
+            },
             &mut entropy(),
             Box::new(Verifier(c, Arc::clone(&calls))),
         )
@@ -151,12 +161,27 @@ pub(crate) mod proofs {
                 .strip_prefix(b"\r\n")
                 .unwrap(),
         );
-        check_offer(i_c, c);
-        let i_s = server_kexinit(CLASSICAL, c.name());
-        hs.feed(&[V_S, b"\r\n", &packet(&i_s)].concat());
+        assert_eq!(i_c, expected_offer(1, policy, c.name()));
+        hs.feed(&[V_S, b"\r\n", &packet(server)].concat());
+        (hs, i_c.to_vec(), calls)
+    }
+
+    // Leave the last fragment buffered so the next step processes the proof.
+    fn pending(
+        c: Composite,
+        kind: Proof,
+        policy: KexPolicy,
+    ) -> (ClientHandshake, Peer, Arc<AtomicUsize>) {
+        let method = if policy == KexPolicy::RequireHybrid {
+            HYBRID
+        } else {
+            CLASSICAL
+        };
+        let i_s = server_kexinit(method, c.name());
+        let (mut hs, i_c, calls) = propose(c, policy, &i_s);
         let init = initial_output(&mut hs);
         let key = host(c);
-        let (reply, peer) = exchange_with_host(1, i_c, &i_s, clear(&init), None, &key, |h| {
+        let (reply, peer) = exchange_with_host(1, &i_c, &i_s, clear(&init), None, &key, |h| {
             let mut signature = proof(c, &key, h);
             match kind {
                 Proof::Valid => {}
@@ -178,32 +203,74 @@ pub(crate) mod proofs {
 
     #[cfg(feature = "std")]
     pub(crate) fn pending_proof(c: Composite) -> (ClientHandshake, Arc<AtomicUsize>) {
-        let (hs, _, calls) = pending(c, Proof::Valid);
+        let (hs, _, calls) = pending(c, Proof::Valid, KexPolicy::RequireHybrid);
         (hs, calls)
     }
 
-    #[cfg(feature = "std")]
-    pub(crate) fn pending_rekey(c: Composite) -> (ScheduledTransport, Arc<AtomicUsize>) {
-        use core::time::Duration;
-        let (mut hs, peer, calls) = pending(c, Proof::Valid);
+    #[derive(Clone, Copy)]
+    pub(crate) enum Start {
+        Requested,
+        Automatic,
+        Peer,
+    }
+    pub(crate) const STARTS: [Start; 3] = [Start::Requested, Start::Automatic, Start::Peer];
+
+    fn start_rekey(
+        c: Composite,
+        start: Start,
+        i_s: &[u8],
+    ) -> Result<(ScheduledTransport, Arc<AtomicUsize>, Peer, Vec<u8>), ScheduleError> {
+        let (mut hs, peer, calls) = pending(c, Proof::Valid, KexPolicy::RequireHybrid);
         assert!(matches!(hs.step(), Step::TrustDecisionRequired(_)));
         let (service, mut peer) = finish(hs, peer);
         let now = Duration::ZERO;
+        let mut policy = RekeyPolicy::default();
+        if matches!(start, Start::Automatic) {
+            policy.max_packets = 1; // SERVICE_REQUEST already reached the threshold.
+        }
         let mut scheduled = service
-            .schedule(RekeyPolicy::default(), LifetimeQuota::Keep, now, now)
+            .schedule(policy, LifetimeQuota::Keep, now, now)
             .unwrap();
-        scheduled.request_rekey(now).unwrap();
+        if matches!(start, Start::Requested) {
+            scheduled.request_rekey(now).unwrap();
+        }
+        assert_eq!(scheduled.is_rekeying(), !matches!(start, Start::Peer));
+        assert_eq!(scheduled.completed_rekeys(), 0);
         let mut rng = QueueRng::new(&[&[11; 16], &[12; 32], &[13; 32], &[14; 32]]);
-        let mut output = |s: &mut ScheduledTransport| {
-            let ServiceStep::Write(bytes) = s.step(now, &mut rng).unwrap() else {
-                panic!("expected rekey output")
+        let mut wire = Vec::new();
+        if scheduled.is_rekeying() {
+            let ServiceStep::Write(bytes) = scheduled.step(now, &mut rng).unwrap() else {
+                panic!("expected proposal")
             };
-            peer.open.open(&bytes).0
-        };
-        let i_c = output(&mut scheduled);
+            wire = bytes;
+        }
+        scheduled.feed(now, &peer.seal.seal(i_s)).unwrap();
+        match scheduled.step(now, &mut rng) {
+            Ok(ServiceStep::Write(bytes)) => wire.extend(bytes),
+            Err(error) => {
+                assert_eq!(scheduled.completed_rekeys(), 0);
+                assert_eq!(scheduled.last_rekey(), None);
+                assert_eq!(scheduled.send(now, &[192]), Err(error.clone()));
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                return Err(error);
+            }
+            _ => panic!("expected method init"),
+        }
+        let (i_c, used) = peer.open.open(&wire);
+        assert_eq!(i_c, expected_offer(11, KexPolicy::RequireHybrid, c.name()));
+        let (init, n) = peer.open.open(&wire[used..]);
+        assert_eq!(used + n, wire.len());
+        Ok((scheduled, calls, peer, init))
+    }
+
+    pub(crate) fn pending_rekey(
+        c: Composite,
+        start: Start,
+    ) -> (ScheduledTransport, Arc<AtomicUsize>) {
+        let now = Duration::ZERO;
         let i_s = server_kexinit(HYBRID, c.name());
-        scheduled.feed(now, &peer.seal.seal(&i_s)).unwrap();
-        let init = output(&mut scheduled);
+        let (mut scheduled, calls, mut peer, init) = start_rekey(c, start, &i_s).unwrap();
+        let i_c = expected_offer(11, KexPolicy::RequireHybrid, c.name());
         let key = host(c);
         let (reply, _) = exchange_with_host(11, &i_c, &i_s, &init, Some(peer.session), &key, |h| {
             proof(c, &key, h)
@@ -216,10 +283,57 @@ pub(crate) mod proofs {
     }
 
     #[test]
+    fn strict_offers_and_downgrade_refusals() {
+        for c in enabled() {
+            for (proposal, reason) in [
+                (
+                    server_kexinit(CLASSICAL, c.name()),
+                    NegotiationError::NoCommonKex,
+                ),
+                (
+                    server_kexinit(HYBRID, b"ssh-ed25519"),
+                    NegotiationError::NoCommonHostKey,
+                ),
+            ] {
+                let (mut hs, _, calls) = propose(c, KexPolicy::RequireHybrid, &proposal);
+                let outcome = HandshakeOutcome::NegotiationFailed(reason);
+                assert_eq!(hs.step(), Step::Finished(Box::new(outcome.clone())));
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+                assert!(!hs.report().newkeys_sent);
+                for start in STARTS {
+                    assert_eq!(
+                        start_rekey(c, start, &proposal).err(),
+                        Some(ScheduleError::Service(ServiceError::Transport(
+                            outcome.clone()
+                        )))
+                    );
+                }
+            }
+            for start in STARTS {
+                let (mut s, calls) = pending_rekey(c, start);
+                let sid = s.session_id().as_bytes().to_vec();
+                let mut rng = QueueRng::new(&[]);
+                assert!(matches!(
+                    s.step(Duration::ZERO, &mut rng),
+                    Ok(ServiceStep::Write(_))
+                ));
+                assert_eq!(s.completed_rekeys(), 0);
+                assert_eq!(s.step(Duration::ZERO, &mut rng), Ok(ServiceStep::Rekeyed));
+                assert_eq!(s.completed_rekeys(), 1);
+                assert_eq!(s.last_rekey(), Some(s.initial_exchange()));
+                assert_eq!(s.current_exchange().host_key_scheme(), c.scheme());
+                assert_eq!(s.current_exchange().kex_method(), KexMethod::MlKem768X25519);
+                assert_eq!(s.session_id().as_bytes().as_slice(), sid);
+                assert_eq!(calls.load(Ordering::Relaxed), 2);
+            }
+        }
+    }
+
+    #[test]
     fn composite_failed_initial_proof_never_requests_trust() {
         for c in enabled() {
             for (kind, expected_calls) in [(Proof::Corrupt, 1), (Proof::WrongLabel, 0)] {
-                let (mut hs, _, calls) = pending(c, kind);
+                let (mut hs, _, calls) = pending(c, kind, KexPolicy::PreferHybrid);
                 assert_eq!(initial_output(&mut hs)[5], msg::DISCONNECT);
                 assert_eq!(
                     hs.step(),
@@ -246,7 +360,7 @@ pub(crate) mod proofs {
     }
 
     fn rekey(c: Composite, change_key: bool) {
-        let (mut hs, peer, calls) = pending(c, Proof::Valid);
+        let (mut hs, peer, calls) = pending(c, Proof::Valid, KexPolicy::PreferHybrid);
         let Some(Step::TrustDecisionRequired(id)) = hs.step_until_service() else {
             panic!("expected verified composite identity")
         };
@@ -262,7 +376,15 @@ pub(crate) mod proofs {
         assert_eq!(summary.blob_len, original.len());
         assert_eq!(summary.fingerprint, id.sha256);
         assert_eq!(summary.algorithm, id.algorithm);
-        let (mut service, mut peer) = finish(hs, peer);
+        let mut rotated = original.clone();
+        *rotated.last_mut().unwrap() ^= 1;
+        let trust = Rotation([
+            PinnedSha256(id.sha256),
+            PinnedSha256(Sha256Fingerprint::of_blob(&rotated)),
+        ]);
+        let decision = trust.decide(&id.as_identity());
+        assert!(decision.is_trusted());
+        let (mut service, mut peer) = finish_with_trust(hs, peer, decision);
         let initial = service.initial_exchange();
         assert_eq!(initial.host_key_scheme(), c.scheme());
         assert_eq!(initial.kex_method(), KexMethod::Curve25519);
@@ -277,14 +399,26 @@ pub(crate) mod proofs {
             ]);
             service.request_rekey().unwrap();
             let i_c = write(&mut service, &mut rng, &mut peer);
-            check_offer(&i_c, c);
+            assert_eq!(
+                i_c,
+                expected_offer(round, KexPolicy::PreferHybrid, c.name())
+            );
             let i_s = server_kexinit(HYBRID, c.name());
             service.feed(&peer.seal.seal(&i_s)).unwrap();
             let init = write(&mut service, &mut rng, &mut peer);
             let mut key = original.clone();
             if round == 21 && change_key {
                 // Same scheme and entire ML-DSA component, different classical tail.
-                *key.last_mut().unwrap() ^= 1;
+                key.clone_from(&rotated);
+                assert!(
+                    trust
+                        .decide(&HostIdentity {
+                            algorithm: c.name(),
+                            blob: &key,
+                            sha256: Sha256Fingerprint::of_blob(&key)
+                        })
+                        .is_trusted()
+                );
             }
             let (mut reply, next) =
                 exchange_with_host(round, &i_c, &i_s, &init, Some(peer.session), &key, |h| {

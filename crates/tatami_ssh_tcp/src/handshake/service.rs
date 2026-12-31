@@ -126,6 +126,7 @@ pub struct ServiceTransport {
     pub(super) core: Core,
     session: Session,
     last_rekey: Option<CompletedExchange>,
+    pub(super) completed_rekeys: u64,
     requested: bool,
     late_ext: LateExtInfo,
     failure: Option<ServiceError>,
@@ -173,6 +174,7 @@ impl ServiceTransport {
             core,
             session,
             last_rekey: None,
+            completed_rekeys: 0,
             requested: false,
             late_ext: LateExtInfo::Closed,
             failure: None,
@@ -298,6 +300,9 @@ impl ServiceTransport {
                     phase: s.core.phase,
                 },
             )?;
+            // Each commit consumes protected packets; Link already forbids
+            // wrapping either connection-wide u64 packet total.
+            s.completed_rekeys += 1;
             s.last_rekey = Some(exchange);
             Ok(())
         })
@@ -371,6 +376,11 @@ impl ServiceTransport {
     /// traffic was consumed and there may be more to do.
     fn drive(&mut self, rng: &mut dyn CryptoRngCore) -> Result<Option<ServiceStep>, ServiceError> {
         let core = &mut self.core;
+        // Resume on a fresh driver clock sample after synchronous verification,
+        // before sealing NEWKEYS or consuming a coalesced peer NEWKEYS.
+        if core.phase == Phase::EcdhReply && core.exchange.has_pending_keys() {
+            core.send_newkeys()?;
+        }
         if core.link.has_output() {
             return Ok(Some(ServiceStep::Write(core.link.take_output())));
         }
@@ -466,7 +476,6 @@ impl ServiceTransport {
                 if verified?.blob != self.session.identity.blob {
                     return Err(ServiceError::HostKeyChanged);
                 }
-                core.send_newkeys()?;
             }
             msg::NEWKEYS if core.phase == Phase::ServerNewKeys => {
                 core.receive_newkeys(&p)?;

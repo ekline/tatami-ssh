@@ -487,6 +487,12 @@ TATAMI_REQUIRE_OPENSSH_HYBRID=1 cargo test --locked -p tatami_ssh_tcp \
 TATAMI_REQUIRE_OPENSSH_HYBRID=1 make test-login
 ```
 
+**[Round 9D.3](docs/tatami-ssh-pqc-roadmap.md#9d3--checked-tcp-policy-and-rotation):**
+The [checked TCP facade](docs/agent-and-key-policy.md#checked-tcp-policy)
+can require hybrid KEX and independently chosen composite host and user
+signatures. Local OpenSSH 10.7p2 tests exercised both profiles, mixed roles,
+trust rotation and client-requested rekey. Compatibility defaults are unchanged.
+
 **[Round 9D.2](docs/tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability):**
 The optional `tatami_ssh` features `composite-44` and `composite-87` passed
 host-only, user-only and combined TCP logins with a stock OpenSSH 10.7p2
@@ -535,38 +541,12 @@ Ordinary `cargo test` never depends on nightly, cargo-fuzz or the corpora.
 
 ## Next milestones
 
-1. **[TCP rekey scheduling](docs/tcp-rekey.md) (7B, implemented):**
-   scripted peers cover automatic rekey. Real OpenSSH rekey testing awaits
-   login and `exec` in milestone 4. The CLI still disconnects at acceptance.
-2. **QUIC mapping proposal, then implementation:** review Round 8A's
-   identification, control stream and bounded records, then exporter binding and
-   userauth inputs, channel/stream association (one channel per
-   bidirectional stream, in-stream data framing), ordering and errors —
-   security-sensitive binding decisions written down and reviewed first. No
-   SSH-over-QUIC option exists.
-3. **Hostname resolution review:** an explicit shared resolver interface
-   instead of `ToSocketAddrs` (TCP) and first-address (QUIC); deadlines,
-   A/AAAA racing, caching, search domains, split DNS; explicit DNSSEC and
-   SSHFP policy. The logical trust name stays separate (W-38).
-4. **First authenticated command:** Round 9 targets `publickey` login with
-   [the operator's existing SSH agent](docs/agent-and-key-policy.md). The
-   [proposed server session policy](docs/server-session-security.md) starts
-   with one non-PTY `exec` under a dedicated test account. Test channel data
-   and windows, stdout/stderr, `EOF`/`CLOSE` and exit status against OpenSSH,
-   then over QUIC.
-   [Round 9D](docs/agent-and-key-policy.md#9d--post-quantum-signatures)
-   tested `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` for user and host
-   authentication with [mandatory hybrid key exchange](docs/tatami-ssh-pqc-roadmap.md).
-5. **[Git server and SSHFS interoperability](docs/architecture.md#git-server-and-sshfs-interoperability):**
-   test clone, fetch and push via non-PTY `exec`, and real SSHFS mounts via
-   SFTP v3 (W-25). Test OpenSSH as both client and server over TCP, and
-   Tatami peers over TCP and QUIC. PTY/shell and forwarding/SOCKS remain
-   separate milestones.
+See the [canonical roadmap](docs/roadmap.md) for [checked TCP policy](docs/agent-and-key-policy.md#checked-tcp-policy), trust rotation and the QUIC review gates.
 
-A native agent daemon and agent forwarding remain separate future work.
-Also deferred: encrypted host keys, agent/HSM signing of server host keys, `@cert-authority`
-and host certificates, implicit `~/.ssh` files and enrollment, and SSHFP/DNSSEC
-verification.
+The TCP library supports opt-in composite host and user signatures. Against
+OpenSSH 10.7p2, the client [requested a protected rekey](docs/tcp-rekey.md)
+after login. Automatic and peer-initiated rekeys under sustained command
+traffic still need live coverage in 10B. The CLI stops at service acceptance.
 
 Before any early-access sharing or public announcement, complete the
 [historical OpenSSH CVE review](docs/openssh-cve-review.md) for the candidate

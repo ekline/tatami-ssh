@@ -110,6 +110,12 @@ def kh(name, lines, lookup=0, offered=0, bad=None, bad_at=0, glob=b""):
     write("known_hosts", name, bytes(data) + glob)
 
 
+# Present C44 with a matching pin at port 2222. Split after line one.
+positive = pat(NONE, 7, V["[host.example]:2222"])
+revoked = pat(REVOKED, 7, V["host.example"])
+write("known_hosts", "snapshot_revoke_first", [0x6e, 1, 1] + revoked + positive)
+write("known_hosts", "snapshot_revoke_last", [0x6e, 1, 1] + positive + revoked)
+
 kh("trusted_plain", [pat(NONE, K0, V["host.example"])])
 kh("trusted_uppercase_pattern", [pat(NONE, K0, V["HOST.EXAMPLE"])], lookup=1)
 kh("trusted_wildcard", [pat(NONE, K0, V["*.example"])])

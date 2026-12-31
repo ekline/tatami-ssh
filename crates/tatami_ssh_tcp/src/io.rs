@@ -190,6 +190,18 @@ fn checked_deadline(start: Instant, timeout: Duration) -> io::Result<Instant> {
 /// Resolves `host`/`port` synchronously (potentially unbounded), then starts
 /// the shared connect deadline for all address attempts.
 pub fn connect(host: &str, port: u16, io: &IoConfig) -> Result<TcpStream, ConnectError> {
+    connect_until(host, port, io, None)
+}
+
+/// Like [`connect`], with an optional absolute cap across address attempts.
+/// Synchronous resolution cannot be interrupted. Check the cap again after
+/// resolution before opening any socket.
+pub fn connect_until(
+    host: &str,
+    port: u16,
+    io: &IoConfig,
+    cap: Option<Instant>,
+) -> Result<TcpStream, ConnectError> {
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(ConnectError::Resolve)?
@@ -200,6 +212,7 @@ pub fn connect(host: &str, port: u16, io: &IoConfig) -> Result<TcpStream, Connec
     let deadline = Instant::now()
         .checked_add(io.connect_timeout)
         .ok_or(ConnectError::InvalidTimeout)?;
+    let deadline = cap.map_or(deadline, |end| end.min(deadline));
     let mut failures = Vec::new();
     for addr in addrs.into_iter().take(io.max_connect_attempts.max(1)) {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {

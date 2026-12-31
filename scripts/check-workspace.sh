@@ -191,6 +191,13 @@ for crate in tatami_ssh_keys tatami_ssh_tcp tatami_ssh; do
     step cargo check --locked -p "$crate" --all-features --all-targets
 done
 
+# Run facade policy and trust tests in isolation: workspace unification can
+# otherwise mask disabled-scheme regressions. kex alone is portable.
+for features in kex composite-44 composite-87 composite-44,composite-87; do
+    step cargo test --locked -p tatami_ssh --lib --no-default-features --features "$features" policy::
+done
+step cargo test --locked -p tatami_ssh --lib --all-features policy::
+
 # Binaries (in tatami_ssh_cli) exist only with std,tcp; cargo skips them
 # otherwise. Build them explicitly so a broken bin cannot hide behind
 # required-features.

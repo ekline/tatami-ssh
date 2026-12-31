@@ -555,11 +555,23 @@ reachability assessment. Track separately; no unrelated upgrades here.
   the public fingerprint in `Debug`; `PrivateKeyError` carries no key bytes.
   Transient copies inside `ssh-key` and `ring` are outside Tatami's control.
 
+## QUIC dependency review
+
+**First 9E task, before expanding tests.** In an isolated maintenance change refresh RustSec and audit both locks. The [9D.2 snapshot](#integrated-hosted-verification-9d2) has 12 workspace and four overlapping protocol-fuzz matches, not 16 distinct findings. First patched releases on the listed lines:
+
+| Dependency | Advisory references |
+|---|---|
+| `quinn-proto` 0.11.19 | [0523](https://rustsec.org/advisories/RUSTSEC-2026-0523.html), [0524](https://rustsec.org/advisories/RUSTSEC-2026-0524.html) |
+| `rustls` 0.23.46 | [0346](https://rustsec.org/advisories/RUSTSEC-2026-0346.html)–[0349](https://rustsec.org/advisories/RUSTSEC-2026-0349.html) |
+| `rustls-webpki` 0.103.16 | [0382](https://rustsec.org/advisories/RUSTSEC-2026-0382.html) |
+
+Recheck current advisories before selecting versions. Review manifest lower bounds as well as locks. Record affected feature sets and dependency paths, applicability, fix, Rust 1.85 compatibility and residual risk per finding. Rerun audits and build gates; version changes alone prove neither reachability nor a clean audit. Track `crypto-bigint`, `serde_json` and `time` separately.
+
 ## Open items
 
 The round 6 Rust 1.85, stable, bare-metal and required-OpenSSH gates passed
 at `d7bb394` ([validation evidence](../README.md#checks)).
-- `cargo audit` has not been executed (offline); run it before any release.
+- Refresh the integrated audit before release; the findings above remain open.
 
 - `ed25519-dalek` 3.x and `x25519-dalek` 3.x exist; they were not adopted
   because they move to `rand_core` 0.9 and newer MSRVs and offer nothing the

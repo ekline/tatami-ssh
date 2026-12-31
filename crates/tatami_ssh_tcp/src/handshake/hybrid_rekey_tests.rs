@@ -127,6 +127,22 @@ fn clear(packet: &[u8]) -> &[u8] {
     &packet[5..packet.len() - packet[4] as usize]
 }
 
+fn expected_offer(round: u8, policy: KexPolicy, hosts: &[u8]) -> Vec<u8> {
+    let mut methods = match policy {
+        KexPolicy::PreferHybrid => b"mlkem768x25519-sha256,curve25519-sha256".to_vec(),
+        KexPolicy::RequireHybrid => HYBRID.to_vec(),
+        KexPolicy::ClassicalOnly => CLASSICAL.to_vec(),
+    };
+    if round == 1 {
+        methods.extend(b",ext-info-c,kex-strict-c-v00@openssh.com,kex-strict-c");
+    }
+    let mut packet = server_kexinit(&methods, hosts);
+    packet[1..17].fill(round);
+    packet
+}
+
+const DEFAULT_HOSTS: &[u8] = b"ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256";
+
 fn establish(policy: KexPolicy, method: &[u8]) -> (ServiceTransport, Peer) {
     let config = HandshakeConfig {
         software_version: String::from("tatami_0.1.0"),
@@ -144,6 +160,7 @@ fn establish(policy: KexPolicy, method: &[u8]) -> (ServiceTransport, Peer) {
             .strip_prefix(b"\r\n")
             .unwrap(),
     );
+    assert_eq!(i_c, expected_offer(1, policy, DEFAULT_HOSTS));
     let i_s = server_kexinit(method, RSA);
     hs.feed(&[V_S, b"\r\n", &packet(&i_s)].concat());
     let init = initial_output(&mut hs);
@@ -156,10 +173,22 @@ fn establish(policy: KexPolicy, method: &[u8]) -> (ServiceTransport, Peer) {
     finish(hs, peer)
 }
 
-fn finish(mut hs: ClientHandshake, mut peer: Peer) -> (ServiceTransport, Peer) {
-    hs.provide_trust(TrustDecision::Trusted {
-        source: TrustSource::PinnedFingerprint,
-    });
+fn finish(hs: ClientHandshake, peer: Peer) -> (ServiceTransport, Peer) {
+    finish_with_trust(
+        hs,
+        peer,
+        TrustDecision::Trusted {
+            source: TrustSource::PinnedFingerprint,
+        },
+    )
+}
+
+fn finish_with_trust(
+    mut hs: ClientHandshake,
+    mut peer: Peer,
+    decision: TrustDecision,
+) -> (ServiceTransport, Peer) {
+    hs.provide_trust(decision);
     assert_eq!(clear(&initial_output(&mut hs)), [21]);
     hs.feed(&packet(&[21]));
     assert_eq!(
@@ -214,7 +243,10 @@ fn classical_to_hybrid_then_fresh_hybrid_with_retained_rsa_provider() {
         ]);
         service.request_rekey().unwrap();
         let i_c = write(&mut service, &mut rng, &mut peer);
-        assert!(i_c[17..].starts_with(&string(b"mlkem768x25519-sha256,curve25519-sha256")));
+        assert_eq!(
+            i_c,
+            expected_offer(round, KexPolicy::PreferHybrid, DEFAULT_HOSTS)
+        );
         let method = if round == 31 { CLASSICAL } else { HYBRID };
         let i_s = server_kexinit(method, RSA);
         service.feed(&peer.seal.seal(&i_s)).unwrap();
