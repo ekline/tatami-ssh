@@ -317,14 +317,14 @@ One profile and one group per attempt, no retry ([`tls_profiles.rs`](../crates/t
 | `SecP384r1MLKEM1024` | Unsupported by both providers | Same | Same |
 | Regular exporter agreement | Yes | Yes | Yes |
 
-Revocation was **not checked** for X.509. Exporter comparisons used a separate test label and stayed in memory; label, context and a fresh connection each changed the output. Hybrid-only against classical-only failed on both providers without fallback. Composite SSH keys as TLS credentials remain untested.
+Revocation was **not checked** for X.509. Exporter comparisons used a separate test label and stayed in memory; label, context and a fresh connection each changed the output. On the shipped `ring` provider, restricting `kx_groups` to `X25519MLKEM768` (or `0x11ed`) fails locally at `rustls` configuration time (`no kx groups configured`) before any handshake begins; on `ring`, wire negotiation refusal without fallback was shown between disjoint classical groups (`X25519` versus `secp384r1`). Only the separate disposable [AWS-LC comparison](crypto-provider-audit.md#results-9e0-2026-12-31) exercised a hybrid-only client against a classical-only (`X25519` or `ring`) peer on the wire, failing without fallback; that build is not part of the shipped dependency graph. Composite SSH keys as TLS credentials remain untested.
 
 ### Identification exchange
 
 [`bootstrap.rs`](../crates/tatami_ssh_quic/src/bootstrap.rs) is a portable state machine; [`control.rs`](../crates/tatami_ssh_quic/src/diag/control.rs) connects it to stream 0. Both ends reached identical inputs: profile, exact `V_C`, exact `V_S` and the authenticated server key.
 
 - A blocked first stream waits; an independent later grant releases it. Every split point, single-byte reads and 1-, 3- and 5-byte windows gave the same result.
-- Up to 512 bytes after the identification are kept and never interpreted. A coalesced service request produced only `V_S`.
+- Up to 512 bytes after the identification are kept and never interpreted. A coalesced service request produced only `V_S`. When trailing input fills all 512 suffix bytes (`room() == 0`), the stream-0 adapter stops reading and `routed::read` returns `Open` on filling its allowance without delaying readiness for a hypothetical future `FIN`: any ordered bytes or ordered `FIN` beyond byte 512 remain preserved unread in `RecvStream(0)` immediately behind `suffix()` for the post-handoff consumer, whereas a `FIN` before the 512-byte cap fails immediately with `Finished` and an abortive `RESET_STREAM` is surfaced immediately even at zero room via `received_reset()`.
 - Lengths 0 and 254 and above, other versions, CR/LF/NUL, FIN (mid-record or at a boundary), `RESET_STREAM`, `STOP_SENDING`, any other stream within spare credit, connection loss, a trickling peer and a stalled write all ended the attempt. Local failures close with `0x01` and a fixed reason.
 - Unmet preconditions (Finished, trust, ALPN, credential type, canonical key) prevent the exchange from starting.
 
@@ -334,14 +334,14 @@ The server cannot observe the client's trust decision; its own precondition cove
 
 Generic records of realistic size under a separate ALPN ([`credit.rs`](../crates/tatami_ssh_quic/tests/credit.rs)), cumulative over identification, service, query and signed request, and their replies:
 
-| Scheme | To server | To client | Updates needed at 4,096/4,096, to server |
-|---|---:|---:|---:|
-| ML-DSA-44/Ed25519 | 6,183 | 1,686 | 1 |
-| ML-DSA-87/P-384 | 11,115 | 3,029 | 2 |
+| Scheme | To server (bytes) | To server at 4,096/4,096 (`MAX_DATA` / `MAX_STREAM_DATA` frames, blocked) | To client (bytes) | To client at 4,096/4,096 (`MAX_DATA` / `MAX_STREAM_DATA` frames, blocked) |
+|---|---:|---|---:|---|
+| ML-DSA-44/Ed25519 | 6,183 | 1 / 1, blocked then resumed | 1,686 | 0 / 0, unblocked |
+| ML-DSA-87/P-384 | 11,115 | 2 / 2, blocked then resumed | 3,029 | 0 / 0, unblocked |
 
-Stream and connection limits were varied separately down to 64 bytes. The sender never had more unread bytes outstanding than the tighter limit, and the receiver held at most the one current record. Credit arrived before a large record was complete in every constrained case. Withheld credit ended at the deadline without busy polling and without a partial effect. Request sizes do not change with a 32- or 1,024-byte session identifier; only the signing input does.
+Stream and connection limits were varied separately down to 64 bytes; when both limits bound (`stream == connection`), both `MAX_DATA` and `MAX_STREAM_DATA` advanced. The sender never had more unread bytes outstanding than the tighter limit, and the receiver held at most the one current record. Credit arrived before a large record was complete in every constrained case. Reading a 1,024-byte body prefix of a 7,795-byte record and pausing across a blocked interval triggered zero partial effects, held at most 1,024 body bytes, completed the single record on resumption, and timed out without spinning when kept paused. Request sizes do not change with a 32- or 1,024-byte session identifier; only the signing input does.
 
-**Keep 4,096.** It covers everything up to and including the largest query, and every reply measured here. The signed requests need one or two updates, which any conforming receiver must provide anyway. Keeping control moving while channels consume connection credit is untested and belongs to 11B.
+**Keep 4,096.** It covers everything up to and including the largest query, and every reply measured here (`1,686` and `3,029` bytes fit without updates). The `1 / 1` and `2 / 2` frame counts towards the server are `quinn-proto` 0.11.19 fixture observations with 512-byte chunk reads (distinguishing `MAX_DATA` / `MAX_STREAM_DATA` frames from credit increments): [RFC 9000 §4.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.2) leaves the timing and size of flow-control grants to each implementation. Keeping control moving while channels consume connection credit is untested and belongs to 11B.
 
 ### Exporter candidates
 

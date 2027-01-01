@@ -67,6 +67,17 @@ impl Control {
     }
 
     /// Does all work possible at `now`. A terminal failure is repeated.
+    ///
+    /// Reading stops once [`Exchange::room`] reaches zero (the peer's
+    /// identification plus [`crate::bootstrap::MAX_SUFFIX`] uninterpreted
+    /// trailing bytes). At that boundary [`read`] fills its allowance and
+    /// returns [`ReadEnd::Open`], so any ordered bytes or ordered `FIN` beyond
+    /// [`crate::bootstrap::MAX_SUFFIX`] remain preserved unread in
+    /// `RecvStream(0)` immediately behind [`Exchange::suffix`] for the
+    /// post-handoff consumer, without delaying readiness to wait for a future
+    /// `FIN`. By contrast, an abortive `RESET_STREAM` discards buffered stream
+    /// data in QUIC immediately and is surfaced here via `received_reset()`
+    /// even when `room() == 0`.
     pub fn poll(
         &mut self,
         conn: &mut Connection,
@@ -93,6 +104,9 @@ impl Control {
                 ReadEnd::Open if buf.is_empty() => break,
                 ReadEnd::Open => {}
             }
+        }
+        if matches!(conn.recv_stream(id).received_reset(), Ok(Some(_))) {
+            return Err(self.exchange.fail(Failure::Reset));
         }
         // Validating the client's record releases the server's.
         self.write(conn, id)?;

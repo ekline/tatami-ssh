@@ -267,22 +267,276 @@ fn loss_duplication_and_reordering_preserve_exact_bytes() {
 
 #[test]
 fn one_way_new_path_is_not_success() {
-    let mut s = Session::start();
+    fn probe_new_path(to_server: bool, to_client: bool) -> (usize, usize, SocketAddr) {
+        let mut s = Session::start();
+        let (up_before, down_before) = (s.up.received, s.down.received);
+        assert_eq!(up_before, 4 * CHUNK);
+        let new = addr("198.51.100.10:50000");
+        s.net.migrate(new, false).unwrap();
+        let link = s.net.link(new);
+        link.to_server = to_server;
+        link.to_client = to_client;
+        s.send(Direction::ToServer, CHUNK);
+        s.send(Direction::ToClient, CHUNK);
+        // Short window after one-way latency (10 ms) and before the server's
+        // 3 * PTO path-validation timer reverts the unvalidated tuple.
+        let short = s.net.elapsed() + Duration::from_millis(80);
+        assert_eq!(s.receive(Some(short)), Err(Stop::Deadline));
+        let up_delta = s.up.received - up_before;
+        let down_delta = s.down.received - down_before;
+        let observed = s.net.server.conn().remote_address();
+        assert_eq!((s.net.accepts, s.net.refused), (1, 0));
+
+        // Without return traffic, neither side can sustain the session: both
+        // eventually time out without reconnecting.
+        assert!(matches!(
+            s.receive(None),
+            Err(Stop::ClientLost(ConnectionError::TimedOut)
+                | Stop::ServerLost(ConnectionError::TimedOut))
+        ));
+        s.net.wait(2 * IDLE).unwrap();
+        for side in [&s.net.client, &s.net.server] {
+            assert_eq!(side.lost(), Some(&ConnectionError::TimedOut));
+        }
+        assert_eq!((s.net.accepts, s.net.refused), (1, 0));
+        (up_delta, down_delta, observed)
+    }
+
     let new = addr("198.51.100.10:50000");
-    s.net.migrate(new, false).unwrap();
-    s.net.link(new).to_client = false;
-    s.send(Direction::ToServer, CHUNK);
-    s.send(Direction::ToClient, CHUNK);
-    let end = s.net.elapsed() + Duration::from_secs(1);
-    assert_eq!(s.receive(Some(end)), Err(Stop::Deadline));
-    // Packets did arrive, and the server even follows the new address.
-    assert!(s.up.received > 0);
-    assert_eq!(s.down.received, s.down.sent - CHUNK);
-    assert!(matches!(
-        s.receive(None),
-        Err(Stop::ClientLost(ConnectionError::TimedOut)
-            | Stop::ServerLost(ConnectionError::TimedOut))
-    ));
+    let (up_one_way, down_one_way, seen_one_way) = probe_new_path(true, false);
+    assert!(
+        up_one_way > 0 && up_one_way <= CHUNK,
+        "expected fresh upstream bytes on one-way path, got {up_one_way}"
+    );
+    assert_eq!(down_one_way, 0);
+    assert_eq!(seen_one_way, new);
+
+    // Otherwise identical all-loss control: cutting the upstream leg too
+    // produces zero deltas in both directions and leaves the server's observed
+    // peer tuple at `home()`, invalidating `up_delta > 0`.
+    let (up_dead, down_dead, seen_dead) = probe_new_path(false, false);
+    assert_eq!((up_dead, down_dead), (0, 0));
+    assert_eq!(seen_dead, home());
+}
+
+fn assert_within_caps(net: &Network) {
+    let b = net.budget();
+    let u = net.used();
+    assert!(u.steps <= b.steps, "{u:?} > {b:?}");
+    assert!(u.datagrams <= b.datagrams, "{u:?} > {b:?}");
+    assert!(u.bytes <= b.bytes, "{u:?} > {b:?}");
+    assert!(u.events <= b.events, "{u:?} > {b:?}");
+    assert!(u.flight <= b.flight, "{u:?} > {b:?}");
+    assert!(net.in_flight() <= b.flight);
+    assert_eq!(net.log.len(), u.datagrams);
+    assert_eq!(net.log.iter().map(|s| s.size).sum::<usize>(), u.bytes);
+}
+
+#[test]
+fn simulator_enforces_zero_one_short_exact_batch_and_same_instant_budgets() {
+    // 1. Zero allowances: nothing copied, logged or queued; exhaustion is sticky.
+    for budget in [
+        Budget {
+            datagrams: 0,
+            ..Budget::default()
+        },
+        Budget {
+            bytes: 0,
+            ..Budget::default()
+        },
+        Budget {
+            flight: 0,
+            ..Budget::default()
+        },
+    ] {
+        let mut net = network(true, budget);
+        assert_eq!(net.run(None, |_| true), Err(Stop::Budget));
+        assert!(net.is_exhausted());
+        assert_eq!(net.elapsed(), Duration::ZERO);
+        assert!(net.log.is_empty() && net.in_flight() == 0);
+        assert_within_caps(&net);
+        // Sticky even on a subsequent no-op run or wait.
+        assert_eq!(net.run(None, |_| true), Err(Stop::Budget));
+        assert_eq!(net.wait(LATENCY), Err(Stop::Budget));
+    }
+
+    // Zero steps: same-instant initial flush fits, advancing the clock fails.
+    {
+        let mut net = network(
+            true,
+            Budget {
+                steps: 0,
+                ..Budget::default()
+            },
+        );
+        assert_eq!(net.run(None, |_| true), Ok(()));
+        assert_eq!(net.handshake(), Err(Stop::Budget));
+        assert_eq!(net.elapsed(), Duration::ZERO);
+        assert_within_caps(&net);
+    }
+
+    // 2. Exact fit vs one-short across steps, datagrams, bytes, events and flight.
+    // Note: cryptographic handshakes draw fresh ephemeral randomness whose wire
+    // values cannot change Initial/Handshake frame sizes for Ed25519 + X25519.
+    let exact = {
+        let mut probe = network(true, Budget::default());
+        probe.handshake().unwrap();
+        probe.used()
+    };
+    {
+        let mut fit = network(true, exact);
+        fit.handshake().unwrap();
+        assert!(!fit.is_exhausted());
+        assert_eq!(fit.used(), exact);
+        assert_within_caps(&fit);
+    }
+    for short in [
+        Budget {
+            steps: exact.steps - 1,
+            ..exact
+        },
+        Budget {
+            datagrams: exact.datagrams - 1,
+            ..exact
+        },
+        Budget {
+            bytes: exact.bytes - 1,
+            ..exact
+        },
+        Budget {
+            events: exact.events - 1,
+            ..exact
+        },
+        Budget {
+            flight: exact.flight - 1,
+            ..exact
+        },
+    ] {
+        let mut net = network(true, short);
+        assert_eq!(net.handshake(), Err(Stop::Budget), "{short:?}");
+        assert!(net.is_exhausted());
+        assert_within_caps(&net);
+    }
+
+    // 3. Multi-send batch and separate duplicate queue cost (`flight`).
+    {
+        let mut probe = network(true, Budget::default());
+        probe.handshake().unwrap();
+        let base = probe.used();
+        let cap = Budget {
+            datagrams: base.datagrams + 2,
+            ..Budget::default()
+        };
+        let mut net = network(true, cap);
+        net.handshake().unwrap();
+        let id = net.client.conn().streams().open(Dir::Bi).unwrap();
+        // Queue ~6 KB (> 4 MTU datagrams) at one virtual instant.
+        net.client
+            .conn()
+            .send_stream(id)
+            .write(&[0x5a; 6_000])
+            .unwrap();
+        let before_t = net.elapsed();
+        assert_eq!(net.run(None, |_| false), Err(Stop::Budget));
+        assert_eq!(net.elapsed(), before_t);
+        assert_eq!(net.log.len(), cap.datagrams);
+        assert_within_caps(&net);
+    }
+    {
+        // One datagram duplicated by the link requires 2 `flight` slots while
+        // counting as 1 datagram. With `flight: 1`, it fails before queuing.
+        let mut net = network(
+            true,
+            Budget {
+                flight: 1,
+                ..Budget::default()
+            },
+        );
+        net.link(home())
+            .faults_to_server
+            .push_back(Fault::Duplicate(LATENCY));
+        assert_eq!(net.run(None, |_| true), Err(Stop::Budget));
+        assert!(net.log.is_empty() && net.in_flight() == 0);
+        assert_within_caps(&net);
+    }
+
+    // 4. A true completion predicate that queues output beyond remaining budget
+    // must yield `Stop::Budget`, not `Ok(())`.
+    {
+        let mut net = network(
+            true,
+            Budget {
+                datagrams: exact.datagrams,
+                ..Budget::default()
+            },
+        );
+        net.handshake().unwrap();
+        assert_eq!(net.used().datagrams, exact.datagrams);
+        let res = net.run(None, |n| {
+            n.client.conn().ping();
+            true
+        });
+        assert_eq!(res, Err(Stop::Budget));
+        assert_within_caps(&net);
+    }
+
+    // 5. Same-instant event exhaustion without advancing time:
+    // (a) initial endpoint-event drain at t = 0 with zero event allowance;
+    // (b) post-predicate event drain at fixed `t` with zero remaining events.
+    {
+        let mut net = network(
+            true,
+            Budget {
+                events: 0,
+                ..Budget::default()
+            },
+        );
+        // Initial transmit uses 0 events and arms the client's timers at t = 0.
+        assert_eq!(net.run(None, |_| true), Ok(()));
+        assert_eq!(net.used().events, 0);
+        let future = net.now() + 2 * IDLE;
+        net.client.conn().handle_timeout(future);
+        assert_eq!(net.run(None, |_| true), Err(Stop::Budget));
+        assert_eq!(net.elapsed(), Duration::ZERO);
+        assert_eq!(net.used().steps, 0);
+        assert_within_caps(&net);
+    }
+    {
+        let mut net = network(
+            true,
+            Budget {
+                events: exact.events,
+                ..Budget::default()
+            },
+        );
+        net.handshake().unwrap();
+        let t = net.elapsed();
+        let steps = net.used().steps;
+        let res = net.run(None, |n| {
+            let future = n.now() + 2 * IDLE;
+            n.client.conn().handle_timeout(future);
+            true
+        });
+        assert_eq!(res, Err(Stop::Budget));
+        assert_eq!(net.elapsed(), t);
+        assert_eq!(net.used().steps, steps);
+        assert_within_caps(&net);
+    }
+
+    // 6. Terminal state check: a true predicate never masks a lost peer.
+    {
+        let mut net = network(true, Budget::default());
+        net.handshake().unwrap();
+        let now = net.now();
+        net.server
+            .conn()
+            .close(now, VarInt::from_u32(7), (&b""[..]).into());
+        let res = net.run(None, |n| n.client.lost().is_some());
+        assert!(matches!(
+            res,
+            Err(Stop::ClientLost(ConnectionError::ApplicationClosed(_)))
+        ));
+    }
 }
 
 #[test]

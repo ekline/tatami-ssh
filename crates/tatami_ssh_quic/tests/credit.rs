@@ -187,9 +187,14 @@ impl Transfer {
         }
     }
 
-    /// Runs until everything arrived. While `reading` is false the receiver
-    /// leaves the stream alone, so no credit is returned.
-    fn run(&mut self, deadline: Option<Duration>, reading: bool) -> Result<(), Stop> {
+    /// Runs until everything arrived or `deadline` passes. `read_budget` caps
+    /// total bytes read across the run (`None` = unlimited, `Some(0)` = no
+    /// reads, withholding credit).
+    fn run_bounded(
+        &mut self,
+        deadline: Option<Duration>,
+        mut read_budget: Option<usize>,
+    ) -> Result<(), Stop> {
         let Transfer {
             net,
             direction,
@@ -226,10 +231,11 @@ impl Transfer {
             }
             m.peak_unread = m.peak_unread.max(*written - *total_read);
             loop {
-                if !reading {
+                let allowed = read_budget.unwrap_or(usize::MAX);
+                if allowed == 0 {
                     break;
                 }
-                // One bounded chunk, never past the current record.
+                // One bounded chunk, never past the current record or budget.
                 let want = if header.len() < 4 {
                     4 - header.len()
                 } else {
@@ -239,10 +245,18 @@ impl Transfer {
                     len - body.len()
                 };
                 let mut chunk = Vec::new();
-                let end = read(receiver.conn(), *id, want.min(READ), &mut chunk);
+                let end = read(
+                    receiver.conn(),
+                    *id,
+                    want.min(READ).min(allowed),
+                    &mut chunk,
+                );
                 assert_eq!(end, ReadEnd::Open);
                 if chunk.is_empty() {
                     break;
+                }
+                if let Some(rem) = &mut read_budget {
+                    *rem -= chunk.len();
                 }
                 *total_read += chunk.len();
                 if header.len() < 4 {
@@ -264,6 +278,10 @@ impl Transfer {
             }
             m.effects.len() == payloads.len()
         })
+    }
+
+    fn run(&mut self, deadline: Option<Duration>, reading: bool) -> Result<(), Stop> {
+        self.run_bounded(deadline, (!reading).then_some(0))
     }
 
     /// (`MAX_DATA`, `MAX_STREAM_DATA`) received by the sender.
@@ -302,16 +320,26 @@ fn records_progress_under_either_limit() {
                 let (data, stream_data) = t.grants();
                 if total > limit {
                     // More than the initial credit: only updates can explain
-                    // completion, and the scarcer limit is the one updated.
+                    // completion, and every binding limit must advance.
                     assert!(t.m.blocked > 0, "{case}");
-                    assert!(
-                        if stream < connection {
-                            stream_data
-                        } else {
-                            data
-                        } > 0,
-                        "{case}"
-                    );
+                    if stream <= connection {
+                        assert!(stream_data > 0, "{case}: expected MAX_STREAM_DATA");
+                    }
+                    if connection <= stream {
+                        assert!(data > 0, "{case}: expected MAX_DATA");
+                    }
+                } else {
+                    assert_eq!(t.m.blocked, 0, "{case}");
+                    assert_eq!((data, stream_data), (0, 0), "{case}");
+                }
+                if (stream, connection) == (START, START) {
+                    let expected = match (direction, total) {
+                        (Direction::ToServer, 6_183) => (1, 1),
+                        (Direction::ToServer, 11_115) => (2, 2),
+                        (Direction::ToClient, 1_686 | 3_029) => (0, 0),
+                        other => panic!("unexpected 4096/4096 fixture row {other:?}"),
+                    };
+                    assert_eq!((data, stream_data), expected, "{case}");
                 }
                 if limit < scheme.signed && direction == Direction::ToServer {
                     assert!(t.m.credit_before_complete, "{case}: {:?}", t.m);
@@ -379,4 +407,55 @@ fn withheld_credit_ends_at_the_deadline_without_spinning() {
     assert!(t.m.effects.is_empty());
     let (attempts, datagrams) = (t.m.blocked, t.net.log.len() - sent_before);
     assert!(attempts < 50 && datagrams < 50, "{attempts} {datagrams}");
+}
+
+#[test]
+fn partial_body_stall_has_no_early_effect_and_either_resumes_or_times_out() {
+    for resume in [true, false] {
+        // 7,795-byte payload (7,799 stream bytes) exceeds the 4,096 initial
+        // window. Read 4 header bytes + 1,024 body bytes into the incomplete
+        // record, then stop reading through a 1 s blocked interval.
+        let mut t = Transfer::new(Direction::ToServer, START, START, &[7_795], usize::MAX);
+        let prefix = 4 + 1_024;
+        let pause_end = t.net.elapsed() + Duration::from_secs(1);
+        assert_eq!(
+            t.run_bounded(Some(pause_end), Some(prefix)),
+            Err(Stop::Deadline)
+        );
+        assert_eq!(t.total_read, prefix);
+        assert_eq!((t.header.len(), t.body.len()), (4, 1_024));
+        assert!(t.m.effects.is_empty(), "incomplete record triggered effect");
+        // Reading 1,028 bytes replenished credit once, allowing the sender past
+        // 4,096 up to 5,124 before blocking again with <= 4,096 bytes unread.
+        assert_eq!(t.written, START as usize + prefix);
+        assert_eq!(t.grants(), (1, 1));
+        assert!(t.m.blocked > 0);
+        assert!(t.m.peak_unread <= START as usize);
+        assert_eq!(t.m.peak_partial, 1_024);
+
+        // Hold reading stopped across an extra blocked interval.
+        let stall_end = t.net.elapsed() + Duration::from_secs(1);
+        let log_before = t.net.log.len();
+        let blocked_before = t.m.blocked;
+        assert_eq!(t.run(Some(stall_end), false), Err(Stop::Deadline));
+        assert!(t.m.effects.is_empty());
+        assert_eq!(t.body.len(), 1_024);
+
+        if resume {
+            t.run(None, true).unwrap();
+            assert_eq!(t.m.effects, [7_795]);
+            assert!(t.header.is_empty() && t.body.is_empty());
+            assert!(t.m.peak_unread <= START as usize);
+            assert_eq!(t.m.peak_partial, 7_795);
+        } else {
+            let deadline = t.net.elapsed() + Duration::from_secs(2);
+            assert_eq!(t.run(Some(deadline), false), Err(Stop::Deadline));
+            assert_eq!(t.net.elapsed(), deadline);
+            assert!(t.m.effects.is_empty());
+            assert_eq!(t.body.len(), 1_024);
+            let attempts = t.m.blocked - blocked_before;
+            let datagrams = t.net.log.len() - log_before;
+            assert!(attempts < 50 && datagrams < 50, "{attempts} {datagrams}");
+        }
+    }
 }

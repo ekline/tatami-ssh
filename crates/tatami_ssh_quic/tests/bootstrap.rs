@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tatami_ssh_quic::bootstrap::{
-    BindingInputs, CLOSE_BOOTSTRAP, DEFAULT_TIMEOUT, Exchange, Failure, Role, Transport,
+    BindingInputs, CLOSE_BOOTSTRAP, DEFAULT_TIMEOUT, Exchange, Failure, MAX_SUFFIX, Role, Transport,
 };
 use tatami_ssh_quic::diag::control::{Control, selected_alpn, server_credential};
 use tatami_ssh_quic::diag::quinn_proto::{
     ConnectionError, Dir, Side, StreamId, TransportConfig, VarInt,
 };
-use tatami_ssh_quic::diag::routed::{Network, Stop};
+use tatami_ssh_quic::diag::routed::{Network, ReadEnd, Stop, read};
 use tatami_ssh_quic::profile::{Credential, Profile};
 
 use support::{Attempt, Options, attempt, matching, one_stream, transport};
@@ -242,8 +242,114 @@ fn bytes_after_the_identification_are_kept_and_not_processed() {
     assert_eq!(s.exchange().suffix(), request);
     net.wait(Duration::from_millis(200)).unwrap();
     let mut answer = Vec::new();
-    tatami_ssh_quic::diag::routed::read(net.client.conn(), zero(), 4_096, &mut answer);
+    read(net.client.conn(), zero(), 4_096, &mut answer);
     assert_eq!(answer, record(V_S), "only V_S, no acceptance");
+}
+
+#[test]
+fn suffix_capacity_boundary_preserves_fin_or_extra_bytes_and_surfaces_reset() {
+    // 1. One byte below MAX_SUFFIX + FIN: room() > 0 sees FIN immediately.
+    let short_suffix: Vec<u8> = (0..MAX_SUFFIX - 1).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        default().refuse(|n| {
+            send(n, &[&record(V_C)[..], &short_suffix].concat());
+            n.client.conn().send_stream(zero()).finish().unwrap();
+        }),
+        Failure::Finished
+    );
+
+    // 2. Exact MAX_SUFFIX + FIN: read fills its allowance and returns Open; at
+    // zero room Control stops reading and reaches readiness without waiting,
+    // preserving the ordered FIN on stream 0 immediately behind suffix().
+    let full_suffix: Vec<u8> = (0..MAX_SUFFIX).map(|i| (i % 251) as u8).collect();
+    {
+        let mut f = default();
+        let mut s = f.control(Role::Server, DEFAULT_TIMEOUT);
+        let net = &mut f.a.net;
+        net.client.conn().streams().open(Dir::Bi).unwrap();
+        send(net, &[&record(V_C)[..], &full_suffix].concat());
+        net.client.conn().send_stream(zero()).finish().unwrap();
+        let mut ready = None;
+        net.run(None, |n| {
+            let now = n.elapsed();
+            ready = s.poll(n.server.conn(), now).unwrap();
+            ready.is_some()
+        })
+        .unwrap();
+        assert_eq!(ready.unwrap().client, V_C);
+        assert_eq!(s.exchange().room(), 0);
+        assert_eq!(s.exchange().suffix(), &full_suffix[..]);
+        // At handoff, the next read on stream 0 observes the preserved FIN with
+        // zero additional bytes.
+        let mut tail = Vec::new();
+        assert_eq!(
+            read(net.server.conn(), zero(), 64, &mut tail),
+            ReadEnd::Finished
+        );
+        assert!(tail.is_empty());
+    }
+
+    // 3. More data past MAX_SUFFIX and no FIN: readiness is declared
+    // immediately with a 512-byte uninterpreted suffix, and the remaining
+    // ordered bytes stay unread on stream 0 for the post-handoff consumer.
+    {
+        let extra: Vec<u8> = (0..88).map(|i| 0x80 | i as u8).collect();
+        let mut f = default();
+        let mut s = f.control(Role::Server, DEFAULT_TIMEOUT);
+        let net = &mut f.a.net;
+        net.client.conn().streams().open(Dir::Bi).unwrap();
+        send(net, &[&record(V_C)[..], &full_suffix, &extra].concat());
+        let mut ready = None;
+        net.run(None, |n| {
+            let now = n.elapsed();
+            ready = s.poll(n.server.conn(), now).unwrap();
+            ready.is_some()
+        })
+        .unwrap();
+        assert_eq!(ready.unwrap().client, V_C);
+        assert_eq!(s.exchange().room(), 0);
+        assert_eq!(s.exchange().suffix(), &full_suffix[..]);
+        let mut tail = Vec::new();
+        assert_eq!(
+            read(net.server.conn(), zero(), 256, &mut tail),
+            ReadEnd::Open
+        );
+        assert_eq!(tail, extra);
+    }
+
+    // 4. Abortive RESET_STREAM after filling MAX_SUFFIX (while server output is
+    // blocked so bootstrap is still live at room() == 0) is surfaced as Reset.
+    {
+        let client_tiny = transport(|t| {
+            t.stream_receive_window(VarInt::from_u32(4));
+        });
+        let mut f = Fixture::new(client_tiny, one_stream());
+        let mut s = f.control(Role::Server, DEFAULT_TIMEOUT);
+        let net = &mut f.a.net;
+        net.client.conn().streams().open(Dir::Bi).unwrap();
+        send(net, &[&record(V_C)[..], &full_suffix].concat());
+        net.run(None, |n| {
+            let now = n.elapsed();
+            assert_eq!(s.poll(n.server.conn(), now), Ok(None));
+            s.exchange().room() == 0
+        })
+        .unwrap();
+        assert_eq!(s.exchange().suffix().len(), MAX_SUFFIX);
+        net.client
+            .conn()
+            .send_stream(zero())
+            .reset(9u32.into())
+            .unwrap();
+        let mut failure = None;
+        net.run(None, |n| {
+            let now = n.elapsed();
+            failure = s.poll(n.server.conn(), now).err();
+            failure.is_some()
+        })
+        .unwrap();
+        assert_eq!(failure, Some(Failure::Reset));
+        assert!(s.exchange().suffix().is_empty());
+    }
 }
 
 #[test]

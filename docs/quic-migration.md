@@ -37,11 +37,11 @@ For NAT rebinding change only the external mapping without notifying the client.
 | Deliberate, IP only, old path dead | `198.51.100.10:50000` | Continued; every client packet used a new connection ID |
 | Deliberate, IP and port, one old packet 400 ms late | `198.51.100.10:52000` | Continued before and after the late packet; server stayed on the new address |
 | Loss, duplication and reordering on the new path | `198.51.100.10:50000` | Exact bytes, no duplicates |
-| New path works one way | — | Bytes reached the server, yet not success: both-way progress stopped, then idle timeout |
+| New path works one way (upstream only) | `198.51.100.10:50000` initially, then reverts before timeout | Fresh ordered post-migration upstream delta (`> 0`), zero downstream delta, one accept; path-validation timer reverts the unvalidated tuple and both ends hit idle timeout (all-loss control on the same switch gave zero deltas in both directions and never moved the server's peer tuple) |
 | New path dead, old path kept | `192.0.2.10:50000` | No progress until the host migrated back; Quinn did not return by itself |
 | All paths dead | — | Idle timeout at both ends, no reconnect |
 
-Every success kept one accepted connection, no further CRYPTO frames, the same peer key and stream, and unchanged test-label exporter output at both ends. A separate reconnect changed the output. The fixture refuses deliberate migration before `HANDSHAKE_DONE` is processed, without an unused peer connection ID, or when the server forbids it. A completed handshake followed by a stall or loss fails the scenario.
+Every success kept one accepted connection, no further CRYPTO frames, the same peer key and stream, and unchanged test-label exporter output at both ends. A separate reconnect changed the output. The fixture refuses deliberate migration before `HANDSHAKE_DONE` is processed, without an unused peer connection ID, or when the server forbids it. A completed handshake followed by a stall or loss fails the scenario, and the simulator enforces sticky caps on steps, datagrams, payload bytes, same-instant events and queued in-flight packet copies (counting `Fault::Duplicate` copies against the `flight` queue cap rather than as extra sender transmits) before copying or queuing packets.
 
 **What this does not prove.** Quinn exposes no matching of a PATH_RESPONSE to its challenge, so these are observations of continuity, not direct proof of validation. The spare connection ID check counts frames and may refuse early.
 
