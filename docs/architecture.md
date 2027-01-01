@@ -36,7 +36,7 @@ Providers were selected in round 4 after the audit in
 `crypto-provider-audit.md` (W-29, W-31): a pure-Rust `no_std` set for SSH
 (`x25519-dalek`, `ed25519-dalek`, `sha2`, `aes-gcm`, `zeroize`, `subtle`,
 `base64ct`, `rand_core`; `getrandom` host-only) and a host-only QUIC/TLS
-backend (`quinn-proto` 0.11.18, `rustls` 0.23.45 on `ring`). The backend
+backend (`quinn-proto` 0.11.19, `rustls` 0.23.46 on `ring`). The backend
 needs `std` beyond socket handling and therefore sits behind
 `quinn-backend`, which enables `std`; it is never imported into shared
 protocol code. No async runtime is used anywhere (W-14). The TLS exporter's
@@ -232,6 +232,8 @@ conformance.
 | `crates/tatami_ssh_tcp/tests/openssh_handshake.rs` | Loopback OpenSSH interop; `TATAMI_REQUIRE_OPENSSH=1` requires the tools, `TATAMI_REQUIRE_OPENSSH_HYBRID=1` also requires `sshd` to accept the hybrid method |
 | `crates/tatami_ssh_quic/src/diag/{mod,identity,tls,server,client,inmem,udp}.rs` (`quinn-backend`) | QUIC/TLS diagnostic handshake observer: sans-I/O `ServerCore`/`ClientCore`, recording `ResolvesServerCert`, pinned certificate and RFC 7250 raw-public-key verifiers, rcgen test identities, in-memory pair for tests (`inmem`, feature `test-util` only), UDP adapter (round 4); `HostKeyIdentity` and `SshHostKeyVerifier` for SSH host keys as raw public keys (round 5, W-40) |
 | `crates/tatami_ssh_quic/tests/{inmem_handshake,loopback,exporter,rpk,host_key}.rs` | Evidence for the QUIC experiment (see `quic-observer-readiness.md`) (round 4; `host_key` round 5) |
+| `crates/tatami_ssh_quic/src/{profile,bootstrap}.rs`, `src/diag/{routed,observe,control}.rs` (`test-util`) | Round 9E experiments: candidate binding inputs, identification up to binding inputs ready, addressed virtual network, recorded TLS selections, stream 0 adapter. The first two are portable; none is in normal builds |
+| `crates/tatami_ssh_quic/tests/{tls_profiles,migration,identification,bootstrap,credit,session_binding_vectors}.rs`, `scripts/session-binding-vectors.py` | [Round 9E evidence](quic-bootstrap.md#6-round-9e-results) and independent offline vectors |
 | `crates/tatami_ssh_cli/src/quic_diag/` (`quic-diag`) | Options, JSON Lines encoder and text reports for `--transport quic`; `--host-key` loading and SSH trust reporting (rounds 4–5) |
 | `crates/tatami_ssh/src/trust.rs` (`std` + `kex` or `quic-diag`) | `TrustConfig::{Pin, KnownHostsFile}`; `prepare(host, port)` reads the file and binds the lookup name before connecting; `TrustConfigError` (round 5, W-41) |
 | `crates/tatami_ssh/src/host/files.rs` (`std`) | Bounded reads on the opened handle; private keys: Unix owner-only check, zeroizing buffer (round 5) |

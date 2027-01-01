@@ -3,8 +3,8 @@
 //! and deadlines can be tested without sockets or real time.
 //!
 //! Addresses are labels only; nothing is bound. Every payload that crosses
-//! the "wire" is kept in [`Pair::wire`] so tests can assert on bytes (for
-//! example, that no `SSH-` identification is ever sent).
+//! the "wire" is kept in [`Pair::wire`]. Those bytes are encrypted, so the
+//! absence of application data is asserted with [`Pair::stream_frames`].
 
 use std::net::SocketAddr;
 use std::string::{String, ToString as _};
@@ -37,6 +37,20 @@ pub struct Captured {
     pub at: Instant,
     /// Payload.
     pub payload: Vec<u8>,
+}
+
+/// STREAM frames on both ends. A stream opened, written, finished or reset by
+/// the application is visible here even though the packets are encrypted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamFrames {
+    /// Sent by the client.
+    pub client_sent: u64,
+    /// Received by the client.
+    pub client_received: u64,
+    /// Sent by the server, over all its connections.
+    pub server_sent: u64,
+    /// Received by the server, over all its connections.
+    pub server_received: u64,
 }
 
 /// A server and a client exchanging datagrams in memory.
@@ -163,6 +177,19 @@ impl Pair {
         self.server.handle_timeouts(self.now, &mut self.to_client);
         self.observations.extend(self.server.drain_observations());
         self.client.handle_timeouts(self.now, &mut self.to_server);
+    }
+
+    /// STREAM frames counted by the transports themselves.
+    #[must_use]
+    pub fn stream_frames(&self) -> StreamFrames {
+        let (client_sent, client_received) = self.client.stream_frames();
+        let (server_sent, server_received) = self.server.stream_frames();
+        StreamFrames {
+            client_sent,
+            client_received,
+            server_sent,
+            server_received,
+        }
     }
 
     /// Finishes the client and returns its outcome.

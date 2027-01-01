@@ -465,6 +465,9 @@ pub struct ServerCore {
     pending: Vec<HandshakeObservation>,
     accepting: bool,
     presented: PresentedIdentity,
+    /// STREAM frames (sent, received) on connections already removed.
+    #[cfg(any(test, feature = "test-util"))]
+    retired_stream_frames: (u64, u64),
 }
 
 impl ServerCore {
@@ -501,6 +504,8 @@ impl ServerCore {
             pending: Vec::new(),
             accepting: true,
             presented: config.identity.presented(),
+            #[cfg(any(test, feature = "test-util"))]
+            retired_stream_frames: (0, 0),
         })
     }
 
@@ -508,6 +513,18 @@ impl ServerCore {
     #[must_use]
     pub fn stats(&self) -> CoreStats {
         self.stats
+    }
+
+    /// STREAM frames sent and received by the transport over every
+    /// connection, live or removed.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) fn stream_frames(&self) -> (u64, u64) {
+        self.attempts
+            .values()
+            .map(|a| a.conn.stats())
+            .fold(self.retired_stream_frames, |(tx, rx), s| {
+                (tx + s.frame_tx.stream, rx + s.frame_rx.stream)
+            })
     }
 
     /// The presented identity.
@@ -842,6 +859,12 @@ impl ServerCore {
             }
         }
         if att.conn.is_drained() {
+            #[cfg(any(test, feature = "test-util"))]
+            {
+                let stats = att.conn.stats();
+                self.retired_stream_frames.0 += stats.frame_tx.stream;
+                self.retired_stream_frames.1 += stats.frame_rx.stream;
+            }
             self.attempts.remove(&ch.0);
         }
     }

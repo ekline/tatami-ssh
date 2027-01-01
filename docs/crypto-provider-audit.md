@@ -557,6 +557,44 @@ reachability assessment. Track separately; no unrelated upgrades here.
 
 ## QUIC dependency review
 
+### Results (9E.0, 2026-12-31)
+
+`cargo-audit` 0.23.0 `--no-yanked` with RustSec [`2c08579`](https://github.com/rustsec/advisory-db/commit/2c08579b19db877c22036ec4984dbabc8351daa2) (2026-12-31, 1,720 advisories), no target filter, the same database before and after. Yanked releases were therefore not checked. Compiler gates: stable 1.101.0 and Rust 1.85.0, x86-64 Linux.
+
+| Lock | Before | After | Exit status after |
+|---|---:|---:|---:|
+| Workspace | 12 | 5 | 1 |
+| `fuzz/protocol` | 4 | 4 | 1 |
+| `fuzz/wire-core` | 0 | 0 | 0 |
+
+All seven QUIC/TLS matches are gone and none is new. Only three locked versions changed: `quinn-proto` 0.11.18 → 0.11.19 (direct), `rustls` 0.23.45 → 0.23.46 (direct and through `quinn-proto`), `rustls-webpki` 0.103.15 → 0.103.16 (through `rustls`). Provider features are unchanged: `ring` only, no AWS-LC, Brotli or zlib. The backend stays absent from default and portable library builds. The default CLI includes it.
+
+| RUSTSEC-2026 | Applicability to Tatami before the update |
+|---|---|
+| 0523 stream limits | Accepting peer-opened bidirectional streams. The shipped diagnostic advertises zero streams and never calls `accept`, but the limit bypass reached the transport. Directly relevant to the 9E stream fixtures. |
+| 0524 Retry token | **Applicable.** `tatami handshake --transport quic` is a QUIC client; a malicious server or on-path observer of the Initial could abort it. |
+| 0346 session `Debug` | Not reached: no custom session store, resumption disabled. |
+| 0347 ECH rejection | Not reached: ECH is never configured. |
+| 0348 Brotli | Not compiled: the feature is off. |
+| 0349 cached group | Not reached: `Resumption::disabled()` stores nothing. Would matter to a hybrid preference with a session store. |
+| 0382 distrusted intermediates | Raw keys and certificate pins do not build paths. `--root-cert` does, against the single root the operator supplies; relevant only if that root permits such a path. Tests use private roots. |
+
+**webpki floor.** `rustls` 0.23.46 through 0.23.49 still accept webpki 0.103.14, so raising `rustls` alone leaves an affected resolution possible. `quinn-backend` therefore names `rustls-webpki` ≥0.103.16 directly, without using it. Cargo refuses 0.103.15 in any lock containing the backend, including downstream ones. Remove the entry when upstream raises its own floor.
+
+**Residual findings**, tracked separately from this change:
+
+| Package | RUSTSEC-2026 | Scope and next action |
+|---|---|---|
+| `crypto-bigint` 0.5.5 | 0387 | **Production, `openssh-key` with RSA.** Host-key import multiplies `p·q` and reduces `d` modulo `p-1` and `q-1`: secret inputs, local process, once per load. The advisory now recommends ≥0.7.9; the 0.7 line needs Rust 1.87. Needs an API port and an MSRV decision, or a different way to obtain the CRT exponents. Do before RSA host keys leave the diagnostic. |
+| `serde_json` 1.0.151 | 0649, 0650, 0659 | Tests and fuzz oracles only, parsing Tatami's own output. 1.0.157 declares Rust 1.71: update both locks in the next maintenance change. |
+| `time` 0.3.45 | 0009 | `rcgen` test certificates; the affected RFC 2822 parser is not called. The fix needs Rust 1.88, so it waits for an MSRV change or a new certificate generator. |
+
+Evidence for the update alone, without the 9E harness: `make test-quic`, `test-cli`, `check-portable`, `check-msrv`, and the workspace script on both compilers. A version change is not proof that no other defect is reachable.
+
+**Hybrid TLS provider comparison (disposable).** The `ring` provider in `rustls` 0.23.46 has X25519, P-256 and P-384 only. An isolated manifest under ignored `target/` enabled `rustls/aws_lc_rs` (`aws-lc-rs` 1.20.0, `aws-lc-sys` 0.48.0) next to the same QUIC crate, restricted to `X25519MLKEM768`. All three [9E profiles](quic-bootstrap.md#6-round-9e-results) completed; results are listed there. It built in about 16 s on this host with GCC 16.2.1 and neither CMake nor NASM. On stable its fresh lock (webpki 0.103.17) had no advisory matches. Rust 1.85.0 also passed, but only with `time` held at 0.3.45, which brings back 0009 as in the workspace. To reproduce, depend on this crate with `quinn-backend,test-util` and on `rustls` `=0.23.46` with `aws_lc_rs`, include `tests/support/mod.rs`, and set both providers to `aws_lc_rs::default_provider()` and both group lists to `X25519MLKEM768`. It compiles a second C/assembly library besides `ring`, and was not tried on macOS or other targets. Neither provider offers `SecP384r1MLKEM1024`; AWS-LC's standalone `MLKEM1024` is a different group. No provider change is made or proposed here.
+
+### Original task
+
 **First 9E task, before expanding tests.** In an isolated maintenance change refresh RustSec and audit both locks. The [9D.2 snapshot](#integrated-hosted-verification-9d2) has 12 workspace and four overlapping protocol-fuzz matches, not 16 distinct findings. First patched releases on the listed lines:
 
 | Dependency | Advisory references |
@@ -571,7 +609,7 @@ Recheck current advisories before selecting versions. Review manifest lower boun
 
 The round 6 Rust 1.85, stable, bare-metal and required-OpenSSH gates passed
 at `d7bb394` ([validation evidence](../README.md#checks)).
-- Refresh the integrated audit before release; the findings above remain open.
+- Refresh the integrated audit before release; the [residual findings](#results-9e0-2026-12-31) remain open.
 
 - `ed25519-dalek` 3.x and `x25519-dalek` 3.x exist; they were not adopted
   because they move to `rand_core` 0.9 and newer MSRVs and offer nothing the

@@ -58,11 +58,19 @@
 //! | [`server`] | `DiagServerConfig`, sans-I/O `ServerCore`, `DiagServer` (bound UDP socket, blocking run), events |
 //! | [`client`] | `DiagClientConfig`, sans-I/O `ClientCore`, blocking `run`, `ClientOutcome` |
 //! | `inmem` | Two cores exchanging datagrams through queues, for tests; compiled only with the `test-util` feature |
+//! | `routed` | Two raw endpoints on an addressed virtual network with path changes and faults; `test-util` only |
+//! | `observe`, `control` | Recorded TLS selections, and the stream 0 adapter for `crate::bootstrap`; `test-util` only |
 
 pub mod client;
+#[cfg(any(test, feature = "test-util"))]
+pub mod control;
 pub mod identity;
 #[cfg(any(test, feature = "test-util"))]
 pub mod inmem;
+#[cfg(any(test, feature = "test-util"))]
+pub mod observe;
+#[cfg(any(test, feature = "test-util"))]
+pub mod routed;
 pub mod server;
 pub mod tls;
 mod udp;

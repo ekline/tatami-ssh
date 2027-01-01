@@ -42,6 +42,22 @@ Source baseline [df3bc16](https://github.com/ekline/tatami-ssh/tree/df3bc16da0d8
 | On the client, rustls-backed `peer_identity()` yields certificate DER entries or one raw SPKI. On the server, `server_crypto` installs a single `CertifiedKey`. | For the key trial, extract the SPKI from the verified leaf using a bounded parser. On the server retain the actual configured leaf for that connection. Server-side peer identity cannot supply its own leaf. Multi-key selection later needs connection-specific selection evidence. |
 | `src/diag/client.rs` probes after `Connected` and discards the output. `src/diag/server.rs` closes on `Connected`. `src/diag/mod.rs` grants zero streams. | Keep both diagnostics unchanged. Use the existing in-memory test seam first. A later application driver needs control-stream credit, identification exchange, and a handoff that preserves the live transport on each side. |
 
+## Round 9E results
+
+**31 December 2026.** Stages 1 and 2 below are complete; stages 3 and 4 wait for P-04. The [profile table and recommendation](quic-bootstrap.md#6-round-9e-results) prefer the context **without** a repeated key.
+
+| Case ([`tls_profiles.rs`](../crates/tatami_ssh_quic/tests/tls_profiles.rs)) | Result |
+|---|---|
+| Issued leaf with matching DNS, IPv4 or IPv6 name | Completed, exporters agree |
+| Wrong DNS or IP name; DNS leaf for an IP name and the reverse | Refused: name |
+| Unknown issuer; another root with the **same** subject name | Refused: issuer; signature |
+| Expired; not yet valid; client-only purpose | Refused: each for its own reason |
+| Raw key where X.509 is required, and the reverse, same ALPN | Refused before identity acceptance |
+| Correct credential, another profile's ALPN | Refused: `no_application_protocol` |
+| Expired leaf for another name, exact certificate pin | **Completed**: a pin is not chain validation |
+
+No refusal was retried or sent application data. The same key in both credential forms converts to one SSH blob. Revocation was not checked, no public root was used, and leaves were Ed25519 without intermediates. Larger keys and chains are untested.
+
 ## Evidence required at each stage
 
 1. **Existing provider, no SSH data.** Exercise the issued-leaf fixture through the raw handshake harness. Require both sides to finish and select the intended ALPN. Compare regular exporter outputs in memory using a test-only label and fixed context. Fail on wrong name, unknown issuer, expiry, unsuitable purpose, wrong credential mode, and protocol mismatch. Use separate fixtures to isolate mode failure from ALPN failure. This establishes provider feasibility only.

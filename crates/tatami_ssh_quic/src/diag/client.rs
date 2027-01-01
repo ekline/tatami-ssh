@@ -290,6 +290,13 @@ impl ClientCore {
         self.decided && self.conn.is_closed()
     }
 
+    /// STREAM frames sent and received by the transport.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) fn stream_frames(&self) -> (u64, u64) {
+        let stats = self.conn.stats();
+        (stats.frame_tx.stream, stats.frame_rx.stream)
+    }
+
     /// Earliest instant with pending work.
     #[must_use]
     pub fn next_timeout(&mut self) -> Option<Instant> {

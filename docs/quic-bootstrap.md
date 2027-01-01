@@ -2,13 +2,13 @@
 
 **Round 8B.2 · experimental proposal under review.** This is a candidate wire profile, not an accepted specification, registered protocol or implementation claim. Bootstrap ends at acceptance of `ssh-userauth`, **not** user authentication. [Section 5](#5-round-8b-session-binding-review) proposes how to derive the identifier needed for that path; the §4 implementation stop remains in force.
 
-**Evidence today.** The [QUIC handshake observer](quic-observer-readiness.md) demonstrates QUIC v1, TLS 1.3, ALPN negotiation, raw server keys, shared SSH trust decisions and availability of the regular TLS exporter. It opens no application stream and sends no SSH bytes. Its example ALPN `tatami-diag/0`, UDP 4433 default and discarded exporter probe do not bootstrap SSH. The [workspace decisions](decisions.md) on identification (W-12), identity (W-36–W-43) and compression (W-44) remain in force. Everything below about the new wire profile is proposed.
+**Evidence today.** The [round 9E experiments](#6-round-9e-results) exchange identifications in memory and stop at binding inputs ready. The shipped [QUIC handshake observer](quic-observer-readiness.md) demonstrates QUIC v1, TLS 1.3, ALPN negotiation, raw server keys, shared SSH trust decisions and availability of the regular TLS exporter. It opens no application stream and sends no SSH bytes. Its example ALPN `tatami-diag/0`, UDP 4433 default and discarded exporter probe do not bootstrap SSH. The [workspace decisions](decisions.md) on identification (W-12), identity (W-36–W-43) and compression (W-44) remain in force. Everything below about the new wire profile is proposed.
 
 [Future PKIX authentication](tatami-ssh-long-term-goals.md#2-explore-pkix-server-authentication-for-ssh-over-quic) is a separate research question. The profile below still requires a raw public key. See the [PKIX experiment plan](quic-pkix-experiment.md) for the separate certificate trial and its evidence requirements.
 
 ## Binding review plan
 
-**9E experiments, not implementation results.** After [dependency triage](crypto-provider-audit.md#quic-dependency-review), test direct SSH over QUIC with the existing Quinn/rustls/ring family. Keep these boundaries distinct:
+**The 9E plan as set beforehand; see the [results](#6-round-9e-results).** After [dependency triage](crypto-provider-audit.md#quic-dependency-review), test direct SSH over QUIC with the existing Quinn/rustls/ring family. Keep these boundaries distinct:
 
 1. **Provider adapter.** For each full handshake record actual TLS group, `CertificateVerify` scheme, credential type, validated identity and regular exporter availability separately. Compare [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) `X25519MLKEM768` and `SecP384r1MLKEM1024` where supported. Separate unsupported, untested and failed cases. TCP composites prove nothing about TLS.
 2. **Versioned profile.** Fix credential requirements, label, ordered fields, canonical encoding, output length and failure rules together. Select exactly one profile before connecting. Preserve the [RPK v0 example](#public-synthetic-example) unchanged. Compare [PKIX with and without a repeated leaf key](quic-pkix-experiment.md#which-bytes-belong-in-the-exporter-context) using distinct experimental ALPNs and labels for incompatible trials. Test wrong names and invalid chains. No caller-defined fields, early exporter, 0-RTT, resumption, fallback or weaker trust retry.
@@ -295,3 +295,78 @@ The client may grant server-initiated slots when enabling remote forwarding or o
 - Keep stream 0 available for global requests and ordered replies ([RFC 4254 §4](https://www.rfc-editor.org/rfc/rfc4254.html#section-4)). Future capabilities need explicit advertisement, timing and downgrade rules: [RFC 8308 §2](https://www.rfc-editor.org/rfc/rfc8308.html#section-2) relies on SSH KEX milestones absent here. Do not insert unsolicited `EXT_INFO` into this sequence.
 - A later channel profile could reuse the envelope around ordinary SSH channel messages on one bidirectional stream per channel. QUIC stream IDs are not SSH channel numbers; opening a stream does not grant permission. **Open:** where OPEN and its replies travel, association and admission, channel record limits, SSH windows versus QUIC credit, EOF/close semantics and ordering across streams. In particular, control-stream reply order alone cannot settle dependencies with a channel on another stream.
 - [QUIC migration](https://www.rfc-editor.org/rfc/rfc9000.html#section-9) may change paths and connection IDs, not the logical host, stream 0 or binding. [QUIC key updates](https://www.rfc-editor.org/rfc/rfc9001.html#section-6) change 1-RTT protection without SSH reauthentication or a new binding. They are not a fresh SSH key agreement. A new connection starts over; no session resurrection.
+
+## 6. Round 9E results
+
+**31 December 2026 · in-memory experiments, P-04 still open.** Tatami at both ends on `quinn-proto` 0.11.19 and `rustls` 0.23.46, virtual time, no sockets, behind `test-util`. No session identifier was derived from a live connection; no service, authentication or channel message was processed. The diagnostic CLI still opens no stream.
+
+### TLS selections
+
+One profile and one group per attempt, no retry ([`tls_profiles.rs`](../crates/tatami_ssh_quic/tests/tls_profiles.rs)). Quinn hides the negotiated group, so a delegating wrapper records which shared secret each side computed. Each side also offered only that group.
+
+| | RPK v0 | PKIX with key | PKIX without key |
+|---|---|---|---|
+| Selected ALPN, both ends | `tatami-ssh/0` | `tatami-ssh-pkix-key-trial/0` | `tatami-ssh-pkix-trial/0` |
+| Credential seen by the client | Raw Ed25519 key | X.509 Ed25519 leaf | X.509 Ed25519 leaf |
+| Identity decision | SSH pin or `known_hosts` | Private root, name, time, purpose | Same |
+| Chain signature | None | Ed25519 | Ed25519 |
+| Verified `CertificateVerify` | Ed25519 | Ed25519 | Ed25519 |
+| X25519, P-256, P-384 on `ring` | Completed | Completed | Completed |
+| `X25519MLKEM768` on `ring` | Unsupported, explicit error | Same | Same |
+| `X25519MLKEM768` on [AWS-LC](crypto-provider-audit.md#results-9e0-2026-12-31), disposable | Completed | Completed | Completed |
+| `SecP384r1MLKEM1024` | Unsupported by both providers | Same | Same |
+| Regular exporter agreement | Yes | Yes | Yes |
+
+Revocation was **not checked** for X.509. Exporter comparisons used a separate test label and stayed in memory; label, context and a fresh connection each changed the output. Hybrid-only against classical-only failed on both providers without fallback. Composite SSH keys as TLS credentials remain untested.
+
+### Identification exchange
+
+[`bootstrap.rs`](../crates/tatami_ssh_quic/src/bootstrap.rs) is a portable state machine; [`control.rs`](../crates/tatami_ssh_quic/src/diag/control.rs) connects it to stream 0. Both ends reached identical inputs: profile, exact `V_C`, exact `V_S` and the authenticated server key.
+
+- A blocked first stream waits; an independent later grant releases it. Every split point, single-byte reads and 1-, 3- and 5-byte windows gave the same result.
+- Up to 512 bytes after the identification are kept and never interpreted. A coalesced service request produced only `V_S`.
+- Lengths 0 and 254 and above, other versions, CR/LF/NUL, FIN (mid-record or at a boundary), `RESET_STREAM`, `STOP_SENDING`, any other stream within spare credit, connection loss, a trickling peer and a stalled write all ended the attempt. Local failures close with `0x01` and a fixed reason.
+- Unmet preconditions (Finished, trust, ALPN, credential type, canonical key) prevent the exchange from starting.
+
+The server cannot observe the client's trust decision; its own precondition covers only what it can verify.
+
+### Startup credit
+
+Generic records of realistic size under a separate ALPN ([`credit.rs`](../crates/tatami_ssh_quic/tests/credit.rs)), cumulative over identification, service, query and signed request, and their replies:
+
+| Scheme | To server | To client | Updates needed at 4,096/4,096, to server |
+|---|---:|---:|---:|
+| ML-DSA-44/Ed25519 | 6,183 | 1,686 | 1 |
+| ML-DSA-87/P-384 | 11,115 | 3,029 | 2 |
+
+Stream and connection limits were varied separately down to 64 bytes. The sender never had more unread bytes outstanding than the tighter limit, and the receiver held at most the one current record. Credit arrived before a large record was complete in every constrained case. Withheld credit ended at the deadline without busy polling and without a partial effect. Request sizes do not change with a 32- or 1,024-byte session identifier; only the signing input does.
+
+**Keep 4,096.** It covers everything up to and including the largest query, and every reply measured here. The signed requests need one or two updates, which any conforming receiver must provide anyway. Keeping control moving while channels consume connection credit is untested and belongs to 11B.
+
+### Exporter candidates
+
+[`profile.rs`](../crates/tatami_ssh_quic/src/profile.rs) is a closed set; callers choose a profile, never a label or field. Offline values use the synthetic secret of §5 and match [a standard-library Python implementation](../scripts/session-binding-vectors.py) (run it to print all 14 vectors). RPK v0 is unchanged.
+
+| Profile | Label | `C` octets | SHA-256(`C`) | Synthetic output |
+|---|---|---:|---|---|
+| RPK v0 | `EXPERIMENTAL-tatami-ssh-session-id-v0` | 112 | `05369c59…`, see §5 | `c566f153…`, see §5 |
+| PKIX with key | `EXPERIMENTAL-tatami-ssh-pkix-key-session-id-v0` | 127 | `da1940be4ed611476b4ff813d726915242adb5516588230f7c5ef9475e8e1883` | `e204293cdb1cc9c63ee2d68d049f27b6c5fbc5c7bb00af2dbb41daea0c6fed58` |
+| PKIX without key | `EXPERIMENTAL-tatami-ssh-pkix-session-id-v0` | 68 | `bbcfc4715dbb37d9be67962b463a5bf91832d1802f61a1101d1d18980227906a` | `999765ef8479d4d5e64d466c6afbd1b34d93608794be6f9d35b0c2cb1147215f` |
+
+| Question | Assessment |
+|---|---|
+| What does the regular exporter already cover? | The transcript through server Finished: offered and selected ALPN, SNI if sent, the credential and `CertificateVerify`. |
+| What do the identifications add? | They follow the handshake, so only the context can bind them. Required in every candidate. |
+| Why repeat ALPN? | Redundant with the transcript. Four octets plus the name make the profile explicit and separate vectors even if a label were reused. |
+| Why repeat the key? | Makes the SSH form of the identity explicit. Costs one canonical SSH encoding for every future TLS key type; none exists for composites today. Adds no authentication. |
+| What is left out? | Addresses, connection IDs, key phases, local aliases, trust anchors and built chains: they change, are local, or the peers cannot agree on them. |
+| Which name was meant? | Not bound. The server does not learn the client's reference name; SNI is absent for IP names. If a shared certificate needs it, a new versioned profile must carry the name to the server, have it checked against the server's own list, and encode that exact value on both sides. |
+| Do both ends agree? | Known to the server only when it verifies a user signature over its own SID. Password-like methods would need a separate confirmation step first. |
+| Agent destination restrictions? | Unresolved. They need an SSH host signature over the SID; TLS `CertificateVerify` is not one. Restricted agents must keep refusing. |
+| Other exporter uses? | One reviewed label per purpose. Never reuse the SID label or output. |
+
+### Recommendation for P-04 review
+
+Review **RPK v0 as written** for raw keys, and **PKIX without a repeated key** for certificates. Drop PKIX with key unless review finds a requirement for an explicit SSH key field. Passing vectors do not approve either.
+
+Still missing: independent cryptographic review; a second implementation and peer; a decision on service identity and restricted agents; a supported hybrid TLS provider for deployments that require one; behaviour with larger credentials and chains. ALPN registration and [exporter-label registration](https://www.rfc-editor.org/rfc/rfc5705.html#section-4) are separate steps, and nothing is registered. The SID length belongs to the profile: shared code should receive opaque bytes.

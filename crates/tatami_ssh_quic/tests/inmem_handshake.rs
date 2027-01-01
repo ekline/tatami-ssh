@@ -6,19 +6,23 @@
 //! fails with a certificate error on both sides; an ALPN mismatch fails
 //! with the `no_application_protocol` alert; a client whose datagrams are
 //! all dropped times out at its deadline; the `RootCertificate` trust path
-//! works with an issued certificate; and no datagram in any direction ever
-//! contains an SSH identification.
+//! works with an issued certificate; and neither end sends or receives a
+//! single STREAM frame.
 
 #![cfg(feature = "quinn-backend")]
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tatami_ssh_quic::diag::client::{DiagClientConfig, ExporterProbe, HandshakeResult};
+use tatami_ssh_quic::diag::client::{
+    ClientOutcome, DiagClientConfig, ExporterProbe, HandshakeResult,
+};
 use tatami_ssh_quic::diag::identity::{CertificateSha256, TestIdentity, TestRoot};
-use tatami_ssh_quic::diag::inmem::{Direction, Pair, run_client_into_blackhole};
+use tatami_ssh_quic::diag::inmem::{
+    Captured, Direction, Pair, StreamFrames, run_client_into_blackhole,
+};
 use tatami_ssh_quic::diag::server::{
-    CloseReason, DiagServerConfig, HandshakeOutcome, ValidationMethod,
+    CloseReason, DiagServerConfig, HandshakeObservation, HandshakeOutcome, ValidationMethod,
 };
 use tatami_ssh_quic::diag::tls::ClientTrust;
 use tatami_ssh_quic::diag::{ConfigError, QUIC_VERSION_1};
@@ -51,15 +55,18 @@ fn client_config(trust: ClientTrust, alpn: &[u8]) -> DiagClientConfig {
     c
 }
 
-fn assert_no_ssh_bytes(wire: &[tatami_ssh_quic::diag::inmem::Captured]) {
-    assert!(!wire.is_empty());
-    for c in wire {
-        assert!(
-            !c.payload.windows(4).any(|w| w == b"SSH-"),
-            "datagram {:?} contains an SSH identification prefix",
-            c.direction
-        );
+/// The observer never hands anything to an application. Its packets are
+/// encrypted, so this reads the transports' own frame counters.
+fn assert_no_application_data(
+    pair: Pair,
+) -> (ClientOutcome, Vec<HandshakeObservation>, Vec<Captured>) {
+    assert_eq!(pair.stream_frames(), StreamFrames::default());
+    let result = pair.finish_client();
+    assert!(!result.2.is_empty(), "no traffic at all");
+    for o in &result.1 {
+        assert_eq!((o.unexpected_streams, o.unexpected_datagrams), (0, 0));
     }
+    result
 }
 
 #[test]
@@ -70,7 +77,7 @@ fn matching_identity_and_alpn_completes_on_both_sides() {
     let cc = client_config(ClientTrust::PinnedCertificateSha256(pin), ALPN);
     let mut pair = Pair::new(&sc, &cc, client_addr()).unwrap();
     assert!(pair.run(10_000), "client did not finish");
-    let (client, observations, wire) = pair.finish_client();
+    let (client, observations, wire) = assert_no_application_data(pair);
 
     assert_eq!(client.handshake, HandshakeResult::Completed, "{client:?}");
     assert_eq!(client.negotiated_alpn.as_deref(), Some(ALPN));
@@ -120,7 +127,6 @@ fn matching_identity_and_alpn_completes_on_both_sides() {
         o.orig_dst_cid.len()
     );
 
-    assert_no_ssh_bytes(&wire);
     assert!(wire.iter().any(|c| c.direction == Direction::ToClient));
 }
 
@@ -135,7 +141,7 @@ fn wrong_pin_fails_with_certificate_error_on_both_sides() {
     );
     let mut pair = Pair::new(&sc, &cc, client_addr()).unwrap();
     assert!(pair.run(10_000));
-    let (client, observations, wire) = pair.finish_client();
+    let (client, observations, _) = assert_no_application_data(pair);
 
     let HandshakeResult::Failed { reason } = &client.handshake else {
         panic!("expected failure, got {:?}", client.handshake);
@@ -166,7 +172,6 @@ fn wrong_pin_fails_with_certificate_error_on_both_sides() {
         o.negotiated_alpn.is_some(),
         "ALPN is selected while processing the ClientHello, before the client rejects the certificate"
     );
-    assert_no_ssh_bytes(&wire);
 }
 
 #[test]
@@ -177,7 +182,7 @@ fn alpn_mismatch_fails_with_no_application_protocol() {
     let cc = client_config(ClientTrust::PinnedCertificateSha256(pin), b"tatami-diag/0");
     let mut pair = Pair::new(&sc, &cc, client_addr()).unwrap();
     assert!(pair.run(10_000));
-    let (client, observations, wire) = pair.finish_client();
+    let (client, observations, _) = assert_no_application_data(pair);
 
     let HandshakeResult::Failed { reason } = &client.handshake else {
         panic!("expected failure, got {:?}", client.handshake);
@@ -213,7 +218,6 @@ fn alpn_mismatch_fails_with_no_application_protocol() {
     assert!(o.negotiated_alpn.is_none(), "nothing was negotiated");
     assert!(o.sni.is_none(), "HandshakeData is only read on Connected");
     assert_eq!(o.elapsed, Duration::ZERO);
-    assert_no_ssh_bytes(&wire);
 }
 
 #[test]

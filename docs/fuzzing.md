@@ -321,6 +321,11 @@ by a host-key server; a host key cannot be presented as a certificate; a
 trusted key with a foreign `CertificateVerify` signature fails); the SPKI
 conversion it relies on is fuzzed by `spki_conversion`.
 
+The 9E identification decoder is `test-util` only and lives beside the QUIC
+crate, so it has no libFuzzer target. `tests/identification.rs` covers every
+split point, every truncation and 20,000 mutated inputs with random splits
+against a single-read oracle. Add a target if it becomes production code.
+
 ## CI policy
 
 `.github/workflows/fuzz.yml` (read-only `contents` permission):

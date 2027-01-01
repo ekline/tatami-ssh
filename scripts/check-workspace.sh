@@ -167,6 +167,19 @@ if cargo tree -p tatami_ssh_quic --no-default-features --features std -e normal 
     exit 1
 fi
 
+# Round 9E experiments: the bootstrap state machine and binding profiles are
+# portable and must not need the backend; the shipped backend builds without
+# the test harness; offline vectors agree with an independent implementation.
+step cargo clippy -p tatami_ssh_quic --no-default-features --features test-util -- -D warnings
+step cargo test -p tatami_ssh_quic --no-default-features
+step cargo test -p tatami_ssh_quic --no-default-features --features quinn-backend
+step python3 scripts/session-binding-vectors.py --check
+printf '\n==> verify the experiments add no TLS or QUIC crate on their own\n'
+if cargo tree -p tatami_ssh_quic --no-default-features --features test-util -e normal | grep -qE 'quinn|rustls|ring'; then
+    echo "error: QUIC backend crates present with test-util alone" >&2
+    exit 1
+fi
+
 # Facade feature matrix from docs/architecture.md, for the library facade
 # and for the command-line crate that mirrors its feature names.
 for features in "" std tcp quic tcp,quic std,tcp std,quic std,tcp,quic kex std,kex std,tcp,kex quic-diag quic-diag,tcp std,tcp,kex,quic-diag \
@@ -252,6 +265,7 @@ if [ "$run_embedded" -eq 1 ]; then
         step cargo check -p tatami_ssh_wire --no-default-features --target "$EMBEDDED_TARGET"
         step cargo check -p tatami_ssh_wire --no-default-features --features alloc --target "$EMBEDDED_TARGET"
         step cargo check -p tatami_ssh --no-default-features --features tcp,quic --target "$EMBEDDED_TARGET"
+        step cargo check -p tatami_ssh_quic --no-default-features --features test-util --target "$EMBEDDED_TARGET"
         # The command-line crate's library (json, text) must stay no_std-clean.
         step cargo check -p tatami_ssh_cli --no-default-features --target "$EMBEDDED_TARGET"
         # Portable crypto profile on a target with no std at all.

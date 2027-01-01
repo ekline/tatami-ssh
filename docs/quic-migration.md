@@ -1,6 +1,6 @@
 # QUIC migration test plan
 
-**Proposed acceptance tests, not results.** [Roadmap](roadmap.md) order matters: test transport continuity without inventing an SSH session. Never include addresses, ports, connection IDs, stream IDs or key phases in the SID. Migration preserves a connection; loss beyond idle timeout ends it.
+**Acceptance plan; [9E results](#round-9e-results) cover the first row only.** [Roadmap](roadmap.md) order matters: test transport continuity without inventing an SSH session. Never include addresses, ports, connection IDs, stream IDs or key phases in the SID. Migration preserves a connection; loss beyond idle timeout ends it.
 
 ## Execution order
 
@@ -15,7 +15,7 @@
 
 ## Routing and prerequisites
 
-`RawSide::drive` currently queues bytes and `drive_raw` supplies fixed addresses. At send time queue the payload, source and actual transmit destination. Route replies by destination. Preserve original tuples on queued datagrams; never deliver a reply for a disabled path on the new one. Inject loss, delay, duplication and reordering per path with virtual time and finite step budgets.
+The 9E fixture is [`routed.rs`](../crates/tatami_ssh_quic/src/diag/routed.rs); `inmem.rs` keeps its fixed addresses. At send time queue the payload, source and actual transmit destination. Route replies by destination. Preserve original tuples on queued datagrams; never deliver a reply for a disabled path on the new one. Inject loss, delay, duplication and reordering per path with virtual time and finite step budgets.
 
 For NAT rebinding change only the external mapping without notifying the client. For deliberate migration change the existing client's local path using the selected Quinn version's `local_address_changed()` or equivalent. First require handshake confirmation, migration permission and suitable connection IDs. Two Connected events do not establish confirmation. See [RFC 9000 §8](https://www.rfc-editor.org/rfc/rfc9000.html#section-8), [§9](https://www.rfc-editor.org/rfc/rfc9000.html#section-9) and [RFC 9001 §4.1.2](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.1.2).
 
@@ -25,6 +25,27 @@ For NAT rebinding change only the external mapping without notifying the client.
 - Test a one-way new path and failed validation while the old path works. Do not claim migration on an unusable path. Check continued delivery on the working path or terminal timeout when all paths fail. No transparent reconnect.
 - Correlate validation to the specific path and matching challenge/response where observable. Record instrumentation limits; aggregate counts or a changed address alone are insufficient. Require one accepted connection, no new handshake and sustained exact bidirectional delivery without duplicate stream bytes.
 - Reachability is not authorization. Follow [server session security](server-session-security.md#quic-migration-open-protocol-review): refuse unsupported source restrictions until reviewed policy covers port changes, IP changes and already-running commands.
+
+## Round 9E results
+
+**31 December 2026 · in memory, virtual time.** [`migration.rs`](../crates/tatami_ssh_quic/tests/migration.rs) with `quinn-proto` 0.11.19: one connection, one stream left open, a byte pattern in alternating directions, 10 ms one-way delay. Not SSH and not real UDP.
+
+| Case | Server sees | Observed |
+|---|---|---|
+| Baseline | `192.0.2.10:50000` | Exact bytes both ways |
+| NAT rebinding, client unaware | `192.0.2.10:51000` | Continued; client kept its connection ID |
+| Deliberate, IP only, old path dead | `198.51.100.10:50000` | Continued; every client packet used a new connection ID |
+| Deliberate, IP and port, one old packet 400 ms late | `198.51.100.10:52000` | Continued before and after the late packet; server stayed on the new address |
+| Loss, duplication and reordering on the new path | `198.51.100.10:50000` | Exact bytes, no duplicates |
+| New path works one way | — | Bytes reached the server, yet not success: both-way progress stopped, then idle timeout |
+| New path dead, old path kept | `192.0.2.10:50000` | No progress until the host migrated back; Quinn did not return by itself |
+| All paths dead | — | Idle timeout at both ends, no reconnect |
+
+Every success kept one accepted connection, no further CRYPTO frames, the same peer key and stream, and unchanged test-label exporter output at both ends. A separate reconnect changed the output. The fixture refuses deliberate migration before `HANDSHAKE_DONE` is processed, without an unused peer connection ID, or when the server forbids it. A completed handshake followed by a stall or loss fails the scenario.
+
+**What this does not prove.** Quinn exposes no matching of a PATH_RESPONSE to its challenge, so these are observations of continuity, not direct proof of validation. The spare connection ID check counts frames and may refuse early.
+
+**Question for 11C.** [RFC 9000 §8.2.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.2.2) makes the responder reply on the path the challenge used, while [§8.2.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.2.3) lets the initiator accept a matching response arriving on any path. Quinn 0.11.19 also requires the response to come from the current remote address. With asymmetric paths or another rebinding during validation, a valid response could be ignored. The two-way fixture does not exercise this. Raise it upstream with a reproduction; add no address check in Tatami.
 
 ## Socket fixtures
 

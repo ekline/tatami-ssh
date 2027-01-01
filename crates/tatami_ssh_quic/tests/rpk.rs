@@ -1,4 +1,4 @@
-//! RFC 7250 raw-public-key experiment over QUIC with rustls 0.23.45.
+//! RFC 7250 raw-public-key experiment over QUIC with rustls 0.23.
 //!
 //! Server: `AlwaysResolvesServerRawPublicKeys` (rustls's own type) or the
 //! recording resolver with `only_raw_public_keys() == true`, both handing

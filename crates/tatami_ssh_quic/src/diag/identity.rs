@@ -609,6 +609,18 @@ impl TestRoot {
     }
 }
 
+/// One reason a correctly issued leaf must still be refused.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafDefect {
+    /// `notAfter` has passed.
+    Expired,
+    /// `notBefore` is in the future.
+    NotYetValid,
+    /// `extendedKeyUsage` permits TLS clients only.
+    ClientPurpose,
+}
+
 impl TestIdentity {
     /// Generates a fresh self-signed Ed25519 certificate valid for `names`
     /// (DNS names or IP literals, placed in `subjectAltName`).
@@ -630,6 +642,29 @@ impl TestIdentity {
             rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(IdentityError::Generate)?;
         let mut params = Self::leaf_params(names)?;
         params.use_authority_key_identifier_extension = true;
+        let cert = params
+            .signed_by(&key, &root.cert, &root.key)
+            .map_err(IdentityError::Generate)?;
+        Self::from_rcgen(cert, &key)
+    }
+
+    /// [`Self::generate_ed25519_issued_by`] with a defect for negative tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn generate_defective_issued_by(
+        names: &[String],
+        root: &TestRoot,
+        defect: LeafDefect,
+    ) -> Result<Self, IdentityError> {
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(IdentityError::Generate)?;
+        let mut params = Self::leaf_params(names)?;
+        match defect {
+            LeafDefect::Expired => params.not_after = rcgen::date_time_ymd(2000, 1, 1),
+            LeafDefect::NotYetValid => params.not_before = rcgen::date_time_ymd(4000, 1, 1),
+            LeafDefect::ClientPurpose => {
+                params.extended_key_usages = std::vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            }
+        }
         let cert = params
             .signed_by(&key, &root.cert, &root.key)
             .map_err(IdentityError::Generate)?;

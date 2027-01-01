@@ -23,7 +23,7 @@ SSH payloads (W-44).
 
 | Claim | Evidence |
 |---|---|
-| Backend: `quinn-proto` 0.11.18 (`rustls-ring`, `ring`), `rustls` 0.23.45 (`ring`, `std`, `tls12`), `rcgen` 0.13.2 for test identities; MSRV stays 1.85 | `crates/tatami_ssh_quic/Cargo.toml`, `crypto-provider-audit.md`, `cargo tree -p tatami_ssh_quic --features quinn-backend` |
+| Backend (now 0.11.19 and 0.23.46, [9E.0](crypto-provider-audit.md#results-9e0-2026-12-31)): `quinn-proto` 0.11.18 (`rustls-ring`, `ring`), `rustls` 0.23.45 (`ring`, `std`, `tls12`), `rcgen` 0.13.2 for test identities; MSRV stays 1.85 | `crates/tatami_ssh_quic/Cargo.toml`, `crypto-provider-audit.md`, `cargo tree -p tatami_ssh_quic --features quinn-backend` |
 | Sans-I/O cores (`ServerCore`, `ClientCore`) driven by a blocking UDP loop; no async runtime | `crates/tatami_ssh_quic/src/diag/{server,client,udp}.rs` |
 | Full handshake completes on both ends; offered vs negotiated ALPN and SNI consistent; exporter available after completion | `tests/inmem_handshake.rs::matching_identity_and_alpn_completes_on_both_sides`, `tests/loopback.rs::matching_handshake_over_loopback`, `tatami_ssh_cli/tests/quic_cli.rs::end_to_end_handshake_with_pin_and_exporter_probe` |
 | Wrong certificate pin fails at the client with `certificate_unknown` (alert 46 via rustls `CertificateError::Other`); the server records `Failed`, `ConnectionLost`, still with the offered ClientHello and the negotiated ALPN | `tests/inmem_handshake.rs::wrong_pin_fails_with_certificate_error_on_both_sides`, `tests/loopback.rs::wrong_identity_over_loopback` |
@@ -32,7 +32,7 @@ SSH payloads (W-44).
 | `require_validation` → one Retry, two `Incoming`, accepted connection reports `peer_address_validated: true`, `validation_method: retry_token` | `tests/loopback.rs::require_validation_sends_retry_and_reports_validated_peer`, `tatami_ssh_cli/tests/quic_cli.rs::require_validation_is_visible_in_records` |
 | Exporter: fails before completion (buffer untouched), equal at both ends, differs by label, context, length and connection | `tests/exporter.rs` |
 | RFC 7250 raw public keys work end to end; `peer_identity()` is the 44-byte SPKI DER; wrong SPKI pin fails; no silent downgrade in either direction; three fingerprints of one Ed25519 key differ | `tests/rpk.rs` |
-| No SSH byte on the wire: every captured datagram checked for `SSH-` | `tests/inmem_handshake.rs::assert_no_ssh_bytes` |
+| No application data: both transports count zero STREAM frames sent and received (9E; replaces a search of encrypted bytes for `SSH-`, which proved nothing) | `tests/inmem_handshake.rs::assert_no_application_data` |
 | 0-RTT never attempted (`zero_rtt_attempted: false` both ends) | `tests/inmem_handshake.rs` |
 | (Round 5) SSH host key as raw public key: SSH-blob pin and `known_hosts` succeed; wrong pin, changed key, revoked key, a port-22 entry for UDP 4433 and negated entries fail; a certificate peer is refused by SSH trust; an X.509 client is refused by a host-key server; a host key cannot be presented as a certificate; a trusted key with a foreign `CertificateVerify` signature fails | `tatami_ssh_quic/tests/host_key.rs` (in-memory) |
 | (Round 5) Same key served by OpenSSH `sshd` on TCP port P and the QUIC observer with `--host-key` on UDP port P; one `known_hosts` entry accepts both; same fingerprint as `ssh-keygen -lf`; SSHFP from the QUIC raw key equals the TCP one and `ssh-keygen -r` | `tatami_ssh_cli/tests/host_identity.rs` (passed locally with `OpenSSH_10.2p1`; skips without OpenSSH except under `TATAMI_REQUIRE_OPENSSH=1`, which CI sets) |
@@ -191,7 +191,7 @@ separate `tatami-quic-*` binaries were removed by W-35).
 | Blocker | Status |
 |---|---|
 | `std` in `tatami_ssh_quic` | Resolved as designed: `quinn-backend` enables `std`; `check-workspace.sh` verifies the backend is absent without the feature and that portable builds still pass. |
-| MSRV drift | Contained: `quinn-proto` pinned to 0.11.18 by `Cargo.lock`; 0.12 requires 1.88. Raising MSRV is a W-07 change. |
+| MSRV drift | Contained: `quinn-proto` pinned to 0.11.19 by `Cargo.lock`; 0.12 requires 1.88. Raising MSRV is a W-07 change. |
 | Crypto provider | `ring` selected for the experiment (W-31); the SSH side uses the pure-Rust set (W-29). Not unified, deliberately. |
 | Identity | rcgen test identities, or Ed25519, RSA and P-256 OpenSSH host keys as raw public keys judged by `known_hosts`/SSH pin (W-43). Encrypted keys, agents/HSMs and host certificates not supported. |
 | Second-opinion backend | Not done; quiche when MSRV 1.88 is acceptable. |

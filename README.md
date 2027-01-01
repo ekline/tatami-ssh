@@ -351,12 +351,12 @@ with it) and keeps its own defaults (QUIC: UDP port 4433,
 build without `quic-diag` reports `--transport quic` as a usage error
 (exit 2), just as a build without `kex` does for the TCP handshake.
 
-This is **experimental**: `quinn-proto` 0.11.18 + `rustls` 0.23.45 on `ring`,
+This is **experimental**: `quinn-proto` 0.11.19 + `rustls` 0.23.46 on `ring`,
 host-only, behind `tatami_ssh_quic/quinn-backend` (`docs/decisions.md` W-31). The
 ALPN value has no default, is unregistered, and interoperates with nothing
 else. No stream is opened, no DATAGRAM is sent, 0-RTT and resumption are
-disabled, and **no SSH byte is ever sent** — tests inspect every datagram. It
-reports the source address and its validation state (`--require-validation`
+disabled, and **no SSH byte is ever sent** — tests check that neither
+transport sends a STREAM frame. It reports the source address and its validation state (`--require-validation`
 answers with Retry), offered vs negotiated ALPN, SNI, outcome and whether the
 TLS exporter is available after completion (output discarded; not a session
 binding). Records are JSON Lines (`quic_listener_started`,
@@ -486,6 +486,12 @@ TATAMI_REQUIRE_OPENSSH_HYBRID=1 cargo test --locked -p tatami_ssh_tcp \
   --features std,kex --test openssh_handshake
 TATAMI_REQUIRE_OPENSSH_HYBRID=1 make test-login
 ```
+
+**[Round 9E](docs/quic-bootstrap.md#6-round-9e-results):**
+In-memory QUIC experiments recorded TLS selections, exchanged SSH
+identifications up to the binding review stop, measured startup credit and
+kept one stream alive across client address changes. This is not an SSH login
+over QUIC; the session binding (P-04) awaits independent review.
 
 **[Round 9D.3](docs/tatami-ssh-pqc-roadmap.md#9d3--checked-tcp-policy-and-rotation):**
 The [checked TCP facade](docs/agent-and-key-policy.md#checked-tcp-policy)

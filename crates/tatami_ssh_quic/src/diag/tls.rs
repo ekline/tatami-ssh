@@ -594,8 +594,17 @@ pub fn server_crypto(
     slot: HelloSlot,
     mode: ServerIdentityMode,
 ) -> Result<Arc<QuicServerConfig>, ConfigError> {
+    server_crypto_with(provider(), identity, alpn, slot, mode)
+}
+
+fn server_crypto_with(
+    provider: Arc<CryptoProvider>,
+    identity: &ServerIdentity,
+    alpn: &[Vec<u8>],
+    slot: HelloSlot,
+    mode: ServerIdentityMode,
+) -> Result<Arc<QuicServerConfig>, ConfigError> {
     super::validate_alpn(alpn)?;
-    let provider = provider();
     let (key, chain) = match (identity, mode) {
         (ServerIdentity::HostKey(_), ServerIdentityMode::Certificate) => {
             return Err(ConfigError::IdentityMode(
@@ -672,8 +681,17 @@ pub fn client_crypto_recording(
     alpn: &[Vec<u8>],
     slot: IdentitySlot,
 ) -> Result<Arc<QuicClientConfig>, ConfigError> {
+    client_crypto_with(provider(), trust, alpn, slot, |verifier| verifier)
+}
+
+fn client_crypto_with(
+    provider: Arc<CryptoProvider>,
+    trust: &ClientTrust,
+    alpn: &[Vec<u8>],
+    slot: IdentitySlot,
+    observe: impl FnOnce(Arc<dyn ServerCertVerifier>) -> Arc<dyn ServerCertVerifier>,
+) -> Result<Arc<QuicClientConfig>, ConfigError> {
     super::validate_alpn(alpn)?;
-    let provider = provider();
     let verifier: Arc<dyn ServerCertVerifier> = match trust {
         ClientTrust::SshHostKey(t) => Arc::new(SshHostKeyVerifier::new(t.clone(), slot, &provider)),
         ClientTrust::PinnedCertificateSha256(pin) => {
@@ -696,7 +714,7 @@ pub fn client_crypto_recording(
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(ConfigError::Tls)?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
+        .with_custom_certificate_verifier(observe(verifier))
         .with_no_client_auth();
     tls.alpn_protocols = alpn.to_vec();
     tls.enable_early_data = false;
@@ -704,6 +722,36 @@ pub fn client_crypto_recording(
     QuicClientConfig::try_from(tls)
         .map(Arc::new)
         .map_err(|e| ConfigError::Quic(e.to_string()))
+}
+
+/// The shipped configurations with a substituted provider, so experiments
+/// cannot drift from the resumption, early-data and trust settings above.
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing {
+    use super::*;
+
+    /// [`client_crypto_recording`] with `provider`. `observe` may wrap the
+    /// selected verifier; it must delegate every decision to it.
+    pub fn client(
+        provider: Arc<CryptoProvider>,
+        trust: &ClientTrust,
+        alpn: &[Vec<u8>],
+        slot: IdentitySlot,
+        observe: impl FnOnce(Arc<dyn ServerCertVerifier>) -> Arc<dyn ServerCertVerifier>,
+    ) -> Result<Arc<QuicClientConfig>, ConfigError> {
+        client_crypto_with(provider, trust, alpn, slot, observe)
+    }
+
+    /// [`server_crypto`] with `provider`.
+    pub fn server(
+        provider: Arc<CryptoProvider>,
+        identity: &ServerIdentity,
+        alpn: &[Vec<u8>],
+        slot: HelloSlot,
+        mode: ServerIdentityMode,
+    ) -> Result<Arc<QuicServerConfig>, ConfigError> {
+        server_crypto_with(provider, identity, alpn, slot, mode)
+    }
 }
 
 /// Parses a TLS server name for `Endpoint::connect`; rustls sends SNI only

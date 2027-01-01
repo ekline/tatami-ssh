@@ -43,9 +43,13 @@
 //! bytes, decides no trust beyond an explicit pin, and settles none of the
 //! SSH-over-QUIC mapping questions.
 //!
-//! The `test-util` feature additionally exposes `diag::inmem`, the in-memory
-//! handshake harness used by this crate's own tests. It is not part of normal
-//! builds and has no effect without `quinn-backend`.
+//! # Experiments
+//!
+//! The `test-util` feature exposes the round 9E experiments: `profile` (the
+//! closed set of candidate binding inputs), `bootstrap` (identification
+//! records up to *binding inputs ready*) and, with `quinn-backend`, the
+//! in-memory harnesses in `diag`. None is part of normal builds. P-04 is
+//! open: nothing here derives a session identifier from a live connection.
 
 #![no_std]
 #![warn(missing_docs)]
@@ -59,7 +63,11 @@ pub use tatami_ssh_connection as connection;
 pub use tatami_ssh_keys as keys;
 pub use tatami_ssh_wire as wire;
 
+#[cfg(any(test, feature = "test-util"))]
+pub mod bootstrap;
 #[cfg(feature = "quinn-backend")]
 pub mod diag;
 #[cfg(feature = "std")]
 pub mod io;
+#[cfg(any(test, feature = "test-util"))]
+pub mod profile;

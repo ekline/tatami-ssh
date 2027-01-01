@@ -64,7 +64,7 @@ To reproduce as an eligible non-root Linux account with a C toolchain, curl, Ope
 
 ### 9D.3 · Checked TCP policy and rotation
 
-**31 December 2026 · local evidence.** `make test-login-composite` passed 28 tests with none ignored on both stable 1.101.0 and Rust 1.85.0 against OpenSSH 10.7p2. The [baseline CI run](https://github.com/ekline/tatami-ssh/actions/runs/52925391296) covers 9D.2, not these changes.
+**31 December 2026 · local and CI evidence.** `make test-login-composite` passed 28 tests with none ignored on both stable 1.101.0 and Rust 1.85.0 against OpenSSH 10.7p2. The [baseline CI run](https://github.com/ekline/tatami-ssh/actions/runs/52925391296) covers 9D.2 only. For 9D.3 itself ([787d3f9](https://github.com/ekline/tatami-ssh/tree/787d3f98a443c8c9b0925a47f5944120c7f92d9d)) all four jobs of [CI 53047310759](https://github.com/ekline/tatami-ssh/actions/runs/53047310759) passed, including the [28-test rotation job](https://github.com/ekline/tatami-ssh/actions/runs/53047310759/job/164260952528).
 
 The [checked facade](agent-and-key-policy.md#checked-tcp-policy) negotiated `mlkem768x25519-sha256` with `ssh-mldsa44-ed25519` in both signature roles, `ssh-mldsa87-p384` in both roles, and a 44 host with an 87 user. Each strict login checked the host fingerprint, selected the exact user key from a mixed inventory, made one agent setup and one signing call, and matched the server's acceptance by username and fingerprint. Client-requested protected rekey preserved the original session identifier and accepted user scheme without signing again. A scoped Ed25519 user exception also worked. Deprecated host findings tracked completed exchanges, not unused offers.
 

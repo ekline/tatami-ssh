@@ -43,10 +43,9 @@ quinn-backend = [
 # TLS 1.3, not the SSH PKCS#1 v1.5 / mpint encodings).
 rsa = ["tatami_ssh_keys/rsa"]
 ecdsa-p256 = ["tatami_ssh_keys/ecdsa-p256"]
-# Test-only: exposes `diag::inmem`, the in-memory handshake harness used by
-# this crate's tests. Does not imply `quinn-backend` and has no effect
-# without it.
-test-util = []
+# Test-only: exposes the experiments (`profile`, `bootstrap`) and, together
+# with `quinn-backend`, the in-memory harnesses used by this crate's tests.
+test-util = ["tatami_ssh_keys/ed25519"]
 
 [dependencies]
 tatami_ssh_wire = { workspace = true, features = ["alloc"] }
