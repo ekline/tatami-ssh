@@ -223,6 +223,16 @@ adapters (W-14), private test seam (W-28), CLI split and defaults (W-48/W-49).
 
 **Accepted constraint, not migration evidence.** Path and key changes do not replace the logical endpoint, SSH identity or application channel handles. Keep transport IDs, credit and key phases inside the binding. Reachability does not confer authorization. [Migration tests](quic-migration.md) must exclude reconnect; recovery after connection loss is separate work.
 
+## W-54 — Reuse SSH channel encodings with delivery-independent identity (10A.4)
+
+**Accepted architectural preference.** An SSH channel is a logical association managed by RFC 4254, independent of whether a binding carries its bytes over a TCP binary packet stream, a QUIC bidirectional or unidirectional stream, or future RFC 9221 `DATAGRAM` frames. Reuse the RFC 4254 message numbers (`90`–`100`), fields (including `recipient_channel`) and RFC 4251 §5 data types directly so TCP and QUIC share the same allocator-free [`tatami_ssh_wire::channel`](../crates/tatami_ssh_wire/src/channel.rs) codecs and [`tatami_ssh_connection`](../crates/tatami_ssh_connection/) state machines without copying the RFC 4253 TCP binary packet envelope onto QUIC or depending on HTTP/3. Keep `LocalNumber` (allocated monotonically without reuse), `PeerNumber`, generation-checked `ChannelHandle` and QUIC stream IDs distinct (P-01, P-02, AQ-001, AQ-004, AQ-018).
+
+## W-55 — Split control/data QUIC channel experiment (10A.4)
+
+**Preferred experiment for Round 11B, not a finalized wire standard.** In the candidate QUIC channel profile ([`quic-channel-mapping.md`](quic-channel-mapping.md), [`channel-matrix.md`](channel-matrix.md)), client-initiated bidirectional stream `0` carries channel controls (`90`–`93` in the reference profile, plus `96`–`100`) alongside connection-wide state (P-03, AQ-015, AQ-026), while each accepted conventional channel uses one opener-initiated bidirectional stream bound once by an initial empty `SSH_MSG_CHANNEL_DATA` record naming the acceptor's channel number (`0` SSH window debit, permitted at `0` SSH window, generated and consumed in the QUIC binding outside `ConnectionEngine::write_data`) and carrying `94` (`DATA`) and `95` (`EXTENDED_DATA`) in sender order.
+
+Use full SSH payload-byte windows (`WINDOW_ADJUST` on stream `0`) plus QUIC flow control as the 11B.1 reference, then compare an explicitly agreed windowless QUIC-credit experiment in 11B.2 without enabling single-channel RFC 8308 §3.3 `no-flow-control` or adding an `ignore_windows` shortcut (P-07, AQ-016, AQ-029). Keep the outer stream record rule (AQ-018), deferred cross-stream `EOF`/`CLOSE` ordering (AQ-027), reset/refusal cleanup (AQ-017, AQ-028), per-stream alternative and future unidirectional/RFC 9221 `DATAGRAM` profiles subject to 11B–16 evidence. The historical [design checkpoint](tatami-ssh-design-state-checkpoint.md) and the independent [P-04 binding review gate](quic-bootstrap.md#binding-review-plan) remain in force.
+
 ## Package naming (2026-09-27)
 
 All Cargo packages and Rust crate identifiers use the `tatami_ssh` prefix.

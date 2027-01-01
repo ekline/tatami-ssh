@@ -1047,4 +1047,80 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn quic_mapping_doc_byte_examples_decode_and_encode() {
+        // Verify the four byte examples in `docs/quic-channel-mapping.md` and
+        // `docs/ssh-over-quic-draft-00.md` §8.3 using existing wire codecs only
+        // (no production QUIC framing API).
+
+        // 1. Client -> server on stream 4, first association record for server channel 23:
+        //    00 00 00 09  5e 00 00 00 17 00 00 00 00 (4-byte record prefix + 9-byte message)
+        let assoc_record: [u8; 13] = [
+            0x00, 0x00, 0x00, 0x09, 0x5e, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut r = Reader::new(&assoc_record);
+        let msg_bytes = r.read_string().unwrap();
+        r.finish().unwrap();
+        assert_eq!(msg_bytes.len(), DATA_HEADER_LEN);
+        let assoc = ChannelData::decode(msg_bytes).unwrap();
+        assert_eq!(assoc.recipient_channel, 23);
+        assert!(assoc.data.is_empty());
+        let mut enc = [0u8; 13];
+        let mut w = Writer::new(&mut enc);
+        w.write_u32(DATA_HEADER_LEN as u32).unwrap();
+        let n = assoc.encode(&mut enc[4..]).unwrap();
+        assert_eq!(n, 9);
+        assert_eq!(enc, assoc_record);
+
+        // 2. Server -> client on stream 4, ordinary output "hi" for client channel 7:
+        //    00 00 00 0b  5e 00 00 00 07 00 00 00 02 68 69
+        let stdout_record: [u8; 15] = [
+            0x00, 0x00, 0x00, 0x0b, 0x5e, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x02, 0x68,
+            0x69,
+        ];
+        let mut r = Reader::new(&stdout_record);
+        let msg_bytes = r.read_string().unwrap();
+        r.finish().unwrap();
+        assert_eq!(msg_bytes.len(), 11);
+        let stdout = ChannelData::decode(msg_bytes).unwrap();
+        assert_eq!(stdout.recipient_channel, 7);
+        assert_eq!(stdout.data, b"hi");
+        let mut enc = [0u8; 15];
+        enc[..4].copy_from_slice(&11u32.to_be_bytes());
+        assert_eq!(stdout.encode(&mut enc[4..]).unwrap(), 11);
+        assert_eq!(enc, stdout_record);
+
+        // 3. Server -> client on stream 4, stderr "!" for client channel 7:
+        //    00 00 00 0e  5f 00 00 00 07 00 00 00 01 00 00 00 01 21
+        let stderr_record: [u8; 18] = [
+            0x00, 0x00, 0x00, 0x0e, 0x5f, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x00, 0x00, 0x01, 0x21,
+        ];
+        let mut r = Reader::new(&stderr_record);
+        let msg_bytes = r.read_string().unwrap();
+        r.finish().unwrap();
+        assert_eq!(msg_bytes.len(), EXTENDED_DATA_HEADER_LEN + 1);
+        let stderr = ChannelExtendedData::decode(msg_bytes).unwrap();
+        assert_eq!(stderr.recipient_channel, 7);
+        assert_eq!(stderr.data_type_code, extended_data_type::STDERR);
+        assert_eq!(stderr.data, b"!");
+        let mut enc = [0u8; 18];
+        enc[..4].copy_from_slice(&14u32.to_be_bytes());
+        assert_eq!(stderr.encode(&mut enc[4..]).unwrap(), 14);
+        assert_eq!(enc, stderr_record);
+
+        // 4. Separate future RFC 9221 DATAGRAM payload: recipient 23 and [0x00, 0xff],
+        //    no outer 4-byte stream record prefix:
+        //    5e 00 00 00 17 00 00 00 02 00 ff
+        let dgram_payload: [u8; 11] = [
+            0x5e, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00, 0x00, 0x02, 0x00, 0xff,
+        ];
+        let dgram = ChannelData::decode(&dgram_payload).unwrap();
+        assert_eq!(dgram.recipient_channel, 23);
+        assert_eq!(dgram.data, &[0x00, 0xff]);
+        let mut enc = [0u8; 11];
+        assert_eq!(dgram.encode(&mut enc).unwrap(), 11);
+        assert_eq!(enc, dgram_payload);
+    }
 }

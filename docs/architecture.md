@@ -6,8 +6,10 @@ QUIC carries no SSH records; the [bootstrap](quic-bootstrap.md) is a proposal.
 All nine workspace libraries declare `no_std`; host adapters opt into `std`.
 The original seven packages are joined by `tatami_ssh_openssh_compat` (W-42)
 and `tatami_ssh_cli` (the command-line programs, split out of the facade).
-All contain working code (see [Implemented](#implemented) below). User
-authentication is limited to a portable Ed25519 client attempt; QUIC is
+All contain working code (see [Locations](#locations-and-next-implementation-slice)
+below). Client TCP `publickey` authentication (Ed25519 and opt-in composites
+with checked policy) and the portable RFC 4254 channel engine (`90`–`100`) are
+implemented; live TCP channel execution belongs to 10B and shipped QUIC remains
 diagnostic only.
 
 ## Portability layers
@@ -144,9 +146,13 @@ on Unix), key selection, prompts, and worker threading under caller control.
 The [OpenSSH agent login test](../crates/tatami_ssh/tests/openssh_agent_login.rs)
 proves end-to-end TCP login against stock `sshd`, `ssh-agent` and `ssh-add`
 with the user's private key deleted before connecting. The facade's `server`
-composition remains a scaffold. `OpeningEngine` handles channel opening, not
-data transfer or window accounting. QUIC is diagnostic only; it carries no SSH
-records.
+composition remains a scaffold.
+
+In the channel layer, three responsibilities stay strictly separated ([W-54](decisions.md#w-54--reuse-ssh-channel-encodings-with-delivery-independent-identity-10a4), [W-55](decisions.md#w-55--split-controldata-quic-channel-experiment-10a4)):
+
+- `tatami_ssh_wire::channel` owns allocator-free syntactic codecs for RFC 4254 messages `90`–`100` (including `exec`, `exit-status` and `exit-signal`), shared unchanged across TCP and QUIC.
+- `tatami_ssh_connection` owns portable (`no_std` + `alloc`) protocol state: `OpeningEngine` (`90`–`92` admission, monotonic non-reused local numbers, tombstoned cancellations) and `ConnectionEngine` (`90`–`100` routing, generation-checked `ChannelHandle`s, OpenSSH-compatible payload-byte SSH windows, bounded data/stderr/control/event queues, FIFO request replies, `exec`/exit state, directional `EOF` and two-way `CLOSE`; see [`channel-matrix.md`](channel-matrix.md)). Neither knows about sockets or QUIC stream IDs.
+- `tatami_ssh_tcp` (10B/10C) and `tatami_ssh_quic` (11B, proposed in [`quic-channel-mapping.md`](quic-channel-mapping.md)) own transport framing and scheduling. On TCP, all channel messages share the single encrypted binary packet stream. On QUIC, the proposed binding keeps channel controls on stream `0`, generates and consumes the opener's initial empty `CHANNEL_DATA` association marker on per-channel bidirectional data streams before dispatching `94`/`95` to `ConnectionEngine`, orders cross-stream `EOF`/`CLOSE` against data-stream `FIN`, and schedules QUIC connection credit fairly. Today shipped QUIC remains the zero-stream diagnostic observer.
 Diagnostic command wrappers and renderers live in `tatami_ssh_cli`. The
 following [W-50](decisions.md#w-50--library-first-ssh-capabilities-2026-12-20)
 goals do not imply a stable Rust API or a crates.io release.

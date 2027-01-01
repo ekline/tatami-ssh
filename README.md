@@ -492,7 +492,9 @@ TATAMI_REQUIRE_OPENSSH_HYBRID=1 make test-login
 channel messages (`90`–`100`), payload-byte SSH window accounting for OpenSSH
 session compatibility, bounded stdout/stderr queues, FIFO request replies,
 `exec` and `exit-status`/`exit-signal`, directional `EOF` and two-way `CLOSE`.
-Live TCP command execution against `sshd` belongs to Round 10B.
+Live TCP command execution against `sshd` belongs to Round 10B; the candidate
+[QUIC channel mapping](docs/quic-channel-mapping.md) is a design proposal for
+Round 11B, not implemented QUIC channels.
 
 **[Round 9E](docs/quic-bootstrap.md#6-round-9e-results):**
 In-memory QUIC experiments recorded TLS selections, exchanged SSH
