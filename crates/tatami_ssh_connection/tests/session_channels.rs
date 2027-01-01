@@ -95,7 +95,10 @@ fn assert_within_limits(engine: &ConnectionEngine) {
     let lim = engine.limits();
     assert!(engine.pending_outgoing() <= lim.opening.max_pending_outgoing);
     assert!(engine.pending_incoming() <= lim.opening.max_pending_incoming);
-    assert!(engine.active_channel_slots() <= lim.opening.max_channels + lim.opening.max_tombstones);
+    assert!(
+        engine.active_channel_slots() + engine.tombstoned_channels()
+            <= lim.opening.max_channels + lim.opening.max_tombstones
+    );
     assert!(engine.total_recv_bytes() <= lim.max_total_recv_bytes);
     assert!(engine.total_recv_messages() <= lim.max_total_recv_messages);
     assert!(engine.total_send_bytes() <= lim.max_total_send_bytes);
@@ -711,8 +714,8 @@ fn pending_unknown_recipients_empty_messages_control_headroom_and_fifo_requests(
             recipient_channel: local_a,
             data: b"",
         }),
-        Err(InboundError::Violation(
-            ChannelViolation::ReceiveQueueFull { recipient: local_a }
+        Err(InboundError::Backpressure(
+            tatami_ssh_connection::engine::LocalBackpressure::ReceiveQueue { recipient: local_a }
         ))
     );
     assert_eq!(
@@ -960,6 +963,236 @@ fn established(engine: &mut ConnectionEngine, local: u32) -> ChannelHandle {
 }
 
 #[test]
+fn alternating_streams_retry_one_retained_record_without_double_debit() {
+    use tatami_ssh_connection::engine::LocalBackpressure;
+    let mut e = ConnectionEngine::new(ConnectionLimits {
+        max_channel_recv_messages: 2,
+        ..ConnectionLimits::default()
+    });
+    let h = established(&mut e, 0);
+    let first = [94, 0, 0, 0, 0, 0, 0, 0, 1, b'a'];
+    let stderr = [95, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'b'];
+    let blocked = [94, 0, 0, 0, 0, 0, 0, 0, 1, b'c'];
+    e.handle_payload(&first).unwrap();
+    e.handle_payload(&stderr).unwrap();
+    assert_eq!(
+        e.handle_payload(&blocked),
+        Err(InboundError::Backpressure(
+            LocalBackpressure::ReceiveQueue { recipient: 0 }
+        ))
+    );
+    assert_eq!(
+        (
+            e.local_window(h),
+            e.total_recv_bytes(),
+            e.total_recv_messages(),
+            e.queued_events()
+        ),
+        (Some(2), 2, 2, 2)
+    );
+    assert_eq!(
+        e.read_chunk(h, 1),
+        Ok(ReadChunk::Data {
+            stream: DataStream::Normal,
+            bytes: vec![b'a']
+        })
+    );
+    e.handle_payload(&blocked).unwrap();
+    assert_eq!(e.local_window(h), Some(2));
+    assert_eq!(
+        e.read_chunk(h, 1),
+        Ok(ReadChunk::Data {
+            stream: DataStream::STDERR,
+            bytes: vec![b'b']
+        })
+    );
+    assert_eq!(
+        e.read_chunk(h, 1),
+        Ok(ReadChunk::Data {
+            stream: DataStream::Normal,
+            bytes: vec![b'c']
+        })
+    );
+    assert_eq!(e.read_chunk(h, 1), Ok(ReadChunk::Empty));
+    assert_eq!(e.local_window(h), Some(4));
+    assert_eq!(e.queued_events(), 3);
+}
+
+#[test]
+fn competing_channels_static_limits_and_wire_errors_are_distinct() {
+    use tatami_ssh_connection::engine::{LocalBackpressure, LocalCapacityError};
+    for (bytes, slots) in [(2, 8), (8, 1)] {
+        let mut e = ConnectionEngine::new(ConnectionLimits {
+            max_total_recv_bytes: bytes,
+            max_total_recv_messages: slots,
+            max_channel_recv_bytes: 2,
+            ..ConnectionLimits::default()
+        });
+        let a = established(&mut e, 0);
+        let b = established(&mut e, 1);
+        let data = ChannelData {
+            recipient_channel: 0,
+            data: b"ab",
+        };
+        let other = ChannelData {
+            recipient_channel: 1,
+            data: b"cd",
+        };
+        e.handle_data(&data).unwrap();
+        assert_eq!(
+            e.handle_data(&other),
+            Err(InboundError::Backpressure(
+                LocalBackpressure::ReceiveQueue { recipient: 1 }
+            ))
+        );
+        assert_eq!(
+            e.handle_data(&ChannelData {
+                data: b"123",
+                ..other
+            }),
+            Err(InboundError::Unfittable(LocalCapacityError::ReceiveQueue {
+                recipient: 1
+            }))
+        );
+        assert!(matches!(
+            e.handle_data(&ChannelData {
+                data: b"123",
+                ..data
+            }),
+            Err(InboundError::Violation(ChannelViolation::InboundWindow {
+                violation: InboundWindowViolation::WindowExceeded { .. },
+                ..
+            }))
+        ));
+        assert!(matches!(
+            e.handle_data(&ChannelData {
+                data: b"12345",
+                ..other
+            }),
+            Err(InboundError::Violation(ChannelViolation::InboundWindow {
+                violation: InboundWindowViolation::PacketTooLarge { .. },
+                ..
+            }))
+        ));
+        assert_eq!(
+            (e.local_window(a), e.local_window(b), e.queued_events()),
+            (Some(2), Some(4), 1)
+        );
+        assert_eq!(e.discard_data(a, 2), Ok(2));
+        e.handle_data(&other).unwrap();
+        assert_eq!(
+            (
+                e.local_window(b),
+                e.total_recv_bytes(),
+                e.total_recv_messages()
+            ),
+            (Some(2), 2, 1)
+        );
+        e.handle_eof(&ChannelEof {
+            recipient_channel: 1,
+        })
+        .unwrap();
+        assert_eq!(
+            e.handle_data(&other),
+            Err(InboundError::Violation(ChannelViolation::DataAfterEof {
+                recipient: 1
+            }))
+        );
+    }
+    let mut e = ConnectionEngine::new(ConnectionLimits {
+        max_total_recv_messages: 0,
+        ..ConnectionLimits::default()
+    });
+    let h = established(&mut e, 0);
+    assert_eq!(
+        e.handle_data(&ChannelData {
+            recipient_channel: 0,
+            data: b""
+        }),
+        Err(InboundError::Unfittable(LocalCapacityError::ReceiveQueue {
+            recipient: 0
+        }))
+    );
+    assert_eq!((e.local_window(h), e.queued_events()), (Some(4), 0));
+}
+
+#[test]
+fn late_confirmation_after_slot_reuse_converts_one_tombstone_to_close() {
+    let mut e = ConnectionEngine::new(ConnectionLimits {
+        opening: OpeningLimits {
+            max_channels: 1,
+            max_tombstones: 1,
+            ..OpeningLimits::default()
+        },
+        ..ConnectionLimits::default()
+    });
+    let cancelled = e.open(session_open(4, 4)).unwrap();
+    e.pop_outgoing().unwrap();
+    e.cancel(cancelled).unwrap();
+    let replacement = established(&mut e, 1);
+    assert_eq!((e.live_channels(), e.tombstoned_channels()), (1, 1));
+    e.handle_open_confirmation(&ChannelOpenConfirmation {
+        recipient_channel: 0,
+        sender_channel: 7,
+        initial_window_size: 4,
+        maximum_packet_size: 4,
+        type_specific: b"",
+    })
+    .unwrap();
+    assert_eq!((e.active_channel_slots(), e.tombstoned_channels()), (2, 0));
+    assert_within_limits(&e);
+    assert_eq!(e.phase(cancelled), None);
+    assert_eq!(e.phase(replacement), Some(Phase::Established));
+    assert_eq!(
+        e.pop_outgoing(),
+        Some(ChannelOutgoing::Close {
+            recipient_channel: PeerNumber(7)
+        })
+    );
+    let open = ChannelOpen {
+        channel_type: b"session",
+        sender_channel: 7,
+        initial_window_size: 4,
+        maximum_packet_size: 4,
+        type_specific: b"",
+    };
+    assert_eq!(
+        e.open(session_open(4, 4)),
+        Err(ConnectOpenError::Opening(OpenError::TooManyChannels))
+    );
+    assert!(matches!(
+        e.handle_open(&open),
+        Err(InboundError::Violation(ChannelViolation::Opening(
+            OpenViolation::DuplicatePeerNumber { .. }
+        )))
+    ));
+    e.handle_open(&ChannelOpen {
+        sender_channel: 8,
+        ..open
+    })
+    .unwrap();
+    assert!(matches!(
+        e.pop_outgoing(),
+        Some(ChannelOutgoing::OpenFailure {
+            recipient_channel: PeerNumber(8),
+            ..
+        })
+    ));
+    e.handle_close(&ChannelClose {
+        recipient_channel: 0,
+    })
+    .unwrap();
+    assert_eq!(e.closing_late_channels(), 0);
+    assert_eq!(e.pop_outgoing(), None);
+    e.handle_close(&ChannelClose {
+        recipient_channel: 1,
+    })
+    .unwrap();
+    e.handle_open(&open).unwrap();
+    assert_eq!(e.pending_incoming(), 1);
+}
+
+#[test]
 fn stalled_writer_and_event_consumer_are_independent_and_atomic() {
     use tatami_ssh_connection::engine::{EVENT_BASE_BYTES, LocalBackpressure, LocalCapacityError};
     use tatami_ssh_wire::channel::ChannelRequest;
@@ -1054,6 +1287,66 @@ fn stalled_writer_and_event_consumer_are_independent_and_atomic() {
     assert_eq!(e.pop_outgoing(), None);
     e.send_exec(h, b"test", true).unwrap();
     assert_eq!(e.total_pending_local_requests(), 1);
+}
+
+#[test]
+fn blocked_peer_reply_slot_and_empty_event_are_retryable() {
+    use tatami_ssh_connection::engine::{LocalBackpressure, LocalCapacityError};
+    use tatami_ssh_wire::channel::ChannelRequest;
+    let exec = ChannelRequest {
+        recipient_channel: 0,
+        request_type: b"exec",
+        want_reply: true,
+        type_specific: b"\0\0\0\x01x",
+    };
+    let mut e = ConnectionEngine::new(ConnectionLimits {
+        max_channel_pending_requests: 1,
+        max_events: 1,
+        ..ConnectionLimits::default()
+    });
+    let h = established(&mut e, 0);
+    e.handle_request(&exec).unwrap();
+    let Some(ConnectionEvent::ExecRequested { request_id, .. }) = e.poll_event() else {
+        panic!()
+    };
+    let unknown = ChannelRequest {
+        request_type: b"x",
+        ..exec
+    };
+    assert_eq!(
+        e.handle_request(&unknown),
+        Err(InboundError::Backpressure(
+            LocalBackpressure::PendingReplies
+        ))
+    );
+    assert_eq!((e.queued_events(), e.queued_control_messages()), (0, 0));
+    e.refuse_exec(h, request_id).unwrap();
+    e.handle_request(&unknown).unwrap();
+    assert_eq!(e.queued_control_messages(), 2);
+    let empty = ChannelData {
+        recipient_channel: 0,
+        data: b"",
+    };
+    assert_eq!(
+        e.handle_data(&empty),
+        Err(InboundError::Backpressure(LocalBackpressure::EventQueue))
+    );
+    assert_eq!((e.local_window(h), e.total_recv_messages()), (Some(4), 0));
+    e.poll_event().unwrap();
+    e.handle_data(&empty).unwrap();
+    assert_eq!((e.local_window(h), e.total_recv_messages()), (Some(4), 1));
+    let mut zero = ConnectionEngine::new(ConnectionLimits {
+        max_total_pending_requests: 0,
+        ..ConnectionLimits::default()
+    });
+    established(&mut zero, 0);
+    assert_eq!(
+        zero.handle_request(&exec),
+        Err(InboundError::Unfittable(LocalCapacityError::PendingReplies))
+    );
+    // An immediate failure never needs a FIFO slot.
+    zero.handle_request(&unknown).unwrap();
+    assert_eq!(zero.total_pending_peer_requests(), 0);
 }
 
 #[test]

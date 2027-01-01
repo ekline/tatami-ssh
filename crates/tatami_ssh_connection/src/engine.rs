@@ -17,7 +17,9 @@
 //!   `SSH_MSG_CHANNEL_CLOSE` for the peer's channel number without exposing a
 //!   usable channel handle, holds that peer number reserved until the peer's
 //!   reciprocal `CHANNEL_CLOSE` arrives, and counts the closing wire channel
-//!   against `max_channels`.
+//!   against `max_channels` for new admissions. Late replies convert an existing
+//!   tombstone, so total live + late + tombstoned is bounded by `max_channels`
+//!   plus `max_tombstones`, even when a cancelled slot has been reused.
 //! - **Payload-byte window accounting.** `DATA` and `EXTENDED_DATA` share each
 //!   direction's `u32` SSH window and debit `data.len()` payload bytes on
 //!   acceptance; see [`crate::window`] and `docs/channel-matrix.md`.
@@ -712,12 +714,6 @@ pub enum ChannelViolation {
         /// Window or packet-size violation.
         violation: InboundWindowViolation,
     },
-    /// Inbound `DATA` or `EXTENDED_DATA` exceeded local byte or message queue
-    /// caps (including empty-message flooding).
-    ReceiveQueueFull {
-        /// `recipient channel` field.
-        recipient: u32,
-    },
     /// `DATA` or `EXTENDED_DATA` arrived after the peer already sent
     /// `CHANNEL_EOF`.
     DataAfterEof {
@@ -740,11 +736,6 @@ pub enum ChannelViolation {
     /// `exit-status` or `exit-signal` violated RFC 4254 §6.10 (`want_reply` set,
     /// sent on a non-`session` channel, or sent more than once).
     InvalidExitRequest {
-        /// `recipient channel` field.
-        recipient: u32,
-    },
-    /// Peer exceeded the unanswered `want_reply = true` request limit.
-    TooManyPendingPeerRequests {
         /// `recipient channel` field.
         recipient: u32,
     },
@@ -775,12 +766,6 @@ impl fmt::Display for ChannelViolation {
                 recipient,
                 violation,
             } => write!(f, "channel {recipient}: {violation}"),
-            ChannelViolation::ReceiveQueueFull { recipient } => {
-                write!(
-                    f,
-                    "channel {recipient}: inbound receive queue limit exceeded"
-                )
-            }
             ChannelViolation::DataAfterEof { recipient } => {
                 write!(f, "channel {recipient}: data received after CHANNEL_EOF")
             }
@@ -793,10 +778,6 @@ impl fmt::Display for ChannelViolation {
             ChannelViolation::InvalidExitRequest { recipient } => write!(
                 f,
                 "channel {recipient}: invalid or duplicate exit-status/exit-signal request"
-            ),
-            ChannelViolation::TooManyPendingPeerRequests { recipient } => write!(
-                f,
-                "channel {recipient}: too many unanswered peer channel requests"
             ),
             ChannelViolation::UnexpectedRequestReply { recipient } => write!(
                 f,
@@ -816,6 +797,9 @@ impl core::error::Error for ChannelViolation {}
 /// `discard_data`), and retry the exact retained message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalBackpressure {
+    /// A peer reply would require a pending FIFO slot. Resolve earlier requests
+    /// before retrying, unless the configured pending limit is zero.
+    PendingReplies,
     /// Outbound non-data control queue (`max_control_messages` or
     /// `max_control_bytes`) is currently full.
     ControlQueue,
@@ -833,6 +817,7 @@ pub enum LocalBackpressure {
 impl fmt::Display for LocalBackpressure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            LocalBackpressure::PendingReplies => f.write_str("no local pending peer reply slot"),
             LocalBackpressure::ControlQueue => {
                 f.write_str("outbound channel control queue is full")
             }
@@ -852,6 +837,9 @@ impl core::error::Error for LocalBackpressure {}
 /// empty, so retrying after draining could never succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalCapacityError {
+    /// A peer reply would require a pending FIFO slot. Resolve earlier requests
+    /// before retrying, unless the configured pending limit is zero.
+    PendingReplies,
     /// Required outbound control response exceeds `max_control_messages` or
     /// `max_control_bytes` on an empty queue.
     ControlQueue,
@@ -870,6 +858,7 @@ pub enum LocalCapacityError {
 impl fmt::Display for LocalCapacityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            LocalCapacityError::PendingReplies => f.write_str("no local pending peer reply slot"),
             LocalCapacityError::ControlQueue => {
                 f.write_str("control message exceeds configured max_control_bytes/messages")
             }
@@ -1295,7 +1284,9 @@ impl ConnectionEngine {
         self.opening.tombstones_len()
     }
 
-    /// Active channel load (`live_channels() + closing_late_channels()`).
+    /// Admission load (`live_channels() + closing_late_channels()`). Already
+    /// cancelled opens may confirm after a slot is reused. No new open is
+    /// admitted at or above `max_channels`; late closes consume tombstone slack.
     #[must_use]
     pub fn active_channel_slots(&self) -> usize {
         self.opening.live_channels() + self.closing_late.len()
@@ -2184,6 +2175,12 @@ impl ConnectionEngine {
     // ----- inbound peer message dispatch ------------------------------------
 
     /// Decodes and handles one complete channel message payload (`90`–`100`).
+    ///
+    /// On [`InboundError::Backpressure`] retain this complete bounded payload,
+    /// stop dispatching subsequent records and retry after the indicated local
+    /// resource is released. No debit, event or reply has been committed. Do
+    /// not spin or retry [`InboundError::Unfittable`]. Count every record,
+    /// including empty strings, against the binding's per-turn work budget.
     pub fn handle_payload(&mut self, payload: &[u8]) -> Result<(), InboundError> {
         let Some(&num) = payload.first() else {
             return Err(InboundError::Wire(MessageError::Empty));
@@ -2392,77 +2389,69 @@ impl ConnectionEngine {
     ) -> Result<(), InboundError> {
         match self.route_post_open(recipient)? {
             PostOpenTarget::Live(handle) => {
-                let max_chan_bytes = self.limits.max_channel_recv_bytes;
-                let max_tot_bytes = self.limits.max_total_recv_bytes;
-                let max_chan_msgs = self.limits.max_channel_recv_messages;
-                let max_tot_msgs = self.limits.max_total_recv_messages;
-                let tot_bytes = self.total_recv_bytes;
-                let tot_msgs = self.total_recv_messages;
-
-                let (local_closing, added_entry) = {
-                    let ch = self.live(handle).expect("routed live");
-                    if ch.peer_eof {
-                        return Err(ChannelViolation::DataAfterEof { recipient }.into());
-                    }
-                    ch.recv_window.check(data.len()).map_err(|violation| {
-                        ChannelViolation::InboundWindow {
-                            recipient,
-                            violation,
-                        }
-                    })?;
-                    let coalesces = !data.is_empty()
-                        && ch
-                            .recv_queue
-                            .back()
-                            .is_some_and(|b| b.stream == stream && b.remaining() > 0);
-                    if !ch.local_close_sent {
-                        let fits_msgs = coalesces
-                            || (ch.queued_recv_messages < max_chan_msgs && tot_msgs < max_tot_msgs);
-                        let fits_chan_bytes = ch
-                            .queued_recv_bytes
-                            .checked_add(data.len())
-                            .is_some_and(|n| n <= max_chan_bytes);
-                        let fits_tot_bytes = tot_bytes
-                            .checked_add(data.len())
-                            .is_some_and(|n| n <= max_tot_bytes);
-                        if !(fits_msgs && fits_chan_bytes && fits_tot_bytes) {
-                            return Err(ChannelViolation::ReceiveQueueFull { recipient }.into());
-                        }
-                    }
-                    if !ch.local_close_sent {
-                        self.notify(ConnectionEvent::DataAvailable {
-                            handle,
-                            stream,
-                            len: data.len(),
-                        })?;
-                    }
-                    let ch = self.live_mut(handle).expect("routed live");
-                    ch.recv_window
-                        .check_and_debit(data.len())
-                        .expect("preflighted");
-                    if ch.local_close_sent {
-                        ch.discarded_recv_bytes += data.len();
-                        (true, false)
-                    } else if coalesces {
-                        ch.recv_queue
-                            .back_mut()
-                            .expect("checked back")
-                            .append(data, max_chan_bytes);
-                        ch.queued_recv_bytes += data.len();
-                        (false, false)
-                    } else {
-                        ch.recv_queue.push_back(RecvEntry::new(stream, data));
-                        ch.queued_recv_bytes += data.len();
-                        ch.queued_recv_messages += 1;
-                        (false, true)
-                    }
-                };
-                if !local_closing {
-                    self.total_recv_bytes += data.len();
-                    if added_entry {
-                        self.total_recv_messages += 1;
-                    }
+                let ch = self.live(handle).expect("routed live");
+                if ch.peer_eof {
+                    return Err(ChannelViolation::DataAfterEof { recipient }.into());
                 }
+                // Validate against a copy before considering local pressure.
+                let mut next = ch.recv_window;
+                next.check_and_debit(data.len()).map_err(|violation| {
+                    ChannelViolation::InboundWindow {
+                        recipient,
+                        violation,
+                    }
+                })?;
+                if ch.local_close_sent {
+                    let ch = self.live_mut(handle).expect("routed live");
+                    ch.recv_window = next;
+                    ch.discarded_recv_bytes += data.len();
+                    return Ok(());
+                }
+                let lim = self.limits;
+                if lim.max_channel_recv_messages == 0
+                    || lim.max_total_recv_messages == 0
+                    || data.len() > lim.max_channel_recv_bytes
+                    || data.len() > lim.max_total_recv_bytes
+                {
+                    return Err(InboundError::Unfittable(LocalCapacityError::ReceiveQueue {
+                        recipient,
+                    }));
+                }
+                // Empty records take their own slot and event even at zero credit.
+                let coalesces = !data.is_empty()
+                    && ch
+                        .recv_queue
+                        .back()
+                        .is_some_and(|b| b.stream == stream && b.remaining() > 0);
+                if (!coalesces
+                    && (ch.queued_recv_messages >= lim.max_channel_recv_messages
+                        || self.total_recv_messages >= lim.max_total_recv_messages))
+                    || ch.queued_recv_bytes > lim.max_channel_recv_bytes - data.len()
+                    || self.total_recv_bytes > lim.max_total_recv_bytes - data.len()
+                {
+                    return Err(InboundError::Backpressure(
+                        LocalBackpressure::ReceiveQueue { recipient },
+                    ));
+                }
+                self.notify(ConnectionEvent::DataAvailable {
+                    handle,
+                    stream,
+                    len: data.len(),
+                })?;
+                let ch = self.live_mut(handle).expect("routed live");
+                ch.recv_window = next;
+                ch.queued_recv_bytes += data.len();
+                if coalesces {
+                    ch.recv_queue
+                        .back_mut()
+                        .expect("checked back")
+                        .append(data, lim.max_channel_recv_bytes);
+                } else {
+                    ch.recv_queue.push_back(RecvEntry::new(stream, data));
+                    ch.queued_recv_messages += 1;
+                    self.total_recv_messages += 1;
+                }
+                self.total_recv_bytes += data.len();
                 Ok(())
             }
             PostOpenTarget::Late(idx) => {
@@ -2634,7 +2623,15 @@ impl ConnectionEngine {
                         || self.total_pending_peer_requests
                             >= self.limits.max_total_pending_requests)
                 {
-                    return Err(ChannelViolation::TooManyPendingPeerRequests { recipient }.into());
+                    return Err(
+                        if self.limits.max_channel_pending_requests == 0
+                            || self.limits.max_total_pending_requests == 0
+                        {
+                            InboundError::Unfittable(LocalCapacityError::PendingReplies)
+                        } else {
+                            InboundError::Backpressure(LocalBackpressure::PendingReplies)
+                        },
+                    );
                 }
                 // Require headroom even for deferred replies: repeated application
                 // refusals must not continually refill the reserved reply slots.

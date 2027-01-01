@@ -9,7 +9,7 @@
 //!   Exercises up to 160 interleaved application commands, wire-drain steps and
 //!   arbitrary/adversarial peer messages (`90`–`100` plus raw fuzz payloads)
 //!   against an independent protocol shadow (`SingleShadow`):
-//!   - Every `Err` (`OpenError`, `ChannelError`, `InboundError`) leaves all
+//!   - Every `Err` (`ConnectOpenError`, `ChannelError`, `InboundError`) leaves all
 //!     counters, windows, handle phases and queued events/messages unchanged.
 //!   - `total_recv_bytes`, `total_recv_messages`, `total_send_bytes`,
 //!     `total_send_messages`, `total_pending_local_requests`,
@@ -34,6 +34,8 @@
 //!   an exact prefix of the bytes accepted by the sender (and equals the full
 //!   sent stream whenever drained before local close or transport loss), and
 //!   that process exit notifications arrive intact without synthesis.
+//!   Bit 6 of byte 0 selects tight queues. The pump byte independently
+//!   delays wire delivery (bit 0) and application event polling (bit 1).
 //!
 //! # Not covered
 //!
@@ -43,8 +45,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use libfuzzer_sys::fuzz_target;
 use tatami_ssh_connection::engine::{
-    ChannelOutgoing, ConnectionEngine, ConnectionEvent, ConnectionLimits, PeerRequestId,
-    ProcessExit, ReadChunk,
+    ChannelOutgoing, ConnectionEngine, ConnectionEvent, ConnectionLimits, EVENT_BASE_BYTES,
+    InboundError, LocalBackpressure, PeerRequestId, ProcessExit, ReadChunk,
 };
 use tatami_ssh_connection::opening::{
     AcceptParams, ChannelHandle, Credit, LateReply, OpenParams, OpeningLimits, Phase,
@@ -194,11 +196,27 @@ struct EngineSnapshot {
     local_reqs: usize,
     peer_reqs: usize,
     phases: Vec<Option<Phase>>,
+    windows: Vec<(Option<u32>, Option<u32>)>,
+    tombstones: usize,
+    controls: (usize, usize),
+    events: (usize, usize),
+    front: Option<ChannelOutgoing>,
 }
 
 fn snapshot(engine: &ConnectionEngine, handles: &[ChannelHandle]) -> EngineSnapshot {
     EngineSnapshot {
         live: engine.live_channels(),
+        windows: handles
+            .iter()
+            .map(|&h| (engine.local_window(h), engine.peer_window(h)))
+            .collect(),
+        tombstones: engine.tombstoned_channels(),
+        controls: (
+            engine.queued_control_messages(),
+            engine.queued_control_bytes(),
+        ),
+        events: (engine.queued_events(), engine.queued_event_bytes()),
+        front: engine.peek_outgoing().cloned(),
         late: engine.closing_late_channels(),
         pend_out: engine.pending_outgoing(),
         pend_in: engine.pending_incoming(),
@@ -216,7 +234,19 @@ fn check_engine_bounds(engine: &ConnectionEngine) {
     let lim = engine.limits();
     assert!(engine.pending_outgoing() <= lim.opening.max_pending_outgoing);
     assert!(engine.pending_incoming() <= lim.opening.max_pending_incoming);
-    assert!(engine.active_channel_slots() <= lim.opening.max_channels + lim.opening.max_tombstones);
+    let channels = lim.opening.max_channels;
+    let admitted = channels + lim.opening.max_tombstones;
+    assert!(engine.live_channels() <= channels);
+    assert!(engine.tombstoned_channels() <= lim.opening.max_tombstones);
+    assert!(engine.active_channel_slots() + engine.tombstoned_channels() <= admitted);
+    let reserved = admitted + lim.max_total_pending_requests;
+    assert!(engine.queued_control_messages() <= lim.max_control_messages + reserved);
+    assert!(engine.queued_control_bytes() <= lim.max_control_bytes + 5 * reserved);
+    assert!(engine.queued_events() <= lim.max_events + 2 * channels);
+    assert!(
+        engine.queued_event_bytes()
+            <= lim.max_event_bytes + channels * (lim.max_event_bytes + EVENT_BASE_BYTES)
+    );
     assert!(engine.total_recv_bytes() <= lim.max_total_recv_bytes);
     assert!(engine.total_recv_messages() <= lim.max_total_recv_messages);
     assert!(engine.total_send_bytes() <= lim.max_total_send_bytes);
@@ -232,7 +262,11 @@ fn check_engine_bounds(engine: &ConnectionEngine) {
 fn run_mode_a(b0: u8, cur: &mut Cursor<'_>) {
     let b1 = cur.u8();
     let b2 = cur.u8();
-    let limits = make_limits(b0, b1, b2);
+    let mut limits = make_limits(b0, b1, b2);
+    limits.max_control_messages = 1 + usize::from(b2 & 3);
+    limits.max_control_bytes = 42 + usize::from(b1 & 31);
+    limits.max_events = 1 + usize::from(b0 & 3);
+    limits.max_event_bytes = EVENT_BASE_BYTES + usize::from(b1 & 31);
     let mut engine = ConnectionEngine::new(limits);
 
     let mut handles: Vec<ChannelHandle> = Vec::new();
@@ -864,38 +898,66 @@ struct PairShadow {
     b_got_exit: Option<ProcessExit>,
 }
 
-fn pump_one(src: &mut ConnectionEngine, dst: &mut ConnectionEngine) -> bool {
+fn pump_one(
+    src: &mut ConnectionEngine,
+    dst: &mut ConnectionEngine,
+    pairs: &[PairShadow],
+    to_b: bool,
+) -> bool {
     let Some(front) = src.peek_outgoing().cloned() else {
         return false;
     };
     check_outgoing_wire_roundtrip(src, &front);
     let mut buf = vec![0u8; front.encoded_len()];
     assert_eq!(src.encode_outgoing(&mut buf), Ok(Some(buf.len())));
-    let _ = src.pop_outgoing().unwrap();
-    // Two well-formed ConnectionEngines must NEVER violate wire or protocol rules!
-    dst.handle_payload(&buf)
-        .unwrap_or_else(|e| panic!("peer rejected valid message {}: {e:?}", buf[0]));
+    // Keep the sender's immutable front as the single retained wire record.
+    // On pressure no subsequent record can bypass it on this direction.
+    let handles: Vec<_> = pairs
+        .iter()
+        .filter_map(|p| if to_b { p.b_handle } else { p.a_handle })
+        .collect();
+    let before = snapshot(dst, &handles);
+    match dst.handle_payload(&buf) {
+        Ok(()) => assert_eq!(src.pop_outgoing(), Some(front)),
+        Err(InboundError::Backpressure(
+            LocalBackpressure::ReceiveQueue { .. } | LocalBackpressure::EventQueue,
+        )) => {
+            assert_eq!(snapshot(dst, &handles), before);
+            assert_eq!(src.peek_outgoing(), Some(&front));
+            return false;
+        }
+        Err(e) => panic!("peer rejected valid message {}: {e:?}", buf[0]),
+    }
     debug_assert!(buf[0] >= msg::CHANNEL_OPEN && buf[0] <= msg::CHANNEL_FAILURE);
     true
 }
 
-fn make_honest_peer_limits(b0: u8, b1: u8, b2: u8) -> ConnectionLimits {
+fn make_honest_peer_limits(b0: u8, b1: u8, b2: u8, tight: bool) -> ConnectionLimits {
     let mut lim = make_limits(b0, b1, b2 & 0x7f);
     let chans = lim.opening.max_channels;
-    // An honest peer advertising up to `max_channel_recv_bytes` per channel
-    // provisions enough total byte and alternating-stream entry slots to honor
-    // the window credit it advertises across `max_channels`.
-    lim.max_total_recv_bytes = lim.max_channel_recv_bytes * chans;
-    lim.max_channel_recv_messages = lim.max_channel_recv_bytes + 4;
-    lim.max_total_recv_messages = lim.max_channel_recv_messages * chans;
+    // Each channel can have one outstanding exec. Vary data and event
+    // pressure independently of request reply capacity.
+    lim.max_total_pending_requests = chans;
+    if tight {
+        lim.max_total_recv_bytes = lim.max_channel_recv_bytes;
+        lim.max_channel_recv_messages = 2;
+        lim.max_total_recv_messages = 2 + usize::from(b2 & 1);
+        lim.max_events = 2;
+        lim.max_event_bytes = 2 * EVENT_BASE_BYTES + 16;
+    } else {
+        lim.max_total_recv_bytes = lim.max_channel_recv_bytes * chans;
+        lim.max_channel_recv_messages = lim.max_channel_recv_bytes + 4;
+        lim.max_total_recv_messages = lim.max_channel_recv_messages * chans;
+    }
     lim
 }
 
 fn run_mode_b(b0: u8, cur: &mut Cursor<'_>) {
     let b1 = cur.u8();
     let b2 = cur.u8();
-    let lim_a = make_honest_peer_limits(b0, b1, b2);
-    let lim_b = make_honest_peer_limits(b0.rotate_left(2), b1.rotate_left(3), b2 ^ 0x15);
+    let tight = b0 & 0x40 != 0;
+    let lim_a = make_honest_peer_limits(b0, b1, b2, tight);
+    let lim_b = make_honest_peer_limits(b0.rotate_left(2), b1.rotate_left(3), b2 ^ 0x15, tight);
     let mut a = ConnectionEngine::new(lim_a);
     let mut b = ConnectionEngine::new(lim_b);
 
@@ -986,7 +1048,16 @@ fn run_mode_b(b0: u8, cur: &mut Cursor<'_>) {
                 let pkt_a = 1 + u32::from(cur.u8() % 20);
                 let win_b = 1 + u32::from(cur.u8()) % (lim_b.max_channel_recv_bytes as u32);
                 let pkt_b = 1 + u32::from(cur.u8() % 20);
-                if dir_ab {
+                // Pair creation is synchronous in this model. Do not match an
+                // old delayed OPEN to a new handle while a direction is stalled.
+                let stalled = tight
+                    && (a.peek_outgoing().is_some()
+                        || b.peek_outgoing().is_some()
+                        || a.queued_events() != 0
+                        || b.queued_events() != 0);
+                if stalled {
+                    // Let the normal pump and harvest below relieve pressure.
+                } else if dir_ab {
                     if let Ok(ha) = a.open(OpenParams {
                         channel_type: b"session".to_vec(),
                         local: Credit {
@@ -995,7 +1066,7 @@ fn run_mode_b(b0: u8, cur: &mut Cursor<'_>) {
                         },
                         type_specific: Vec::new(),
                     }) {
-                        while pump_one(&mut a, &mut b) {}
+                        while pump_one(&mut a, &mut b, &pairs, true) {}
                         harvest_events(
                             &mut a,
                             &mut b,
@@ -1022,7 +1093,7 @@ fn run_mode_b(b0: u8, cur: &mut Cursor<'_>) {
                                 accepted_b = Some(handle);
                             }
                         }
-                        while pump_one(&mut b, &mut a) {}
+                        while pump_one(&mut b, &mut a, &pairs, false) {}
                         if let Some(hb) = accepted_b {
                             pairs.push(PairShadow {
                                 a_handle: Some(ha),
@@ -1039,7 +1110,7 @@ fn run_mode_b(b0: u8, cur: &mut Cursor<'_>) {
                     },
                     type_specific: Vec::new(),
                 }) {
-                    while pump_one(&mut b, &mut a) {}
+                    while pump_one(&mut b, &mut a, &pairs, false) {}
                     harvest_events(
                         &mut a,
                         &mut b,
@@ -1066,7 +1137,7 @@ fn run_mode_b(b0: u8, cur: &mut Cursor<'_>) {
                             accepted_a = Some(handle);
                         }
                     }
-                    while pump_one(&mut a, &mut b) {}
+                    while pump_one(&mut a, &mut b, &pairs, true) {}
                     if let Some(ha) = accepted_a {
                         pairs.push(PairShadow {
                             a_handle: Some(ha),
@@ -1216,23 +1287,28 @@ fn run_mode_b(b0: u8, cur: &mut Cursor<'_>) {
                 }
             }
             _ => {
-                let _ = pump_one(&mut a, &mut b);
-                let _ = pump_one(&mut b, &mut a);
+                let _ = pump_one(&mut a, &mut b, &pairs, true);
+                let _ = pump_one(&mut b, &mut a, &pairs, false);
             }
         }
 
-        if cur.u8() & 1 == 0 {
-            while pump_one(&mut a, &mut b) || pump_one(&mut b, &mut a) {}
+        let schedule = cur.u8();
+        if schedule & 1 == 0 {
+            while pump_one(&mut a, &mut b, &pairs, true) || pump_one(&mut b, &mut a, &pairs, false)
+            {
+            }
         }
-        harvest_events(
-            &mut a,
-            &mut b,
-            &mut pairs,
-            &mut pending_a_exec,
-            &mut pending_b_exec,
-            &mut incoming_a,
-            &mut incoming_b,
-        );
+        if !tight || schedule & 2 == 0 {
+            harvest_events(
+                &mut a,
+                &mut b,
+                &mut pairs,
+                &mut pending_a_exec,
+                &mut pending_b_exec,
+                &mut incoming_a,
+                &mut incoming_b,
+            );
+        }
         check_engine_bounds(&a);
         check_engine_bounds(&b);
 
@@ -1251,8 +1327,8 @@ fn run_mode_b(b0: u8, cur: &mut Cursor<'_>) {
     // Final drain of all remaining live channels without dropping data, then
     // verify exact stream equality wherever data was not deliberately discarded!
     loop {
-        let mut progress = false;
-        while pump_one(&mut a, &mut b) || pump_one(&mut b, &mut a) {
+        let mut progress = a.queued_events() != 0 || b.queued_events() != 0;
+        while pump_one(&mut a, &mut b, &pairs, true) || pump_one(&mut b, &mut a, &pairs, false) {
             progress = true;
         }
         harvest_events(
@@ -1291,6 +1367,10 @@ fn run_mode_b(b0: u8, cur: &mut Cursor<'_>) {
         }
     }
 
+    assert!(
+        a.peek_outgoing().is_none() && b.peek_outgoing().is_none(),
+        "stalled after final drain"
+    );
     for p in &pairs {
         if !p.b_discarded_or_closed_local && !p.a_discarded_or_closed_local {
             assert_eq!(p.b_got_norm, p.a_sent_norm);

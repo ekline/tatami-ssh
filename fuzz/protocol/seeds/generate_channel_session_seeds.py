@@ -148,6 +148,34 @@ def main() -> None:
         + (u8(10) + u8(0) + u8(1) + u8(0)),  # Crossed close B + pump
     )
 
+    # 9. One admission slot, one tombstone. Selector 0x61 uses a local
+    # recipient index and a small explicit peer number (0x61 % 3 == 1).
+    write(
+        "late_confirmation_after_slot_reuse",
+        bytes([0, 15, 1, 0, 6, 3, 21, 1, 0, 0, 6, 3, 21])
+        + bytes([13, 0x61, 0, 3, 3, 22])
+        + bytes([16, 3]) + u32be(0),
+    )
+
+    # Tight mode: two receive entries, two event slots. A trailing 2
+    # pumps the wire but delays event harvesting; 1 stalls the writer.
+    tight = bytes([0xE6, 0, 1])
+    pair = bytes([0, 0, 7, 7, 7, 7, 0])
+    normal = bytes([1, 0, 0, 0, 0])
+    stderr = bytes([1, 0, 1, 0, 0])
+    read_one = bytes([3, 0, 0, 0])
+    write("alternating_stream_retry", tight + pair + normal + stderr + normal + read_one)
+    write(
+        "competing_channel_retry",
+        tight + pair * 2 + normal + stderr + bytes([1, 1, 0, 0, 0]) + read_one,
+    )
+    write(
+        "stalled_event_consumer_and_writer",
+        tight + pair + bytes([1, 0, 0, 0, 2]) + bytes([3, 0, 0, 2])
+        + bytes([1, 0, 1, 0, 2]) + bytes([3, 0, 0, 2])
+        + bytes([1, 0, 0, 0, 2]) + bytes([11, 1, 11, 0]),
+    )
+
 
 if __name__ == "__main__":
     main()
