@@ -811,6 +811,10 @@ impl fmt::Display for ChannelError {
 
 impl core::error::Error for ChannelError {}
 
+/// Minimum consumed prefix before an un-appended [`RecvEntry`] compacts during
+/// incremental reads, keeping single-byte reads `O(1)` amortized.
+const COMPACT_MIN_PREFIX: usize = 64;
+
 #[derive(Clone, Debug)]
 struct RecvEntry {
     stream: DataStream,
@@ -819,8 +823,74 @@ struct RecvEntry {
 }
 
 impl RecvEntry {
+    fn new(stream: DataStream, data: &[u8]) -> Self {
+        let mut bytes = Vec::new();
+        bytes.reserve_exact(data.len());
+        bytes.extend_from_slice(data);
+        RecvEntry {
+            stream,
+            bytes,
+            offset: 0,
+        }
+    }
+
     fn remaining(&self) -> usize {
         self.bytes.len() - self.offset
+    }
+
+    fn compact(&mut self) {
+        if self.offset == 0 {
+            return;
+        }
+        let rem = self.remaining();
+        if rem == 0 {
+            self.bytes.clear();
+        } else {
+            self.bytes.copy_within(self.offset.., 0);
+            self.bytes.truncate(rem);
+        }
+        self.offset = 0;
+    }
+
+    /// Advances `offset` by `taken` without shifting on every byte; compacts
+    /// once at least half the buffer (and at least [`COMPACT_MIN_PREFIX`]
+    /// bytes) has been consumed, shrinking excess heap capacity.
+    fn advance(&mut self, taken: usize, max_chan_bytes: usize) {
+        self.offset += taken;
+        let rem = self.remaining();
+        if self.offset >= rem && self.offset >= COMPACT_MIN_PREFIX {
+            self.compact();
+            let keep = (rem * 2)
+                .max(COMPACT_MIN_PREFIX)
+                .min(max_chan_bytes.max(rem));
+            if self.bytes.capacity() > keep * 2 {
+                self.bytes.shrink_to(keep);
+            }
+        }
+    }
+
+    /// Appends `data`, reclaiming any consumed prefix first whenever appending
+    /// would exceed `max_chan_bytes`, current capacity or `remaining()`, and
+    /// capping allocation growth at `max_chan_bytes`.
+    fn append(&mut self, data: &[u8], max_chan_bytes: usize) {
+        let rem = self.remaining();
+        let cap_bound = max_chan_bytes.max(rem + data.len());
+        if self.offset > 0
+            && (self.bytes.len() + data.len() > self.bytes.capacity()
+                || self.bytes.len() + data.len() > cap_bound
+                || self.offset >= rem)
+        {
+            self.compact();
+        }
+        let needed = self.bytes.len() + data.len();
+        if self.bytes.capacity() < needed {
+            let target = needed
+                .checked_next_power_of_two()
+                .unwrap_or(needed)
+                .min(cap_bound);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(data);
     }
 }
 
@@ -1253,6 +1323,7 @@ impl ConnectionEngine {
         if max_bytes == 0 {
             return Ok(ReadChunk::Empty);
         }
+        let max_chan_bytes = self.limits.max_channel_recv_bytes;
         let (result, consumed, popped_msg, bytes_taken, peer_number, can_grant, should_retire) = {
             let ch = self.live_mut(handle).expect("checked above");
             match ch.recv_queue.front_mut() {
@@ -1273,7 +1344,7 @@ impl ConnectionEngine {
                         (front.bytes[front.offset..].to_vec(), true)
                     } else {
                         let slice = front.bytes[front.offset..front.offset + max_bytes].to_vec();
-                        front.offset += max_bytes;
+                        front.advance(max_bytes, max_chan_bytes);
                         (slice, false)
                     };
                     let consumed = bytes.len();
@@ -1324,6 +1395,7 @@ impl ConnectionEngine {
         max_bytes: usize,
     ) -> Result<usize, ChannelError> {
         self.require_live(handle)?;
+        let max_chan_bytes = self.limits.max_channel_recv_bytes;
         let (discarded, popped_msgs, grant, peer_number, should_retire) = {
             let ch = self.live_mut(handle).expect("checked above");
             let mut left = max_bytes;
@@ -1347,7 +1419,7 @@ impl ConnectionEngine {
                     ch.queued_recv_messages -= 1;
                     popped_msgs += 1;
                 } else {
-                    front.offset += left;
+                    front.advance(left, max_chan_bytes);
                     discarded += left;
                     left = 0;
                 }
@@ -2006,16 +2078,11 @@ impl ConnectionEngine {
                         ch.recv_queue
                             .back_mut()
                             .expect("checked back")
-                            .bytes
-                            .extend_from_slice(data);
+                            .append(data, max_chan_bytes);
                         ch.queued_recv_bytes += data.len();
                         (false, false)
                     } else {
-                        ch.recv_queue.push_back(RecvEntry {
-                            stream,
-                            bytes: data.to_vec(),
-                            offset: 0,
-                        });
+                        ch.recv_queue.push_back(RecvEntry::new(stream, data));
                         ch.queued_recv_bytes += data.len();
                         ch.queued_recv_messages += 1;
                         (false, true)
@@ -2619,4 +2686,216 @@ impl ConnectionEngine {
 enum PostOpenTarget {
     Live(ChannelHandle),
     Late(usize),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl ConnectionEngine {
+        /// Private test inspection: `(sum of RecvEntry::bytes.len(), sum of RecvEntry::bytes.capacity())`
+        /// across all live channels.
+        fn retained_recv_storage(&self) -> (usize, usize) {
+            let mut len = 0usize;
+            let mut cap = 0usize;
+            for ch in self.channels.iter().flatten() {
+                for entry in &ch.recv_queue {
+                    len += entry.bytes.len();
+                    cap += entry.bytes.capacity();
+                }
+            }
+            (len, cap)
+        }
+    }
+
+    #[test]
+    fn partial_read_and_discard_with_coalescing_bounds_backing_storage() {
+        for use_discard in [false, true] {
+            for stream in [DataStream::Normal, DataStream::STDERR] {
+                let limits = ConnectionLimits {
+                    max_channel_recv_bytes: 16,
+                    max_total_recv_bytes: 32,
+                    ..ConnectionLimits::default()
+                };
+                let mut engine = ConnectionEngine::new(limits);
+                let h = engine
+                    .open(OpenParams {
+                        channel_type: b"session".to_vec(),
+                        local: Credit {
+                            initial_window_size: 16,
+                            maximum_packet_size: 16,
+                        },
+                        type_specific: Vec::new(),
+                    })
+                    .unwrap();
+                let _ = engine.pop_outgoing();
+                engine
+                    .handle_open_confirmation(&ChannelOpenConfirmation {
+                        recipient_channel: 0,
+                        sender_channel: 4,
+                        initial_window_size: 16,
+                        maximum_packet_size: 16,
+                        type_specific: b"",
+                    })
+                    .unwrap();
+                while engine.poll_event().is_some() {}
+
+                let send_in = |eng: &mut ConnectionEngine, bytes: &[u8]| match stream {
+                    DataStream::Normal => eng
+                        .handle_data(&ChannelData {
+                            recipient_channel: 0,
+                            data: bytes,
+                        })
+                        .unwrap(),
+                    DataStream::Extended(code) => eng
+                        .handle_extended_data(&ChannelExtendedData {
+                            recipient_channel: 0,
+                            data_type_code: code,
+                            data: bytes,
+                        })
+                        .unwrap(),
+                };
+
+                // Seed 16 bytes, then consume 15 leaving 1 unread byte.
+                let mut expected_seq: u8 = 0;
+                let mut read_seq: u8 = 0;
+                let first: Vec<u8> = (0..16)
+                    .map(|_| {
+                        let b = expected_seq;
+                        expected_seq = expected_seq.wrapping_add(1);
+                        b
+                    })
+                    .collect();
+                send_in(&mut engine, &first);
+
+                for _ in 0..200 {
+                    if use_discard {
+                        assert_eq!(engine.discard_data(h, 15), Ok(15));
+                        read_seq = read_seq.wrapping_add(15);
+                    } else {
+                        // Consume 15 bytes in 1-byte steps to verify amortized compaction too.
+                        for _ in 0..15 {
+                            let ReadChunk::Data {
+                                stream: got_s,
+                                bytes,
+                            } = engine.read_chunk(h, 1).unwrap()
+                            else {
+                                panic!("expected 1 byte");
+                            };
+                            assert_eq!(got_s, stream);
+                            assert_eq!(bytes, [read_seq]);
+                            read_seq = read_seq.wrapping_add(1);
+                        }
+                    }
+                    assert_eq!(engine.recv_queued_bytes(h), Some(1));
+                    while engine.poll_event().is_some() {}
+                    let mut granted = 0u32;
+                    while let Some(out) = engine.pop_outgoing() {
+                        match out {
+                            ChannelOutgoing::WindowAdjust {
+                                recipient_channel: PeerNumber(4),
+                                bytes_to_add,
+                            } => granted += bytes_to_add,
+                            other => panic!("unexpected outgoing {other:?}"),
+                        }
+                    }
+                    assert_eq!(granted, 15);
+
+                    let next_chunk: Vec<u8> = (0..15)
+                        .map(|_| {
+                            let b = expected_seq;
+                            expected_seq = expected_seq.wrapping_add(1);
+                            b
+                        })
+                        .collect();
+                    send_in(&mut engine, &next_chunk);
+                    let (backing_len, backing_cap) = engine.retained_recv_storage();
+                    assert!(
+                        backing_len <= 16 && backing_cap <= 64,
+                        "unbounded backing storage: len={backing_len}, cap={backing_cap}"
+                    );
+                }
+
+                // Final 16 unread bytes remain in exact sequence order.
+                let ReadChunk::Data { bytes, .. } = engine.read_chunk(h, 16).unwrap() else {
+                    panic!("expected final 16 bytes");
+                };
+                let want: Vec<u8> = (0..16).map(|i| read_seq.wrapping_add(i)).collect();
+                assert_eq!(bytes, want);
+                assert_eq!(engine.retained_recv_storage(), (0, 0));
+                assert_eq!(engine.write_data(h, stream, b""), Ok(0));
+            }
+        }
+    }
+
+    #[test]
+    fn aggregate_backing_storage_across_channels_peer_close_shrink_and_transport_loss() {
+        let limits = ConnectionLimits {
+            max_channel_recv_bytes: 512,
+            max_total_recv_bytes: 1_024,
+            ..ConnectionLimits::default()
+        };
+        let mut engine = ConnectionEngine::new(limits);
+        let mut hs = Vec::new();
+        for i in 0..2u32 {
+            let h = engine
+                .open(OpenParams {
+                    channel_type: b"session".to_vec(),
+                    local: Credit {
+                        initial_window_size: 512,
+                        maximum_packet_size: 512,
+                    },
+                    type_specific: Vec::new(),
+                })
+                .unwrap();
+            let _ = engine.pop_outgoing();
+            engine
+                .handle_open_confirmation(&ChannelOpenConfirmation {
+                    recipient_channel: i,
+                    sender_channel: 10 + i,
+                    initial_window_size: 512,
+                    maximum_packet_size: 512,
+                    type_specific: b"",
+                })
+                .unwrap();
+            hs.push(h);
+        }
+        while engine.poll_event().is_some() {}
+
+        // Fill both channels to 512 bytes, then drain ch0 down to 16 bytes in
+        // single-byte reads: amortized compaction shrinks ch0's heap capacity!
+        for rc in 0..2u32 {
+            engine
+                .handle_data(&ChannelData {
+                    recipient_channel: rc,
+                    data: &[0x5a; 512],
+                })
+                .unwrap();
+        }
+        assert_eq!(engine.retained_recv_storage(), (1_024, 1_024));
+        for _ in 0..(512 - 16) {
+            let _ = engine.read_chunk(hs[0], 1).unwrap();
+        }
+        let (len_after_shrink, cap_after_shrink) = engine.retained_recv_storage();
+        assert!(len_after_shrink <= 64 + 512, "{len_after_shrink}");
+        assert!(
+            cap_after_shrink <= 128 + 512,
+            "expected ch0 capacity to shrink, got {cap_after_shrink}"
+        );
+
+        // Peer-first close on ch0 keeps only its 16 unread bytes until drained.
+        while engine.pop_outgoing().is_some() {}
+        engine
+            .handle_close(&ChannelClose {
+                recipient_channel: 0,
+            })
+            .unwrap();
+        let _ = engine.read_chunk(hs[0], 16).unwrap();
+        assert_eq!(engine.phase(hs[0]), None);
+        assert_eq!(engine.retained_recv_storage(), (512, 512));
+
+        // Transport loss releases all remaining backing storage immediately.
+        engine.transport_lost();
+        assert_eq!(engine.retained_recv_storage(), (0, 0));
+    }
 }
