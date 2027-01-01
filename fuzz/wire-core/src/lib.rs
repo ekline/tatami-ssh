@@ -329,6 +329,14 @@ pub mod messages_ref {
     pub const CHANNEL_OPEN: u8 = 90;
     pub const CHANNEL_OPEN_CONFIRMATION: u8 = 91;
     pub const CHANNEL_OPEN_FAILURE: u8 = 92;
+    pub const CHANNEL_WINDOW_ADJUST: u8 = 93;
+    pub const CHANNEL_DATA: u8 = 94;
+    pub const CHANNEL_EXTENDED_DATA: u8 = 95;
+    pub const CHANNEL_EOF: u8 = 96;
+    pub const CHANNEL_CLOSE: u8 = 97;
+    pub const CHANNEL_REQUEST: u8 = 98;
+    pub const CHANNEL_SUCCESS: u8 = 99;
+    pub const CHANNEL_FAILURE: u8 = 100;
 
     /// Cookie length (RFC 4253 §7.1).
     pub const COOKIE_LEN: usize = 16;
@@ -591,6 +599,187 @@ pub mod messages_ref {
             description,
             language_tag,
         })
+    }
+
+    /// Registered `CHANNEL_EXTENDED_DATA` type codes (RFC 4254 §5.2).
+    pub const EXTENDED_DATA_TYPES: [(u32, &str); 1] = [(1, "SSH_EXTENDED_DATA_STDERR")];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RefWindowAdjust {
+        pub recipient_channel: u32,
+        pub bytes_to_add: u32,
+    }
+
+    pub fn channel_window_adjust(payload: &[u8]) -> Result<RefWindowAdjust, MessageError> {
+        let mut c = RefCursor::new(payload);
+        expect_number(&mut c, CHANNEL_WINDOW_ADJUST)?;
+        let recipient_channel = field(&mut c, "recipient_channel", RefCursor::u32)?;
+        let bytes_to_add = field(&mut c, "bytes_to_add", RefCursor::u32)?;
+        finish(&c)?;
+        Ok(RefWindowAdjust {
+            recipient_channel,
+            bytes_to_add,
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RefChannelData<'a> {
+        pub recipient_channel: u32,
+        pub data: &'a [u8],
+    }
+
+    pub fn channel_data(payload: &[u8]) -> Result<RefChannelData<'_>, MessageError> {
+        let mut c = RefCursor::new(payload);
+        expect_number(&mut c, CHANNEL_DATA)?;
+        let recipient_channel = field(&mut c, "recipient_channel", RefCursor::u32)?;
+        let data = field(&mut c, "data", RefCursor::string)?;
+        finish(&c)?;
+        Ok(RefChannelData {
+            recipient_channel,
+            data,
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RefChannelExtendedData<'a> {
+        pub recipient_channel: u32,
+        pub data_type_code: u32,
+        pub data: &'a [u8],
+    }
+
+    pub fn channel_extended_data(
+        payload: &[u8],
+    ) -> Result<RefChannelExtendedData<'_>, MessageError> {
+        let mut c = RefCursor::new(payload);
+        expect_number(&mut c, CHANNEL_EXTENDED_DATA)?;
+        let recipient_channel = field(&mut c, "recipient_channel", RefCursor::u32)?;
+        let data_type_code = field(&mut c, "data_type_code", RefCursor::u32)?;
+        let data = field(&mut c, "data", RefCursor::string)?;
+        finish(&c)?;
+        Ok(RefChannelExtendedData {
+            recipient_channel,
+            data_type_code,
+            data,
+        })
+    }
+
+    fn recipient_only(payload: &[u8], number: u8) -> Result<u32, MessageError> {
+        let mut c = RefCursor::new(payload);
+        expect_number(&mut c, number)?;
+        let recipient_channel = field(&mut c, "recipient_channel", RefCursor::u32)?;
+        finish(&c)?;
+        Ok(recipient_channel)
+    }
+
+    pub fn channel_eof(payload: &[u8]) -> Result<u32, MessageError> {
+        recipient_only(payload, CHANNEL_EOF)
+    }
+
+    pub fn channel_close(payload: &[u8]) -> Result<u32, MessageError> {
+        recipient_only(payload, CHANNEL_CLOSE)
+    }
+
+    pub fn channel_success(payload: &[u8]) -> Result<u32, MessageError> {
+        recipient_only(payload, CHANNEL_SUCCESS)
+    }
+
+    pub fn channel_failure(payload: &[u8]) -> Result<u32, MessageError> {
+        recipient_only(payload, CHANNEL_FAILURE)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RefChannelRequest<'a> {
+        pub recipient_channel: u32,
+        pub request_type: &'a [u8],
+        pub want_reply_byte: u8,
+        pub want_reply_offset: usize,
+        pub type_specific: &'a [u8],
+    }
+
+    pub fn channel_request(payload: &[u8]) -> Result<RefChannelRequest<'_>, MessageError> {
+        let mut c = RefCursor::new(payload);
+        expect_number(&mut c, CHANNEL_REQUEST)?;
+        let recipient_channel = field(&mut c, "recipient_channel", RefCursor::u32)?;
+        let request_type = field(&mut c, "request_type", RefCursor::string)?;
+        let want_reply_offset = c.pos;
+        let want_reply_byte = field(&mut c, "want_reply", RefCursor::u8)?;
+        Ok(RefChannelRequest {
+            recipient_channel,
+            request_type,
+            want_reply_byte,
+            want_reply_offset,
+            type_specific: c.rest(),
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RefKnownRequest<'a> {
+        Exec(&'a [u8]),
+        ExitStatus(u32),
+        ExitSignal {
+            signal_name: &'a [u8],
+            core_dumped_byte: u8,
+            core_dumped_offset: usize,
+            error_message: &'a [u8],
+            language_tag: &'a [u8],
+        },
+        Unknown {
+            request_type: &'a [u8],
+            type_specific: &'a [u8],
+        },
+    }
+
+    pub fn channel_request_known<'a>(
+        req: &RefChannelRequest<'a>,
+    ) -> Result<RefKnownRequest<'a>, MessageError> {
+        let base = 10 + req.request_type.len();
+        let shift = |e: MessageError| match e {
+            MessageError::Field {
+                field,
+                offset,
+                error,
+            } => MessageError::Field {
+                field,
+                offset: base + offset,
+                error,
+            },
+            other => other,
+        };
+        let mut c = RefCursor::new(req.type_specific);
+        match req.request_type {
+            b"exec" => {
+                let command = field(&mut c, "command", RefCursor::string).map_err(shift)?;
+                finish(&c)?;
+                Ok(RefKnownRequest::Exec(command))
+            }
+            b"exit-status" => {
+                let code = field(&mut c, "exit_status", RefCursor::u32).map_err(shift)?;
+                finish(&c)?;
+                Ok(RefKnownRequest::ExitStatus(code))
+            }
+            b"exit-signal" => {
+                let signal_name = field(&mut c, "signal_name", RefCursor::string).map_err(shift)?;
+                let core_dumped_offset = base + c.pos;
+                let core_dumped_byte =
+                    field(&mut c, "core_dumped", RefCursor::u8).map_err(shift)?;
+                let error_message =
+                    field(&mut c, "error_message", RefCursor::string).map_err(shift)?;
+                let language_tag =
+                    field(&mut c, "language_tag", RefCursor::string).map_err(shift)?;
+                finish(&c)?;
+                Ok(RefKnownRequest::ExitSignal {
+                    signal_name,
+                    core_dumped_byte,
+                    core_dumped_offset,
+                    error_message,
+                    language_tag,
+                })
+            }
+            _ => Ok(RefKnownRequest::Unknown {
+                request_type: req.request_type,
+                type_specific: req.type_specific,
+            }),
+        }
     }
 }
 

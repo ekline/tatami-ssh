@@ -208,7 +208,7 @@ conformance.
 | `crates/*/src/lib.rs` | Package documentation and portability gates |
 | `crates/tatami_ssh_wire/src/{primitives,namelist}.rs` | Checked `Reader`/`Writer` and borrowed name lists; no `alloc` |
 | `crates/tatami_ssh_wire/src/ident.rs` | Shared identification *content* syntax: borrowed parser, content encoder, version classification; `OwnedIdentification` behind `alloc` |
-| `crates/tatami_ssh_wire/src/{kexinit,transport,channel}.rs` | `KEXINIT`, `DISCONNECT`/`IGNORE`/`DEBUG`/`UNIMPLEMENTED`/`SERVICE_REQUEST`/`SERVICE_ACCEPT`, and channel-opening payload codecs |
+| `crates/tatami_ssh_wire/src/{kexinit,transport,channel}.rs` | `KEXINIT`, `DISCONNECT`/`IGNORE`/`DEBUG`/`UNIMPLEMENTED`/`SERVICE_REQUEST`/`SERVICE_ACCEPT`, and channel opening, window, data/extended-data, EOF/close and request (`exec`, `exit-status`, `exit-signal`) payload codecs |
 | `crates/tatami_ssh_wire/src/text.rs` | `Escaped`: the one terminal-safe rendering of untrusted bytes, without allocation (W-48) |
 | `crates/tatami_ssh_wire/src/primitives.rs` (`Mpint`) | RFC 4251 §5 `mpint`: borrowed two's-complement read, minimal-encoding check, positive-magnitude write; tested against the RFC's five examples (round 4) |
 | `crates/tatami_ssh_wire/src/kex.rs` | Method-specific init/reply (30/31; shared outer layout for RFC 8731 and RFC 10042) and `NEWKEYS` codecs; syntactic only |
@@ -250,7 +250,7 @@ conformance.
 | `crates/tatami_ssh_quic/src/io.rs` | Future optional socket/runtime adapters |
 | `crates/tatami_ssh_wire/src/userauth.rs` | Borrowed public-key request and server reply codecs |
 | `crates/tatami_ssh_auth/src/client.rs` (`ed25519`) | One portable client attempt with external signing (9A) |
-| `crates/tatami_ssh_connection/src/opening.rs` | Channel-opening lifecycle engine |
+| `crates/tatami_ssh_connection/src/{opening,window,engine}.rs` | Portable RFC 4254 channel lifecycle engine (10A): opening (`90`–`92`), payload-byte SSH window and packetization accounting ([`docs/channel-matrix.md`](channel-matrix.md)), bounded data/stderr queues, FIFO request/reply correlation, `exec` and `exit-status`/`exit-signal`, directional `EOF` and two-way `CLOSE` |
 | `crates/tatami_ssh_cli/src/client.rs` | `client::probe` (`std,tcp`) and `client::handshake` (`std,tcp,kex`): options, structured reports, text and JSON rendering |
 | `crates/tatami_ssh_cli/src/server.rs` | `server::observe`: listener options, JSON Lines encoder, RFC 3339 time (`std,tcp`) |
 | `crates/tatami_ssh_cli/src/json.rs` | Small RFC 8259 serializer used for JSON Lines |

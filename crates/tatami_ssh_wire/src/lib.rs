@@ -39,7 +39,7 @@
 //! | [`transport`] | `DISCONNECT`, `IGNORE`, `UNIMPLEMENTED`, `DEBUG`, `SERVICE_REQUEST`, `SERVICE_ACCEPT` |
 //! | [`ext_info`] | `EXT_INFO` lazy decoder, encoder, known extension names (RFC 8308) |
 //! | [`userauth`] | Public-key request encoding and authentication reply decoding (RFC 4252 §§5–7) |
-//! | [`channel`] | Channel-opening codecs (RFC 4254 §5.1) |
+//! | [`channel`] | Channel lifecycle, data, window, EOF/close and request codecs (RFC 4254 §§5, 6.5, 6.10) |
 //! | [`algorithms`] | Name constants for the first interoperability profile |
 //! | [`msg`] | Message numbers |
 //! | [`text`] | `Escaped`: terminal-safe display of untrusted bytes |

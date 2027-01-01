@@ -37,7 +37,9 @@ use tatami_ssh_fuzz_wire_core::generate;
 use tatami_ssh_fuzz_wire_core::messages_ref as mref;
 use tatami_ssh_fuzz_wire_core::namelist_ref;
 use tatami_ssh_wire::channel::{
-    ChannelOpen, ChannelOpenConfirmation, ChannelOpenFailure, open_failure_reason,
+    ChannelClose, ChannelData, ChannelEof, ChannelExtendedData, ChannelFailure, ChannelOpen,
+    ChannelOpenConfirmation, ChannelOpenFailure, ChannelRequest, ChannelSuccess,
+    ChannelWindowAdjust, KnownChannelRequest, extended_data_type, open_failure_reason,
 };
 use tatami_ssh_wire::kexinit::{
     ALGORITHM_LIST_NAMES, COOKIE_LEN, KexInit, KexName, classify_kex_name,
@@ -61,6 +63,14 @@ fn message_numbers_agree() {
         mref::CHANNEL_OPEN_CONFIRMATION
     );
     assert_eq!(msg::CHANNEL_OPEN_FAILURE, mref::CHANNEL_OPEN_FAILURE);
+    assert_eq!(msg::CHANNEL_WINDOW_ADJUST, mref::CHANNEL_WINDOW_ADJUST);
+    assert_eq!(msg::CHANNEL_DATA, mref::CHANNEL_DATA);
+    assert_eq!(msg::CHANNEL_EXTENDED_DATA, mref::CHANNEL_EXTENDED_DATA);
+    assert_eq!(msg::CHANNEL_EOF, mref::CHANNEL_EOF);
+    assert_eq!(msg::CHANNEL_CLOSE, mref::CHANNEL_CLOSE);
+    assert_eq!(msg::CHANNEL_REQUEST, mref::CHANNEL_REQUEST);
+    assert_eq!(msg::CHANNEL_SUCCESS, mref::CHANNEL_SUCCESS);
+    assert_eq!(msg::CHANNEL_FAILURE, mref::CHANNEL_FAILURE);
     assert_eq!(COOKIE_LEN, mref::COOKIE_LEN);
     assert_eq!(
         &ALGORITHM_LIST_NAMES[..],
@@ -351,6 +361,231 @@ fn check_failure_raw(payload: &[u8]) {
     }
 }
 
+fn check_window_adjust_raw(payload: &[u8]) {
+    let got = ChannelWindowAdjust::decode(payload);
+    let want = mref::channel_window_adjust(payload);
+    match (got, want) {
+        (Err(a), Err(e)) => assert_eq!(a, e, "CHANNEL_WINDOW_ADJUST error for {payload:?}"),
+        (Ok(w), Ok(r)) => {
+            assert_eq!(w.recipient_channel, r.recipient_channel);
+            assert_eq!(w.bytes_to_add, r.bytes_to_add);
+            check_reencode(payload, None, |out| w.encode(out), "CHANNEL_WINDOW_ADJUST");
+        }
+        (a, e) => panic!(
+            "CHANNEL_WINDOW_ADJUST disagreement on {payload:?}:\n library {a:?}\n reference {e:?}"
+        ),
+    }
+}
+
+fn check_data_raw(payload: &[u8]) {
+    let got = ChannelData::decode(payload);
+    let want = mref::channel_data(payload);
+    match (got, want) {
+        (Err(a), Err(e)) => assert_eq!(a, e, "CHANNEL_DATA error for {payload:?}"),
+        (Ok(d), Ok(r)) => {
+            assert_eq!(d.recipient_channel, r.recipient_channel);
+            assert_eq!(d.data, r.data);
+            check_reencode(payload, None, |out| d.encode(out), "CHANNEL_DATA");
+        }
+        (a, e) => {
+            panic!("CHANNEL_DATA disagreement on {payload:?}:\n library {a:?}\n reference {e:?}")
+        }
+    }
+}
+
+fn check_extended_data_name(code: u32) {
+    let want = mref::EXTENDED_DATA_TYPES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, n)| *n);
+    assert_eq!(
+        extended_data_type::name(code),
+        want,
+        "extended_data_type::name({code})"
+    );
+}
+
+fn check_extended_data_raw(payload: &[u8]) {
+    let got = ChannelExtendedData::decode(payload);
+    let want = mref::channel_extended_data(payload);
+    match (got, want) {
+        (Err(a), Err(e)) => assert_eq!(a, e, "CHANNEL_EXTENDED_DATA error for {payload:?}"),
+        (Ok(d), Ok(r)) => {
+            assert_eq!(d.recipient_channel, r.recipient_channel);
+            assert_eq!(d.data_type_code, r.data_type_code);
+            assert_eq!(d.data, r.data);
+            check_extended_data_name(d.data_type_code);
+            check_reencode(payload, None, |out| d.encode(out), "CHANNEL_EXTENDED_DATA");
+        }
+        (a, e) => panic!(
+            "CHANNEL_EXTENDED_DATA disagreement on {payload:?}:\n library {a:?}\n reference {e:?}"
+        ),
+    }
+}
+
+fn check_eof_raw(payload: &[u8]) {
+    match (ChannelEof::decode(payload), mref::channel_eof(payload)) {
+        (Err(a), Err(e)) => assert_eq!(a, e, "CHANNEL_EOF error for {payload:?}"),
+        (Ok(m), Ok(rc)) => {
+            assert_eq!(m.recipient_channel, rc);
+            check_reencode(payload, None, |out| m.encode(out), "CHANNEL_EOF");
+        }
+        (a, e) => {
+            panic!("CHANNEL_EOF disagreement on {payload:?}:\n library {a:?}\n reference {e:?}")
+        }
+    }
+}
+
+fn check_close_raw(payload: &[u8]) {
+    match (ChannelClose::decode(payload), mref::channel_close(payload)) {
+        (Err(a), Err(e)) => assert_eq!(a, e, "CHANNEL_CLOSE error for {payload:?}"),
+        (Ok(m), Ok(rc)) => {
+            assert_eq!(m.recipient_channel, rc);
+            check_reencode(payload, None, |out| m.encode(out), "CHANNEL_CLOSE");
+        }
+        (a, e) => {
+            panic!("CHANNEL_CLOSE disagreement on {payload:?}:\n library {a:?}\n reference {e:?}")
+        }
+    }
+}
+
+fn check_success_raw(payload: &[u8]) {
+    match (
+        ChannelSuccess::decode(payload),
+        mref::channel_success(payload),
+    ) {
+        (Err(a), Err(e)) => assert_eq!(a, e, "CHANNEL_SUCCESS error for {payload:?}"),
+        (Ok(m), Ok(rc)) => {
+            assert_eq!(m.recipient_channel, rc);
+            check_reencode(payload, None, |out| m.encode(out), "CHANNEL_SUCCESS");
+        }
+        (a, e) => {
+            panic!("CHANNEL_SUCCESS disagreement on {payload:?}:\n library {a:?}\n reference {e:?}")
+        }
+    }
+}
+
+fn check_channel_failure_raw(payload: &[u8]) {
+    match (
+        ChannelFailure::decode(payload),
+        mref::channel_failure(payload),
+    ) {
+        (Err(a), Err(e)) => assert_eq!(a, e, "CHANNEL_FAILURE error for {payload:?}"),
+        (Ok(m), Ok(rc)) => {
+            assert_eq!(m.recipient_channel, rc);
+            check_reencode(payload, None, |out| m.encode(out), "CHANNEL_FAILURE");
+        }
+        (a, e) => {
+            panic!("CHANNEL_FAILURE disagreement on {payload:?}:\n library {a:?}\n reference {e:?}")
+        }
+    }
+}
+
+fn check_request_raw(payload: &[u8]) {
+    let got = ChannelRequest::decode(payload);
+    let want = mref::channel_request(payload);
+    match (got, want) {
+        (Err(a), Err(e)) => {
+            assert_eq!(a, e, "CHANNEL_REQUEST error for {payload:?}");
+            assert!(
+                !matches!(a, MessageError::TrailingBytes { .. }),
+                "outer CHANNEL_REQUEST must never report trailing bytes"
+            );
+        }
+        (Ok(m), Ok(r)) => {
+            assert_eq!(m.recipient_channel, r.recipient_channel);
+            assert_eq!(m.request_type, r.request_type);
+            assert_eq!(m.want_reply, r.want_reply_byte != 0);
+            assert_eq!(m.type_specific, r.type_specific);
+            assert_eq!(m.type_specific_offset(), r.want_reply_offset + 1);
+            assert_eq!(
+                m.type_specific,
+                &payload[m.type_specific_offset()..],
+                "tail must be exact remainder"
+            );
+            check_reencode(
+                payload,
+                Some(r.want_reply_offset),
+                |out| m.encode(out),
+                "CHANNEL_REQUEST",
+            );
+            match (m.parse_known(), mref::channel_request_known(&r)) {
+                (Err(a), Err(e)) => assert_eq!(a, e, "parse_known error for {payload:?}"),
+                (Ok(KnownChannelRequest::Exec(exec)), Ok(mref::RefKnownRequest::Exec(cmd))) => {
+                    assert_eq!(exec.command, cmd);
+                    let mut req_buf = vec![0u8; payload.len()];
+                    assert_eq!(
+                        exec.encode_request(m.recipient_channel, m.want_reply, &mut req_buf),
+                        Ok(payload.len())
+                    );
+                    let mut expected = payload.to_vec();
+                    expected[r.want_reply_offset] = u8::from(m.want_reply);
+                    assert_eq!(req_buf, expected);
+                }
+                (
+                    Ok(KnownChannelRequest::ExitStatus(st)),
+                    Ok(mref::RefKnownRequest::ExitStatus(code)),
+                ) => {
+                    assert_eq!(st.exit_status, code);
+                    if !m.want_reply {
+                        let mut req_buf = vec![0u8; payload.len()];
+                        assert_eq!(
+                            st.encode_request(m.recipient_channel, &mut req_buf),
+                            Ok(payload.len())
+                        );
+                        let mut expected = payload.to_vec();
+                        expected[r.want_reply_offset] = 0;
+                        assert_eq!(req_buf, expected);
+                    }
+                }
+                (
+                    Ok(KnownChannelRequest::ExitSignal(sig)),
+                    Ok(mref::RefKnownRequest::ExitSignal {
+                        signal_name,
+                        core_dumped_byte,
+                        core_dumped_offset,
+                        error_message,
+                        language_tag,
+                    }),
+                ) => {
+                    assert_eq!(sig.signal_name, signal_name);
+                    assert_eq!(sig.core_dumped, core_dumped_byte != 0);
+                    assert_eq!(sig.error_message, error_message);
+                    assert_eq!(sig.language_tag, language_tag);
+                    if !m.want_reply {
+                        let mut req_buf = vec![0u8; payload.len()];
+                        assert_eq!(
+                            sig.encode_request(m.recipient_channel, &mut req_buf),
+                            Ok(payload.len())
+                        );
+                        let mut expected = payload.to_vec();
+                        expected[r.want_reply_offset] = 0;
+                        expected[core_dumped_offset] = u8::from(sig.core_dumped);
+                        assert_eq!(req_buf, expected);
+                    }
+                }
+                (
+                    Ok(KnownChannelRequest::Unknown {
+                        request_type,
+                        type_specific,
+                    }),
+                    Ok(mref::RefKnownRequest::Unknown {
+                        request_type: rt,
+                        type_specific: ts,
+                    }),
+                ) => {
+                    assert_eq!(request_type, rt);
+                    assert_eq!(type_specific, ts);
+                }
+                (a, e) => panic!("parse_known disagreement on {payload:?}: {a:?} vs {e:?}"),
+            }
+        }
+        (a, e) => {
+            panic!("CHANNEL_REQUEST disagreement on {payload:?}:\n library {a:?}\n reference {e:?}")
+        }
+    }
+}
+
 fn run_raw(payload: &[u8]) {
     check_kexinit_raw(payload);
     check_disconnect_raw(payload);
@@ -360,6 +595,14 @@ fn run_raw(payload: &[u8]) {
     check_open_raw(payload);
     check_confirmation_raw(payload);
     check_failure_raw(payload);
+    check_window_adjust_raw(payload);
+    check_data_raw(payload);
+    check_extended_data_raw(payload);
+    check_eof_raw(payload);
+    check_close_raw(payload);
+    check_request_raw(payload);
+    check_success_raw(payload);
+    check_channel_failure_raw(payload);
 
     // Message-number dispatch, stated explicitly: an empty payload is `Empty`
     // for every decoder, and every decoder whose number is not the leading
@@ -384,7 +627,7 @@ fn run_raw(payload: &[u8]) {
     }
 }
 
-const ALL_NUMBERS: [u8; 8] = [
+const ALL_NUMBERS: [u8; 16] = [
     mref::KEXINIT,
     mref::DISCONNECT,
     mref::IGNORE,
@@ -393,6 +636,14 @@ const ALL_NUMBERS: [u8; 8] = [
     mref::CHANNEL_OPEN,
     mref::CHANNEL_OPEN_CONFIRMATION,
     mref::CHANNEL_OPEN_FAILURE,
+    mref::CHANNEL_WINDOW_ADJUST,
+    mref::CHANNEL_DATA,
+    mref::CHANNEL_EXTENDED_DATA,
+    mref::CHANNEL_EOF,
+    mref::CHANNEL_CLOSE,
+    mref::CHANNEL_REQUEST,
+    mref::CHANNEL_SUCCESS,
+    mref::CHANNEL_FAILURE,
 ];
 
 // ---------------------------------------------------------------------------
@@ -499,6 +750,14 @@ fn decoder_for(n: u8, p: &[u8]) -> Result<(), MessageError> {
         mref::CHANNEL_OPEN => ChannelOpen::decode(p).map(drop),
         mref::CHANNEL_OPEN_CONFIRMATION => ChannelOpenConfirmation::decode(p).map(drop),
         mref::CHANNEL_OPEN_FAILURE => ChannelOpenFailure::decode(p).map(drop),
+        mref::CHANNEL_WINDOW_ADJUST => ChannelWindowAdjust::decode(p).map(drop),
+        mref::CHANNEL_DATA => ChannelData::decode(p).map(drop),
+        mref::CHANNEL_EXTENDED_DATA => ChannelExtendedData::decode(p).map(drop),
+        mref::CHANNEL_EOF => ChannelEof::decode(p).map(drop),
+        mref::CHANNEL_CLOSE => ChannelClose::decode(p).map(drop),
+        mref::CHANNEL_REQUEST => ChannelRequest::decode(p).map(drop),
+        mref::CHANNEL_SUCCESS => ChannelSuccess::decode(p).map(drop),
+        mref::CHANNEL_FAILURE => ChannelFailure::decode(p).map(drop),
         _ => unreachable!("harness only generates known message numbers"),
     }
 }
@@ -509,6 +768,7 @@ fn tail_of(n: u8, p: &[u8]) -> Option<&[u8]> {
         mref::CHANNEL_OPEN_CONFIRMATION => ChannelOpenConfirmation::decode(p)
             .ok()
             .map(|c| c.type_specific),
+        mref::CHANNEL_REQUEST => ChannelRequest::decode(p).ok().map(|r| r.type_specific),
         _ => None,
     }
 }
@@ -822,6 +1082,147 @@ fn structured_failure(u: &mut Unstructured<'_>) {
     mutate_and_check(u, &hand, Layout::Fixed);
 }
 
+fn structured_window_adjust(u: &mut Unstructured<'_>) {
+    let recipient_channel = generate::word(u);
+    let bytes_to_add = generate::word(u);
+    let mut hand = Vec::new();
+    put_u8(&mut hand, mref::CHANNEL_WINDOW_ADJUST);
+    put_u32(&mut hand, recipient_channel);
+    put_u32(&mut hand, bytes_to_add);
+    let m = ChannelWindowAdjust {
+        recipient_channel,
+        bytes_to_add,
+    };
+    let mut out = vec![0u8; hand.len()];
+    assert_eq!(m.encode(&mut out), Ok(hand.len()));
+    assert_eq!(out, hand);
+    assert_eq!(ChannelWindowAdjust::decode(&hand), Ok(m));
+    mutate_and_check(u, &hand, Layout::Fixed);
+}
+
+fn structured_data(u: &mut Unstructured<'_>) {
+    let recipient_channel = generate::word(u);
+    let data = generate::bounded_bytes(u, MAX_TEXT * 2);
+    let mut hand = Vec::new();
+    put_u8(&mut hand, mref::CHANNEL_DATA);
+    put_u32(&mut hand, recipient_channel);
+    put_string(&mut hand, &data);
+    let m = ChannelData {
+        recipient_channel,
+        data: &data,
+    };
+    let mut out = vec![0u8; hand.len()];
+    assert_eq!(m.encode(&mut out), Ok(hand.len()));
+    assert_eq!(out, hand);
+    assert_eq!(ChannelData::decode(&hand), Ok(m));
+    mutate_and_check(u, &hand, Layout::Fixed);
+}
+
+fn structured_extended_data(u: &mut Unstructured<'_>) {
+    let recipient_channel = generate::word(u);
+    let data_type_code = gen_code(u, 4);
+    let data = generate::bounded_bytes(u, MAX_TEXT * 2);
+    let mut hand = Vec::new();
+    put_u8(&mut hand, mref::CHANNEL_EXTENDED_DATA);
+    put_u32(&mut hand, recipient_channel);
+    put_u32(&mut hand, data_type_code);
+    put_string(&mut hand, &data);
+    let m = ChannelExtendedData {
+        recipient_channel,
+        data_type_code,
+        data: &data,
+    };
+    let mut out = vec![0u8; hand.len()];
+    assert_eq!(m.encode(&mut out), Ok(hand.len()));
+    assert_eq!(out, hand);
+    assert_eq!(ChannelExtendedData::decode(&hand), Ok(m));
+    check_extended_data_name(data_type_code);
+    mutate_and_check(u, &hand, Layout::Fixed);
+}
+
+fn structured_recipient_only(u: &mut Unstructured<'_>, num: u8) {
+    let recipient_channel = generate::word(u);
+    let mut hand = Vec::new();
+    put_u8(&mut hand, num);
+    put_u32(&mut hand, recipient_channel);
+    let mut out = [0u8; 5];
+    let len = match num {
+        mref::CHANNEL_EOF => ChannelEof { recipient_channel }.encode(&mut out).unwrap(),
+        mref::CHANNEL_CLOSE => ChannelClose { recipient_channel }.encode(&mut out).unwrap(),
+        mref::CHANNEL_SUCCESS => ChannelSuccess { recipient_channel }
+            .encode(&mut out)
+            .unwrap(),
+        mref::CHANNEL_FAILURE => ChannelFailure { recipient_channel }
+            .encode(&mut out)
+            .unwrap(),
+        _ => unreachable!(),
+    };
+    assert_eq!(len, 5);
+    assert_eq!(&out[..], &hand[..]);
+    mutate_and_check(u, &hand, Layout::Fixed);
+}
+
+fn structured_request(u: &mut Unstructured<'_>) {
+    let recipient_channel = generate::word(u);
+    let want_reply = generate::byte(u) & 1 == 1;
+    let kind = generate::byte(u) % 4;
+    let mut hand = Vec::new();
+    put_u8(&mut hand, mref::CHANNEL_REQUEST);
+    put_u32(&mut hand, recipient_channel);
+
+    let (req_type, body) = match kind {
+        0 => {
+            let cmd = generate::bounded_bytes(u, MAX_TEXT);
+            let mut b = Vec::new();
+            put_string(&mut b, &cmd);
+            (b"exec".to_vec(), b)
+        }
+        1 => {
+            let code = generate::word(u);
+            let mut b = Vec::new();
+            put_u32(&mut b, code);
+            (b"exit-status".to_vec(), b)
+        }
+        2 => {
+            let sig = generate::bounded_bytes(u, 24);
+            let core_dumped = generate::byte(u) & 1 == 1;
+            let err = generate::bounded_bytes(u, MAX_TEXT);
+            let lang = generate::bounded_bytes(u, MAX_TAG);
+            let mut b = Vec::new();
+            put_string(&mut b, &sig);
+            put_bool(&mut b, core_dumped);
+            put_string(&mut b, &err);
+            put_string(&mut b, &lang);
+            (b"exit-signal".to_vec(), b)
+        }
+        _ => {
+            let mut name = generate::valid_name(u, 32);
+            if matches!(&name[..], b"exec" | b"exit-status" | b"exit-signal") {
+                name.extend_from_slice(b"@example");
+            }
+            let tail = generate::bounded_bytes(u, MAX_TAIL);
+            (name, tail)
+        }
+    };
+    put_string(&mut hand, &req_type);
+    put_bool(&mut hand, want_reply);
+    let fixed_len = hand.len();
+    hand.extend_from_slice(&body);
+
+    let m = ChannelRequest {
+        recipient_channel,
+        request_type: &req_type,
+        want_reply,
+        type_specific: &body,
+    };
+    let mut out = vec![0u8; hand.len()];
+    assert_eq!(m.encode(&mut out), Ok(hand.len()));
+    assert_eq!(out, hand);
+    assert_eq!(ChannelRequest::decode(&hand), Ok(m));
+    assert!(m.parse_known().is_ok());
+    mutate_and_check(u, &hand, Layout::Tail { fixed_len });
+}
+
 fuzz_target!(|data: &[u8]| {
     message_numbers_agree();
     let Some((&sel, rest)) = data.split_first() else {
@@ -832,7 +1233,7 @@ fuzz_target!(|data: &[u8]| {
         run_raw(rest);
     } else {
         let mut u = Unstructured::new(rest);
-        match sel % 8 {
+        match (sel - 0x80) % 16 {
             0 => structured_kexinit(&mut u),
             1 => structured_disconnect(&mut u),
             2 => structured_ignore(&mut u),
@@ -840,7 +1241,15 @@ fuzz_target!(|data: &[u8]| {
             4 => structured_debug(&mut u),
             5 => structured_open(&mut u),
             6 => structured_confirmation(&mut u),
-            _ => structured_failure(&mut u),
+            7 => structured_failure(&mut u),
+            8 => structured_window_adjust(&mut u),
+            9 => structured_data(&mut u),
+            10 => structured_extended_data(&mut u),
+            11 => structured_recipient_only(&mut u, mref::CHANNEL_EOF),
+            12 => structured_recipient_only(&mut u, mref::CHANNEL_CLOSE),
+            13 => structured_request(&mut u),
+            14 => structured_recipient_only(&mut u, mref::CHANNEL_SUCCESS),
+            _ => structured_recipient_only(&mut u, mref::CHANNEL_FAILURE),
         }
     }
 });

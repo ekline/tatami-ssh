@@ -95,6 +95,12 @@ pub struct ChannelHandle {
     generation: u32,
 }
 
+impl ChannelHandle {
+    pub(crate) const fn index(self) -> u32 {
+        self.index
+    }
+}
+
 /// Window and maximum-packet parameters, retained verbatim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Credit {
@@ -438,6 +444,40 @@ impl fmt::Display for HandleError {
 
 impl core::error::Error for HandleError {}
 
+/// Negotiated parameters of a newly established channel, transferred at most
+/// once via [`OpeningEngine::take_established`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EstablishedChannel {
+    /// Handle.
+    pub handle: ChannelHandle,
+    /// Channel type from the originating `OPEN`.
+    pub channel_type: Vec<u8>,
+    /// Our allocated channel number.
+    pub local_number: LocalNumber,
+    /// Peer's channel number.
+    pub peer_number: PeerNumber,
+    /// Our advertised receive credit.
+    pub local: Credit,
+    /// Peer's advertised receive credit.
+    pub peer: Credit,
+    /// Type-specific tail from the peer's confirmation (empty when we
+    /// accepted an incoming open).
+    pub peer_type_specific: Vec<u8>,
+}
+
+/// Classification of a `recipient channel` for post-open channel messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalLookup {
+    /// Live established channel whose wire close exchange has not completed.
+    Established(ChannelHandle),
+    /// Outgoing open still awaiting the peer's confirmation or failure.
+    PendingOutgoing(ChannelHandle),
+    /// Cancelled outgoing open awaiting its late reply.
+    Tombstoned,
+    /// Never allocated, already closed on the wire, or evicted tombstone.
+    Unknown,
+}
+
 #[derive(Clone, Debug)]
 enum State {
     PendingOutgoing {
@@ -453,6 +493,8 @@ enum State {
     Established {
         local_number: LocalNumber,
         peer_number: PeerNumber,
+        wire_open: bool,
+        handoff: Option<EstablishedChannel>,
     },
 }
 
@@ -480,7 +522,8 @@ pub struct OpeningEngine {
     free: Vec<u32>,
     next_local: u32,
     numbers_exhausted: bool,
-    tombstones: VecDeque<LocalNumber>,
+    tombstones: VecDeque<(LocalNumber, Credit)>,
+    last_tombstone_credit: Option<(LocalNumber, Credit)>,
     outgoing: VecDeque<Outgoing>,
     pending_outgoing: usize,
     pending_incoming: usize,
@@ -498,6 +541,7 @@ impl OpeningEngine {
             next_local: 0,
             numbers_exhausted: false,
             tombstones: VecDeque::new(),
+            last_tombstone_credit: None,
             outgoing: VecDeque::new(),
             pending_outgoing: 0,
             pending_incoming: 0,
@@ -534,6 +578,84 @@ impl OpeningEngine {
         self.get(handle).map(State::phase)
     }
 
+    /// Takes the negotiated parameters of an established channel. Returns
+    /// `Some` at most once per established channel across both establishment
+    /// paths (`accept` and `handle_open_confirmation`).
+    pub fn take_established(&mut self, handle: ChannelHandle) -> Option<EstablishedChannel> {
+        let slot = self.slots.get_mut(handle.index as usize)?;
+        if slot.generation != handle.generation {
+            return None;
+        }
+        match &mut slot.state {
+            Some(State::Established { handoff, .. }) => handoff.take(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lookup_local(&self, recipient: LocalNumber) -> LocalLookup {
+        for (index, slot) in self.slots.iter().enumerate() {
+            match &slot.state {
+                Some(State::Established {
+                    local_number,
+                    wire_open: true,
+                    ..
+                }) if *local_number == recipient => {
+                    return LocalLookup::Established(ChannelHandle {
+                        index: index as u32,
+                        generation: slot.generation,
+                    });
+                }
+                Some(State::PendingOutgoing { local_number, .. }) if *local_number == recipient => {
+                    return LocalLookup::PendingOutgoing(ChannelHandle {
+                        index: index as u32,
+                        generation: slot.generation,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if self.tombstones.iter().any(|(n, _)| *n == recipient) {
+            return LocalLookup::Tombstoned;
+        }
+        LocalLookup::Unknown
+    }
+
+    pub(crate) fn mark_wire_closed(&mut self, handle: ChannelHandle) -> bool {
+        let Some(slot) = self.slots.get_mut(handle.index as usize) else {
+            return false;
+        };
+        if slot.generation != handle.generation {
+            return false;
+        }
+        if let Some(State::Established { wire_open, .. }) = &mut slot.state {
+            *wire_open = false;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn retire_established(&mut self, handle: ChannelHandle) -> bool {
+        if !matches!(self.get(handle), Some(State::Established { .. })) {
+            return false;
+        }
+        self.remove(handle);
+        true
+    }
+
+    pub(crate) fn take_late_credit(&mut self, local_number: LocalNumber) -> Option<Credit> {
+        match self.last_tombstone_credit {
+            Some((n, credit)) if n == local_number => {
+                self.last_tombstone_credit = None;
+                Some(credit)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_peer_number(&self, peer_number: PeerNumber) -> bool {
+        self.peer_number_in_use(peer_number)
+    }
+
     // ----- application commands -------------------------------------------------
 
     /// Requests a new channel. Queues an `OPEN`; the channel becomes
@@ -566,16 +688,21 @@ impl OpeningEngine {
     /// reply is reported as [`Event::LateReply`].
     pub fn cancel(&mut self, handle: ChannelHandle) -> Result<(), HandleError> {
         let state = self.get(handle).ok_or(HandleError::Stale)?;
-        let State::PendingOutgoing { local_number, .. } = state else {
+        let State::PendingOutgoing {
+            local_number,
+            local,
+            ..
+        } = state
+        else {
             return Err(HandleError::WrongPhase {
                 actual: state.phase(),
             });
         };
-        let local_number = *local_number;
+        let (local_number, local) = (*local_number, *local);
         self.remove(handle);
         self.pending_outgoing -= 1;
         // Push, then trim to the limit, so `max_tombstones == 0` keeps none.
-        self.tombstones.push_back(local_number);
+        self.tombstones.push_back((local_number, local));
         while self.tombstones.len() > self.limits.max_tombstones {
             self.tombstones.pop_front();
         }
@@ -613,11 +740,22 @@ impl OpeningEngine {
             );
             return Err(HandleError::NumbersExhausted);
         };
+        let handoff = EstablishedChannel {
+            handle,
+            channel_type: channel_type.clone(),
+            local_number,
+            peer_number,
+            local: params.local,
+            peer,
+            peer_type_specific: Vec::new(),
+        };
         self.set(
             handle,
             State::Established {
                 local_number,
                 peer_number,
+                wire_open: true,
+                handoff: Some(handoff),
             },
         );
         self.pending_incoming -= 1;
@@ -694,6 +832,7 @@ impl OpeningEngine {
         self.pending_outgoing = 0;
         self.pending_incoming = 0;
         self.live = 0;
+        self.last_tombstone_credit = None;
         self.outgoing.clear();
         events
     }
@@ -775,9 +914,21 @@ impl OpeningEngine {
                         });
                     }
                 };
+                let peer_type_specific = msg.type_specific.to_vec();
+                let handoff = EstablishedChannel {
+                    handle,
+                    channel_type: channel_type.clone(),
+                    local_number,
+                    peer_number,
+                    local,
+                    peer,
+                    peer_type_specific: peer_type_specific.clone(),
+                };
                 slot.state = Some(State::Established {
                     local_number,
                     peer_number,
+                    wire_open: true,
+                    handoff: Some(handoff),
                 });
                 self.pending_outgoing -= 1;
                 Ok(Event::Established {
@@ -787,7 +938,7 @@ impl OpeningEngine {
                     peer_number,
                     local,
                     peer,
-                    peer_type_specific: msg.type_specific.to_vec(),
+                    peer_type_specific,
                 })
             }
             ReplyTarget::Tombstone(local_number) => Ok(Event::LateReply {
@@ -836,7 +987,11 @@ impl OpeningEngine {
                         generation: slot.generation,
                     }));
                 }
-                Some(State::Established { local_number, .. }) if *local_number == wanted => {
+                Some(State::Established {
+                    local_number,
+                    wire_open: true,
+                    ..
+                }) if *local_number == wanted => {
                     return Err(Violation::DuplicateReply {
                         local_number: wanted,
                     });
@@ -844,7 +999,7 @@ impl OpeningEngine {
                 _ => {}
             }
         }
-        if self.tombstones.contains(&wanted) {
+        if self.tombstones.iter().any(|(n, _)| *n == wanted) {
             return Ok(ReplyTarget::Tombstone(wanted));
         }
         // A number we never allocated, or one belonging to a pending
@@ -861,8 +1016,8 @@ impl OpeningEngine {
     /// Commits a located reply: a tombstone is consumed by its reply.
     fn consume_reply(&mut self, target: ReplyTarget) -> ReplyTarget {
         if let ReplyTarget::Tombstone(n) = target {
-            if let Some(pos) = self.tombstones.iter().position(|t| *t == n) {
-                self.tombstones.remove(pos);
+            if let Some(pos) = self.tombstones.iter().position(|(t, _)| *t == n) {
+                self.last_tombstone_credit = self.tombstones.remove(pos);
             }
         }
         target
@@ -871,7 +1026,11 @@ impl OpeningEngine {
     fn peer_number_in_use(&self, peer_number: PeerNumber) -> bool {
         self.slots.iter().any(|s| match &s.state {
             Some(State::PendingIncoming { peer_number: p, .. })
-            | Some(State::Established { peer_number: p, .. }) => *p == peer_number,
+            | Some(State::Established {
+                peer_number: p,
+                wire_open: true,
+                ..
+            }) => *p == peer_number,
             _ => false,
         })
     }

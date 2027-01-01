@@ -18,14 +18,20 @@
 //! - **Engine outputs are intents.** The engine requests message transmission
 //!   and application actions; bindings carry them over their own topology
 //!   with bounded queues and per-direction ordering.
-//! - **Separate credit domains.** Ordinary SSH window accounting is an
-//!   identifiable module here. QUIC byte and stream-count credit stay in the
-//!   QUIC binding. There is no switch to ignore windows.
+//! - **Separate credit domains.** Ordinary SSH window accounting lives in
+//!   [`window`] and adopts payload-byte debit (`data.len()`) in both directions
+//!   for OpenSSH session compatibility (`docs/channel-matrix.md`), departing
+//!   explicitly from verified RFC 4254 erratum EID 3878. QUIC byte and
+//!   stream-count credit stay in the QUIC binding. There is no switch to ignore
+//!   windows.
 //!
-//! # Implemented so far
+//! # Modules
 //!
-//! [`opening`]: the channel-opening lifecycle engine. Data transfer,
-//! window accounting, requests, EOF and close are not implemented.
+//! - [`opening`]: channel-opening lifecycle state machine (`90`–`92`).
+//! - [`window`]: checked `u32` directional window and packetization arithmetic.
+//! - [`engine`]: unified [`engine::ConnectionEngine`] owning opening, routing,
+//!   bounded data/stderr queues, FIFO request/reply correlation, `exec` and
+//!   `exit-status`/`exit-signal` state, directional `EOF` and two-way `CLOSE`.
 //!
 //! # Portability
 //!
@@ -38,4 +44,6 @@ extern crate alloc;
 
 pub use tatami_ssh_wire as wire;
 
+pub mod engine;
 pub mod opening;
+pub mod window;

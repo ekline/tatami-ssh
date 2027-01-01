@@ -357,11 +357,26 @@ MESSAGES = {
     "open_failure_code200": RAW + failure_200,
     "open_failure_trailing": RAW + failure_200 + b"\x00",
     "open_failure_known_code": RAW + u8(92) + u32be(1) + u32be(3) + string(b"unknown type") + string(b"en"),
+    "window_adjust_valid": RAW + u8(93) + u32be(7) + u32be(0x10000),
+    "window_adjust_trailing": RAW + u8(93) + u32be(7) + u32be(1) + b"\xff",
+    "channel_data_binary": RAW + u8(94) + u32be(3) + string(b"\x00\xff\r\nbin"),
+    "channel_data_truncated": RAW + u8(94) + u32be(3) + u32be(9) + b"ab",
+    "channel_extended_stderr": RAW + u8(95) + u32be(3) + u32be(1) + string(b"err\x00"),
+    "channel_extended_unknown_code": RAW + u8(95) + u32be(3) + u32be(99) + string(b""),
+    "channel_eof_valid": RAW + u8(96) + u32be(5),
+    "channel_close_valid": RAW + u8(97) + u32be(5),
+    "channel_request_exec": RAW + u8(98) + u32be(1) + string(b"exec") + u8(1) + string(b"echo hi\x00"),
+    "channel_request_exec_bad_tail": RAW + u8(98) + u32be(1) + string(b"exec") + u8(1) + string(b"ok") + b"\x00",
+    "channel_request_exit_status": RAW + u8(98) + u32be(1) + string(b"exit-status") + u8(0) + u32be(23),
+    "channel_request_exit_signal_noncanon_bool": RAW + u8(98) + u32be(1) + string(b"exit-signal") + u8(0) + string(b"TERM") + u8(9) + string(b"died") + string(b"en"),
+    "channel_request_unknown_tail": RAW + u8(98) + u32be(2) + string(b"foo@example") + u8(3) + b"\xde\xad\xbe",
+    "channel_success_valid": RAW + u8(99) + u32be(4),
+    "channel_failure_valid": RAW + u8(100) + u32be(4),
     "unknown_message_number": RAW + u8(50) + b"\x00" * 8,
 }
-for kind in range(8):
+for kind in range(16):
     MESSAGES[f"structured_{kind}"] = u8(0x80 + kind) + lcg_bytes(240, 100 + kind)
-    MESSAGES[f"structured_{kind}_short"] = u8(0x88 + kind) + lcg_bytes(24, 200 + kind)
+    MESSAGES[f"structured_{kind}_short"] = u8(0x90 + kind) + lcg_bytes(24, 200 + kind)
 # Structured KEXINIT (kind 0): 16 cookie bytes then the marker bit mask; bits
 # 4 and 5 add the standard strict names, 0x3F adds all six markers.
 MESSAGES["structured_0_all_six_markers"] = u8(0x80) + lcg_bytes(16, 300) + u8(0x3F) + lcg_bytes(200, 301)

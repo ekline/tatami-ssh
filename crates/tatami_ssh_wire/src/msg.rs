@@ -50,6 +50,22 @@ pub const CHANNEL_OPEN: u8 = 90;
 pub const CHANNEL_OPEN_CONFIRMATION: u8 = 91;
 /// `SSH_MSG_CHANNEL_OPEN_FAILURE` (RFC 4254 §5.1).
 pub const CHANNEL_OPEN_FAILURE: u8 = 92;
+/// `SSH_MSG_CHANNEL_WINDOW_ADJUST` (RFC 4254 §5.2).
+pub const CHANNEL_WINDOW_ADJUST: u8 = 93;
+/// `SSH_MSG_CHANNEL_DATA` (RFC 4254 §5.2).
+pub const CHANNEL_DATA: u8 = 94;
+/// `SSH_MSG_CHANNEL_EXTENDED_DATA` (RFC 4254 §5.2).
+pub const CHANNEL_EXTENDED_DATA: u8 = 95;
+/// `SSH_MSG_CHANNEL_EOF` (RFC 4254 §5.3).
+pub const CHANNEL_EOF: u8 = 96;
+/// `SSH_MSG_CHANNEL_CLOSE` (RFC 4254 §5.3).
+pub const CHANNEL_CLOSE: u8 = 97;
+/// `SSH_MSG_CHANNEL_REQUEST` (RFC 4254 §5.4).
+pub const CHANNEL_REQUEST: u8 = 98;
+/// `SSH_MSG_CHANNEL_SUCCESS` (RFC 4254 §5.4).
+pub const CHANNEL_SUCCESS: u8 = 99;
+/// `SSH_MSG_CHANNEL_FAILURE` (RFC 4254 §5.4).
+pub const CHANNEL_FAILURE: u8 = 100;
 
 /// Returns `true` for message numbers in the key-exchange-method-specific
 /// range 30–49 (RFC 4253 §12), whose meaning depends on the negotiated method.
@@ -81,6 +97,14 @@ pub const fn name(number: u8) -> Option<&'static str> {
         CHANNEL_OPEN => "SSH_MSG_CHANNEL_OPEN",
         CHANNEL_OPEN_CONFIRMATION => "SSH_MSG_CHANNEL_OPEN_CONFIRMATION",
         CHANNEL_OPEN_FAILURE => "SSH_MSG_CHANNEL_OPEN_FAILURE",
+        CHANNEL_WINDOW_ADJUST => "SSH_MSG_CHANNEL_WINDOW_ADJUST",
+        CHANNEL_DATA => "SSH_MSG_CHANNEL_DATA",
+        CHANNEL_EXTENDED_DATA => "SSH_MSG_CHANNEL_EXTENDED_DATA",
+        CHANNEL_EOF => "SSH_MSG_CHANNEL_EOF",
+        CHANNEL_CLOSE => "SSH_MSG_CHANNEL_CLOSE",
+        CHANNEL_REQUEST => "SSH_MSG_CHANNEL_REQUEST",
+        CHANNEL_SUCCESS => "SSH_MSG_CHANNEL_SUCCESS",
+        CHANNEL_FAILURE => "SSH_MSG_CHANNEL_FAILURE",
         _ => return None,
     })
 }

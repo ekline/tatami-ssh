@@ -487,6 +487,13 @@ TATAMI_REQUIRE_OPENSSH_HYBRID=1 cargo test --locked -p tatami_ssh_tcp \
 TATAMI_REQUIRE_OPENSSH_HYBRID=1 make test-login
 ```
 
+**[Round 10A](docs/channel-matrix.md):**
+`tatami_ssh_wire` and `tatami_ssh_connection` implement portable RFC 4254
+channel messages (`90`–`100`), payload-byte SSH window accounting for OpenSSH
+session compatibility, bounded stdout/stderr queues, FIFO request replies,
+`exec` and `exit-status`/`exit-signal`, directional `EOF` and two-way `CLOSE`.
+Live TCP command execution against `sshd` belongs to Round 10B.
+
 **[Round 9E](docs/quic-bootstrap.md#6-round-9e-results):**
 In-memory QUIC experiments recorded TLS selections, exchanged SSH
 identifications up to the binding review stop, measured startup credit and

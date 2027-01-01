@@ -236,14 +236,17 @@ This produces three broad categories.
 
 ### 5.1. SSH semantics retained
 
-Some SSH semantics remain useful regardless of the underlying transport. Examples include:
+Some SSH semantics remain useful regardless of the underlying transport:
 
-* SSH user authentication;
-* SSH services;
-* SSH channels;
-* channel requests;
-* global requests; and
-* SSH disconnect semantics, to the extent appropriate to the binding.
+| Semantic area | Retained SSH behavior | Portable status and open QUIC binding questions |
+|---|---|---|
+| User authentication ([RFC 4252](https://www.rfc-editor.org/rfc/rfc4252.html)) | `publickey` queries and signatures over an opaque session identifier; explicit principal and key policy. | Tested on TCP against OpenSSH; QUIC awaits independent review of the session-binding construction (§5.3, P-04). |
+| Service selection ([RFC 4253 §10](https://www.rfc-editor.org/rfc/rfc4253.html#section-10)) | `SERVICE_REQUEST` / `SERVICE_ACCEPT` (`ssh-userauth`). | Tested on TCP; proposed for QUIC stream 0 (§7.3), blocked at the P-04 stop. |
+| Channel opening and numbering ([RFC 4254 §5.1](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.1)) | Explicit `OPEN` / `CONFIRMATION` / `FAILURE`, independent local and peer `uint32` namespaces, refusal reason codes. | Tested in memory (`tatami_ssh_connection`); QUIC stream association and `OPEN` placement remain open (P-01, AQ-026, AQ-028). |
+| Channel data, extended data and windows ([RFC 4254 §5.2](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.2)) | Binary `DATA` and `EXTENDED_DATA` (`stderr`) sharing directional order and a directional `uint32` window. | Tested in memory ([`channel-matrix.md`](channel-matrix.md)): adopts OpenSSH payload-byte (`data.len()`) window debit rather than verified EID 3878's `4 + N`. Interaction with QUIC flow control remains open (P-07, AQ-016, AQ-029). |
+| Channel requests and process exit ([RFC 4254 §§5.4, 6.5, 6.10](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.4)) | Per-channel FIFO `SUCCESS` / `FAILURE` replies when `want_reply` is true; explicit `exec`, `exit-status` and `exit-signal` without exit synthesis. | Tested in memory (`tatami_ssh_connection`); cross-stream ordering against global state remains open (AQ-027). |
+| Directional `EOF` and two-way `CLOSE` ([RFC 4254 §5.3](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.3)) | `EOF` ends one data direction while opposite data and control messages continue; two-way `CLOSE` retires the channel. | Tested in memory (`tatami_ssh_connection`); mapping to QUIC `FIN`, `RESET_STREAM` and `STOP_SENDING` remains open (§6.6, AQ-017). |
+| Global requests and disconnect ([RFC 4254 §4](https://www.rfc-editor.org/rfc/rfc4254.html#section-4), [RFC 4253 §11.1](https://www.rfc-editor.org/rfc/rfc4253.html#section-11.1)) | Connection-wide requests with ordered replies; clean termination reasons. | `DISCONNECT` tested on TCP; global requests and their QUIC control-stream rules remain open (P-03, AQ-027). |
 
 ### 5.2. Functions supplied by QUIC/TLS
 
@@ -371,7 +374,7 @@ The mapping must nevertheless preserve SSH channel semantics, including:
 * channel close; and
 * channel-specific flow-control behavior.
 
-It is not yet assumed that the SSH channel wire representation can simply be copied onto a QUIC stream. The later channel-mapping section will determine which SSH fields remain necessary and which transport functions can instead be represented by QUIC.
+It is not yet assumed that the SSH channel wire representation can simply be copied onto a QUIC stream. The [channel protocol matrix](channel-matrix.md) classifies messages `90`–`100` for the shared engine while keeping the QUIC stream association, enclosing record format and window mapping open.
 
 ### 6.4. Connection-level SSH semantics
 
@@ -393,7 +396,7 @@ The guiding principle is to preserve observable SSH behavior while avoiding redu
 
 This does not imply that SSH channel-window parameters can simply be discarded. Parameters such as maximum packet size and initial channel configuration may retain protocol significance even when QUIC supplies the underlying flow control.
 
-The exact mapping is therefore deferred to the flow-control section. Section 7.4 treats QUIC stream counts separately from byte credit and SSH channel admission.
+The exact mapping is therefore deferred to the flow-control section. Section 7.4 treats QUIC stream counts separately from byte credit and SSH channel admission. For conventional SSH channel windows, the shared portable engine uses payload-byte (`data.len()`) accounting in both directions to match OpenSSH stream/session channels, departing explicitly from verified [RFC 4254 erratum 3878](https://www.rfc-editor.org/inline-errata/rfc4254.html#eid3878) ([`channel-matrix.md`](channel-matrix.md)).
 
 ### 6.6. Stream termination
 
@@ -498,7 +501,7 @@ After success the server SHOULD promptly grant sufficient credit for operations 
 
 The client MUST NOT initiate a channel stream until it has processed `SSH_MSG_USERAUTH_SUCCESS` and has sufficient QUIC stream credit. Neither condition implies the other. Stream credit does not authorize a channel or an operation on it. Each endpoint MUST enforce SSH admission policy independently.
 
-## Appendix A. Implementation Status and Evidence (2026-09-20, updated 2026-12-31)
+## Appendix A. Implementation Status and Evidence (2026-09-20, updated 2027-01-01)
 
 The matrix preserves the round 5 snapshot (2026-09-26). See [A.2](#a2-implementation-experience) for subsequent results. It is a status report inside an Informational draft intended for the Independent Submission Stream; nothing here has been adopted, reviewed or accepted by any IETF working group, and no interoperability with any implementation other than OpenSSH (Tatami TCP client only) is claimed. Terms: **decided** refers to a workspace decision (`W-nn`) or checkpoint entry (`P-nn`, `AQ-nnn`) in the project's ledgers; **open** means no wire behaviour has been selected.
 
@@ -543,7 +546,9 @@ Concrete findings from round 4 that bear on the design text:
 - **0-RTT is on by default in convenience paths.** quinn-proto's `ServerConfig::with_single_cert` sets `max_early_data_size = u32::MAX` and its client constructors set `enable_early_data = true`. A binding that has not analysed replay must build its TLS configuration explicitly (Tatami: early data 0, no tickets, resumption disabled). This is a requirement to state in the eventual bootstrap section, not an implementation detail.
 - **Validation is three facts.** QUIC address validation (Retry token or NEW_TOKEN), the Retry mechanism itself, and TLS peer identity are independent; a report or a policy that collapses them is wrong. quinn-proto sends NEW_TOKEN frames only with its optional `bloom` feature.
 
-#### Current evidence — 31 December 2026
+#### Current evidence — 1 January 2027
+
+**Portable SSH channels (in memory).** [`tatami_ssh_wire::channel`](../crates/tatami_ssh_wire/src/channel.rs) and [`tatami_ssh_connection`](../crates/tatami_ssh_connection/) implement messages `90`–`100` (`OPEN`/`CONFIRMATION`/`FAILURE`, `WINDOW_ADJUST`, `DATA`, `EXTENDED_DATA`, `EOF`, `CLOSE`, `REQUEST` for `exec`, `exit-status`, `exit-signal` and bounded unknown requests, `SUCCESS`/`FAILURE`). Two in-memory peers opened concurrent `session` channels with asymmetric local and peer numbers, stalled one channel at a full receive queue while another completed, resumed with binary stdin and interleaved stdout/stderr, delivered a nonzero exit status without synthesis, and completed two-way `CLOSE` teardown within bounded byte, message and request caps. Both directions debit payload bytes (`data.len()`) for OpenSSH session compatibility rather than verified EID 3878's `4 + N` ([`channel-matrix.md`](channel-matrix.md)). Neither TCP (`sshd` interoperability is 10B) nor QUIC streams are wired to this engine yet.
 
 **SSH/TCP.** The [six login cases](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability) used OpenSSH portable 10.7p2 and [composite signatures draft-04](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-04.html). Although the peer cited draft-01 for P-384, no alternate encoding was needed. Each of `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` succeeded as host signature only, user signature only (other role `ssh-ed25519`), and in both roles with distinct keys. Every initial exchange and tested rekey negotiated `mlkem768x25519-sha256`. Earlier OpenSSH 10.6p1 logins used Ed25519 in both roles with classical or required hybrid KEX.
 

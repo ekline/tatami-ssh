@@ -1,14 +1,18 @@
-//! Channel-opening message codecs (RFC 4254 §5.1): `CHANNEL_OPEN`,
-//! `CHANNEL_OPEN_CONFIRMATION` and `CHANNEL_OPEN_FAILURE`.
+//! Channel message codecs (RFC 4254 §§5.1–5.4, 6.5, 6.10): opening (`90`–`92`),
+//! window and data (`93`–`95`), directional EOF and close (`96`–`97`), and
+//! channel requests and replies (`98`–`100`).
 //!
 //! These decoders consume an already delimited payload and never need to
-//! understand a channel type to find the end of the message: the
-//! type-specific tail of `OPEN` and `OPEN_CONFIRMATION` is simply the
-//! remainder of the payload, exposed as a bounded byte slice.
+//! understand an unknown channel or request type to find the end of the
+//! message: the type-specific tail of `OPEN`, `OPEN_CONFIRMATION` and
+//! `CHANNEL_REQUEST` is the remainder of the payload, exposed as a bounded byte
+//! slice, while messages without a variable tail reject trailing bytes.
 //!
 //! A confirmation does not repeat the channel type, so interpreting its
-//! tail requires the type recorded for the pending open. That correlation is
-//! the connection engine's job, not this module's.
+//! tail requires the type recorded for the pending open. Known session request
+//! bodies (`exec`, `exit-status`, `exit-signal`) have exact sub-decoders via
+//! [`ChannelRequest::parse_known`]; unknown request types remain bounded and
+//! opaque so the connection engine can refuse them cleanly.
 //!
 //! Window and maximum-packet fields are decoded and preserved as plain
 //! integers. This module assigns them no transport-specific meaning.
@@ -185,6 +189,480 @@ impl<'a> ChannelOpenFailure<'a> {
     }
 }
 
+/// Wire header size of [`ChannelData`] before the payload bytes (`1 + 4 + 4`).
+pub const DATA_HEADER_LEN: usize = 9;
+
+/// Wire header size of [`ChannelExtendedData`] before the payload bytes
+/// (`1 + 4 + 4 + 4`).
+pub const EXTENDED_DATA_HEADER_LEN: usize = 13;
+
+/// Registered `data_type_code` values for [`ChannelExtendedData`]
+/// (RFC 4254 §5.2). Unknown codes are preserved as the raw `u32`.
+pub mod extended_data_type {
+    /// `SSH_EXTENDED_DATA_STDERR`.
+    pub const STDERR: u32 = 1;
+
+    /// Registered symbolic name for a data type code, if known.
+    #[must_use]
+    pub const fn name(code: u32) -> Option<&'static str> {
+        match code {
+            STDERR => Some("SSH_EXTENDED_DATA_STDERR"),
+            _ => None,
+        }
+    }
+}
+
+/// `SSH_MSG_CHANNEL_WINDOW_ADJUST` (`93`, RFC 4254 §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelWindowAdjust {
+    /// Target channel number on the receiver.
+    pub recipient_channel: u32,
+    /// Window credit to add, in bytes.
+    pub bytes_to_add: u32,
+}
+
+impl ChannelWindowAdjust {
+    /// Decodes a complete payload starting at the message number.
+    pub fn decode(payload: &[u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(payload);
+        expect_message(&mut r, msg::CHANNEL_WINDOW_ADJUST)?;
+        let recipient_channel = field(&mut r, "recipient_channel", Reader::read_u32)?;
+        let bytes_to_add = field(&mut r, "bytes_to_add", Reader::read_u32)?;
+        finish(&r)?;
+        Ok(ChannelWindowAdjust {
+            recipient_channel,
+            bytes_to_add,
+        })
+    }
+
+    /// Encodes the message into `out`, returning the number of bytes written.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_WINDOW_ADJUST)?;
+        w.write_u32(self.recipient_channel)?;
+        w.write_u32(self.bytes_to_add)?;
+        Ok(w.position())
+    }
+}
+
+/// `SSH_MSG_CHANNEL_DATA` (`94`, RFC 4254 §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelData<'a> {
+    /// Target channel number on the receiver.
+    pub recipient_channel: u32,
+    /// Arbitrary binary payload bytes.
+    pub data: &'a [u8],
+}
+
+impl<'a> ChannelData<'a> {
+    /// Decodes a complete payload starting at the message number.
+    pub fn decode(payload: &'a [u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(payload);
+        expect_message(&mut r, msg::CHANNEL_DATA)?;
+        let recipient_channel = field(&mut r, "recipient_channel", Reader::read_u32)?;
+        let data = field(&mut r, "data", Reader::read_string)?;
+        finish(&r)?;
+        Ok(ChannelData {
+            recipient_channel,
+            data,
+        })
+    }
+
+    /// Encodes the message into `out`, returning the number of bytes written.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_DATA)?;
+        w.write_u32(self.recipient_channel)?;
+        w.write_string(self.data)?;
+        Ok(w.position())
+    }
+}
+
+/// `SSH_MSG_CHANNEL_EXTENDED_DATA` (`95`, RFC 4254 §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelExtendedData<'a> {
+    /// Target channel number on the receiver.
+    pub recipient_channel: u32,
+    /// Data type code; see [`extended_data_type`].
+    pub data_type_code: u32,
+    /// Arbitrary binary payload bytes.
+    pub data: &'a [u8],
+}
+
+impl<'a> ChannelExtendedData<'a> {
+    /// Decodes a complete payload starting at the message number.
+    pub fn decode(payload: &'a [u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(payload);
+        expect_message(&mut r, msg::CHANNEL_EXTENDED_DATA)?;
+        let recipient_channel = field(&mut r, "recipient_channel", Reader::read_u32)?;
+        let data_type_code = field(&mut r, "data_type_code", Reader::read_u32)?;
+        let data = field(&mut r, "data", Reader::read_string)?;
+        finish(&r)?;
+        Ok(ChannelExtendedData {
+            recipient_channel,
+            data_type_code,
+            data,
+        })
+    }
+
+    /// Encodes the message into `out`, returning the number of bytes written.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_EXTENDED_DATA)?;
+        w.write_u32(self.recipient_channel)?;
+        w.write_u32(self.data_type_code)?;
+        w.write_string(self.data)?;
+        Ok(w.position())
+    }
+}
+
+/// `SSH_MSG_CHANNEL_EOF` (`96`, RFC 4254 §5.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelEof {
+    /// Target channel number on the receiver.
+    pub recipient_channel: u32,
+}
+
+impl ChannelEof {
+    /// Decodes a complete payload starting at the message number.
+    pub fn decode(payload: &[u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(payload);
+        expect_message(&mut r, msg::CHANNEL_EOF)?;
+        let recipient_channel = field(&mut r, "recipient_channel", Reader::read_u32)?;
+        finish(&r)?;
+        Ok(ChannelEof { recipient_channel })
+    }
+
+    /// Encodes the message into `out`, returning the number of bytes written.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_EOF)?;
+        w.write_u32(self.recipient_channel)?;
+        Ok(w.position())
+    }
+}
+
+/// `SSH_MSG_CHANNEL_CLOSE` (`97`, RFC 4254 §5.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelClose {
+    /// Target channel number on the receiver.
+    pub recipient_channel: u32,
+}
+
+impl ChannelClose {
+    /// Decodes a complete payload starting at the message number.
+    pub fn decode(payload: &[u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(payload);
+        expect_message(&mut r, msg::CHANNEL_CLOSE)?;
+        let recipient_channel = field(&mut r, "recipient_channel", Reader::read_u32)?;
+        finish(&r)?;
+        Ok(ChannelClose { recipient_channel })
+    }
+
+    /// Encodes the message into `out`, returning the number of bytes written.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_CLOSE)?;
+        w.write_u32(self.recipient_channel)?;
+        Ok(w.position())
+    }
+}
+
+/// `SSH_MSG_CHANNEL_REQUEST` (`98`, RFC 4254 §5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelRequest<'a> {
+    /// Target channel number on the receiver.
+    pub recipient_channel: u32,
+    /// Request type name, e.g. `exec`, `exit-status`, `exit-signal`.
+    pub request_type: &'a [u8],
+    /// Whether the sender requests a `CHANNEL_SUCCESS` / `CHANNEL_FAILURE` reply.
+    pub want_reply: bool,
+    /// Type-specific request body, bounded by the message payload.
+    pub type_specific: &'a [u8],
+}
+
+impl<'a> ChannelRequest<'a> {
+    /// Decodes a complete payload starting at the message number.
+    pub fn decode(payload: &'a [u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(payload);
+        expect_message(&mut r, msg::CHANNEL_REQUEST)?;
+        let recipient_channel = field(&mut r, "recipient_channel", Reader::read_u32)?;
+        let request_type = field(&mut r, "request_type", Reader::read_string)?;
+        let want_reply = field(&mut r, "want_reply", Reader::read_bool)?;
+        let type_specific = r.remaining();
+        Ok(ChannelRequest {
+            recipient_channel,
+            request_type,
+            want_reply,
+            type_specific,
+        })
+    }
+
+    /// Encodes the message into `out`, returning the number of bytes written.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_REQUEST)?;
+        w.write_u32(self.recipient_channel)?;
+        w.write_string(self.request_type)?;
+        w.write_bool(self.want_reply)?;
+        w.write_bytes(self.type_specific)?;
+        Ok(w.position())
+    }
+
+    /// Byte offset of [`Self::type_specific`] inside a full `CHANNEL_REQUEST`
+    /// payload (`1 + 4 + 4 + request_type.len() + 1`).
+    #[must_use]
+    pub const fn type_specific_offset(&self) -> usize {
+        10 + self.request_type.len()
+    }
+
+    /// Parses [`Self::type_specific`] when [`Self::request_type`] is one of
+    /// the recognized session requests (`exec`, `exit-status`, `exit-signal`),
+    /// shifting any [`MessageError::Field`] offset to be payload-relative.
+    /// Unrecognized request types keep [`Self::type_specific`] opaque.
+    pub fn parse_known(&self) -> Result<KnownChannelRequest<'a>, MessageError> {
+        let base = self.type_specific_offset();
+        let shift = |err: MessageError| match err {
+            MessageError::Field {
+                field,
+                offset,
+                error,
+            } => MessageError::Field {
+                field,
+                offset: base + offset,
+                error,
+            },
+            other => other,
+        };
+        match self.request_type {
+            b"exec" => ExecRequest::decode_body(self.type_specific)
+                .map(KnownChannelRequest::Exec)
+                .map_err(shift),
+            b"exit-status" => ExitStatus::decode_body(self.type_specific)
+                .map(KnownChannelRequest::ExitStatus)
+                .map_err(shift),
+            b"exit-signal" => ExitSignal::decode_body(self.type_specific)
+                .map(KnownChannelRequest::ExitSignal)
+                .map_err(shift),
+            _ => Ok(KnownChannelRequest::Unknown {
+                request_type: self.request_type,
+                type_specific: self.type_specific,
+            }),
+        }
+    }
+}
+
+/// Typed classification of [`ChannelRequest`] bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnownChannelRequest<'a> {
+    /// `exec` command start request (RFC 4254 §6.5).
+    Exec(ExecRequest<'a>),
+    /// `exit-status` process exit code notification (RFC 4254 §6.10).
+    ExitStatus(ExitStatus),
+    /// `exit-signal` signal termination notification (RFC 4254 §6.10).
+    ExitSignal(ExitSignal<'a>),
+    /// Unrecognized request type with bounded opaque tail.
+    Unknown {
+        /// Request type name as received.
+        request_type: &'a [u8],
+        /// Uninterpreted type-specific bytes.
+        type_specific: &'a [u8],
+    },
+}
+
+/// Body of an `exec` channel request (RFC 4254 §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecRequest<'a> {
+    /// Command string; arbitrary binary bytes are preserved verbatim.
+    pub command: &'a [u8],
+}
+
+impl<'a> ExecRequest<'a> {
+    /// Decodes `type_specific` bytes of an `exec` [`ChannelRequest`].
+    pub fn decode_body(type_specific: &'a [u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(type_specific);
+        let command = field(&mut r, "command", Reader::read_string)?;
+        finish(&r)?;
+        Ok(ExecRequest { command })
+    }
+
+    /// Encodes only the `exec` body (`string command`) into `out`.
+    pub fn encode_body(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_string(self.command)?;
+        Ok(w.position())
+    }
+
+    /// Encodes a complete `SSH_MSG_CHANNEL_REQUEST` for `exec` into `out`
+    /// without intermediate allocation.
+    pub fn encode_request(
+        &self,
+        recipient_channel: u32,
+        want_reply: bool,
+        out: &mut [u8],
+    ) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_REQUEST)?;
+        w.write_u32(recipient_channel)?;
+        w.write_string(b"exec")?;
+        w.write_bool(want_reply)?;
+        w.write_string(self.command)?;
+        Ok(w.position())
+    }
+}
+
+/// Body of an `exit-status` channel request (RFC 4254 §6.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitStatus {
+    /// Process exit status (`uint32`).
+    pub exit_status: u32,
+}
+
+impl ExitStatus {
+    /// Decodes `type_specific` bytes of an `exit-status` [`ChannelRequest`].
+    pub fn decode_body(type_specific: &[u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(type_specific);
+        let exit_status = field(&mut r, "exit_status", Reader::read_u32)?;
+        finish(&r)?;
+        Ok(ExitStatus { exit_status })
+    }
+
+    /// Encodes only the `exit-status` body (`uint32 exit_status`) into `out`.
+    pub fn encode_body(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u32(self.exit_status)?;
+        Ok(w.position())
+    }
+
+    /// Encodes a complete `SSH_MSG_CHANNEL_REQUEST` for `exit-status` with
+    /// `want_reply = false` (RFC 4254 §6.10).
+    pub fn encode_request(
+        &self,
+        recipient_channel: u32,
+        out: &mut [u8],
+    ) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_REQUEST)?;
+        w.write_u32(recipient_channel)?;
+        w.write_string(b"exit-status")?;
+        w.write_bool(false)?;
+        w.write_u32(self.exit_status)?;
+        Ok(w.position())
+    }
+}
+
+/// Body of an `exit-signal` channel request (RFC 4254 §6.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitSignal<'a> {
+    /// Signal name without the `"SIG"` prefix (or vendor `name@domain`).
+    pub signal_name: &'a [u8],
+    /// Whether a core image was dumped.
+    pub core_dumped: bool,
+    /// Diagnostic text, nominally ISO-10646 UTF-8, untrusted raw bytes.
+    pub error_message: &'a [u8],
+    /// RFC 3066 language tag, untrusted raw bytes.
+    pub language_tag: &'a [u8],
+}
+
+impl<'a> ExitSignal<'a> {
+    /// Decodes `type_specific` bytes of an `exit-signal` [`ChannelRequest`].
+    pub fn decode_body(type_specific: &'a [u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(type_specific);
+        let signal_name = field(&mut r, "signal_name", Reader::read_string)?;
+        let core_dumped = field(&mut r, "core_dumped", Reader::read_bool)?;
+        let error_message = field(&mut r, "error_message", Reader::read_string)?;
+        let language_tag = field(&mut r, "language_tag", Reader::read_string)?;
+        finish(&r)?;
+        Ok(ExitSignal {
+            signal_name,
+            core_dumped,
+            error_message,
+            language_tag,
+        })
+    }
+
+    /// Encodes only the `exit-signal` body into `out`.
+    pub fn encode_body(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_string(self.signal_name)?;
+        w.write_bool(self.core_dumped)?;
+        w.write_string(self.error_message)?;
+        w.write_string(self.language_tag)?;
+        Ok(w.position())
+    }
+
+    /// Encodes a complete `SSH_MSG_CHANNEL_REQUEST` for `exit-signal` with
+    /// `want_reply = false` (RFC 4254 §6.10).
+    pub fn encode_request(
+        &self,
+        recipient_channel: u32,
+        out: &mut [u8],
+    ) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_REQUEST)?;
+        w.write_u32(recipient_channel)?;
+        w.write_string(b"exit-signal")?;
+        w.write_bool(false)?;
+        w.write_string(self.signal_name)?;
+        w.write_bool(self.core_dumped)?;
+        w.write_string(self.error_message)?;
+        w.write_string(self.language_tag)?;
+        Ok(w.position())
+    }
+}
+
+/// `SSH_MSG_CHANNEL_SUCCESS` (`99`, RFC 4254 §5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelSuccess {
+    /// Target channel number on the receiver.
+    pub recipient_channel: u32,
+}
+
+impl ChannelSuccess {
+    /// Decodes a complete payload starting at the message number.
+    pub fn decode(payload: &[u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(payload);
+        expect_message(&mut r, msg::CHANNEL_SUCCESS)?;
+        let recipient_channel = field(&mut r, "recipient_channel", Reader::read_u32)?;
+        finish(&r)?;
+        Ok(ChannelSuccess { recipient_channel })
+    }
+
+    /// Encodes the message into `out`, returning the number of bytes written.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_SUCCESS)?;
+        w.write_u32(self.recipient_channel)?;
+        Ok(w.position())
+    }
+}
+
+/// `SSH_MSG_CHANNEL_FAILURE` (`100`, RFC 4254 §5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelFailure {
+    /// Target channel number on the receiver.
+    pub recipient_channel: u32,
+}
+
+impl ChannelFailure {
+    /// Decodes a complete payload starting at the message number.
+    pub fn decode(payload: &[u8]) -> Result<Self, MessageError> {
+        let mut r = Reader::new(payload);
+        expect_message(&mut r, msg::CHANNEL_FAILURE)?;
+        let recipient_channel = field(&mut r, "recipient_channel", Reader::read_u32)?;
+        finish(&r)?;
+        Ok(ChannelFailure { recipient_channel })
+    }
+
+    /// Encodes the message into `out`, returning the number of bytes written.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.write_u8(msg::CHANNEL_FAILURE)?;
+        w.write_u32(self.recipient_channel)?;
+        Ok(w.position())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +794,257 @@ mod tests {
             })
         );
         assert_eq!(ChannelOpenFailure::decode(&[]), Err(MessageError::Empty));
+    }
+
+    fn check_exact_and_short(
+        expected: &[u8],
+        encode: impl Fn(&mut [u8]) -> Result<usize, EncodeError>,
+    ) {
+        let mut buf = [0xEEu8; 128];
+        let n = encode(&mut buf[..expected.len()]).unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(&buf[..n], expected);
+        for short in 0..expected.len() {
+            assert!(
+                matches!(
+                    encode(&mut buf[..short]),
+                    Err(EncodeError::InsufficientCapacity { .. })
+                ),
+                "expected InsufficientCapacity at len {short}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_adjust_data_and_extended_data_codecs() {
+        let wa_bytes = [93, 0, 0, 0, 7, 0, 1, 0, 0];
+        let wa = ChannelWindowAdjust::decode(&wa_bytes).unwrap();
+        assert_eq!(wa.recipient_channel, 7);
+        assert_eq!(wa.bytes_to_add, 0x1_0000);
+        check_exact_and_short(&wa_bytes, |out| wa.encode(out));
+        assert_eq!(
+            ChannelWindowAdjust::decode(&[93, 0, 0, 0, 7, 0, 0, 0]),
+            Err(MessageError::Field {
+                field: "bytes_to_add",
+                offset: 5,
+                error: DecodeError::Truncated {
+                    needed: 4,
+                    available: 3,
+                },
+            })
+        );
+        assert_eq!(
+            ChannelWindowAdjust::decode(&[93, 0, 0, 0, 7, 0, 0, 0, 1, 0xFF]),
+            Err(MessageError::TrailingBytes { count: 1 })
+        );
+
+        // Arbitrary binary bytes (including NUL, CR/LF and 0xFF) preserved.
+        let bin = b"\x00\xff\r\nSSH-2.0-fake";
+        let mut data_bytes = [0u8; 64];
+        let data_msg = ChannelData {
+            recipient_channel: 0x0102_0304,
+            data: bin,
+        };
+        let n = data_msg.encode(&mut data_bytes).unwrap();
+        assert_eq!(n, DATA_HEADER_LEN + bin.len());
+        assert_eq!(&data_bytes[..9], &[94, 1, 2, 3, 4, 0, 0, 0, 16]);
+        assert_eq!(ChannelData::decode(&data_bytes[..n]).unwrap(), data_msg);
+        check_exact_and_short(&data_bytes[..n], |out| data_msg.encode(out));
+        data_bytes[n] = 0xAA;
+        assert_eq!(
+            ChannelData::decode(&data_bytes[..=n]),
+            Err(MessageError::TrailingBytes { count: 1 })
+        );
+        assert_eq!(
+            ChannelData::decode(&[94, 0, 0, 0, 1, 0, 0, 0, 5, 1, 2]),
+            Err(MessageError::Field {
+                field: "data",
+                offset: 5,
+                error: DecodeError::LengthOverflow {
+                    claimed: 5,
+                    available: 2,
+                },
+            })
+        );
+
+        let mut ext_bytes = [0u8; 64];
+        let ext_msg = ChannelExtendedData {
+            recipient_channel: 9,
+            data_type_code: extended_data_type::STDERR,
+            data: b"\x00err\xff",
+        };
+        let n = ext_msg.encode(&mut ext_bytes).unwrap();
+        assert_eq!(n, EXTENDED_DATA_HEADER_LEN + 5);
+        assert_eq!(
+            extended_data_type::name(extended_data_type::STDERR),
+            Some("SSH_EXTENDED_DATA_STDERR")
+        );
+        assert_eq!(extended_data_type::name(2), None);
+        assert_eq!(
+            ChannelExtendedData::decode(&ext_bytes[..n]).unwrap(),
+            ext_msg
+        );
+        check_exact_and_short(&ext_bytes[..n], |out| ext_msg.encode(out));
+        ext_bytes[n] = 0;
+        assert_eq!(
+            ChannelExtendedData::decode(&ext_bytes[..=n]),
+            Err(MessageError::TrailingBytes { count: 1 })
+        );
+    }
+
+    #[test]
+    fn eof_close_success_and_failure_codecs() {
+        for (num, name) in [
+            (96u8, "SSH_MSG_CHANNEL_EOF"),
+            (97, "SSH_MSG_CHANNEL_CLOSE"),
+            (99, "SSH_MSG_CHANNEL_SUCCESS"),
+            (100, "SSH_MSG_CHANNEL_FAILURE"),
+        ] {
+            assert_eq!(msg::name(num), Some(name));
+        }
+
+        let eof_b = [96, 0, 0, 0, 42];
+        let eof = ChannelEof::decode(&eof_b).unwrap();
+        assert_eq!(eof.recipient_channel, 42);
+        check_exact_and_short(&eof_b, |out| eof.encode(out));
+        assert_eq!(
+            ChannelEof::decode(&[96, 0, 0, 0, 42, 0]),
+            Err(MessageError::TrailingBytes { count: 1 })
+        );
+
+        let close_b = [97, 0xFF, 0xFF, 0xFF, 0xFE];
+        let close = ChannelClose::decode(&close_b).unwrap();
+        assert_eq!(close.recipient_channel, 0xFFFF_FFFE);
+        check_exact_and_short(&close_b, |out| close.encode(out));
+        assert_eq!(
+            ChannelClose::decode(&[97, 1, 2]),
+            Err(MessageError::Field {
+                field: "recipient_channel",
+                offset: 1,
+                error: DecodeError::Truncated {
+                    needed: 4,
+                    available: 2,
+                },
+            })
+        );
+
+        let succ_b = [99, 0, 0, 1, 2];
+        let succ = ChannelSuccess::decode(&succ_b).unwrap();
+        assert_eq!(succ.recipient_channel, 0x0102);
+        check_exact_and_short(&succ_b, |out| succ.encode(out));
+
+        let fail_b = [100, 0, 0, 3, 4];
+        let fail = ChannelFailure::decode(&fail_b).unwrap();
+        assert_eq!(fail.recipient_channel, 0x0304);
+        check_exact_and_short(&fail_b, |out| fail.encode(out));
+        assert_eq!(
+            ChannelFailure::decode(&[99, 0, 0, 0, 0]),
+            Err(MessageError::UnexpectedMessage {
+                expected: 100,
+                found: 99,
+            })
+        );
+    }
+
+    #[test]
+    fn channel_requests_exec_exit_status_exit_signal_and_unknown_tail() {
+        // 1. exec with binary command bytes.
+        let exec = ExecRequest {
+            command: b"printf '\\0\\377' && exit 23\x00",
+        };
+        let mut buf = [0u8; 96];
+        let n = exec.encode_request(5, true, &mut buf).unwrap();
+        check_exact_and_short(&buf[..n], |out| exec.encode_request(5, true, out));
+        let req = ChannelRequest::decode(&buf[..n]).unwrap();
+        assert_eq!(req.recipient_channel, 5);
+        assert_eq!(req.request_type, b"exec");
+        assert!(req.want_reply);
+        assert_eq!(req.parse_known(), Ok(KnownChannelRequest::Exec(exec)));
+        check_exact_and_short(&buf[..n], |out| req.encode(out));
+
+        // Malformed exec tail: trailing byte and truncated command string.
+        buf[n] = 0x7F;
+        let bad_tail = ChannelRequest::decode(&buf[..=n]).unwrap();
+        assert_eq!(
+            bad_tail.parse_known(),
+            Err(MessageError::TrailingBytes { count: 1 })
+        );
+        let short_len = ChannelRequest::decode(&buf[..16]).unwrap();
+        assert_eq!(
+            short_len.parse_known(),
+            Err(MessageError::Field {
+                field: "command",
+                offset: 14,
+                error: DecodeError::Truncated {
+                    needed: 4,
+                    available: 2,
+                },
+            })
+        );
+        let short_exec = ChannelRequest::decode(&buf[..20]).unwrap();
+        assert_eq!(
+            short_exec.parse_known(),
+            Err(MessageError::Field {
+                field: "command",
+                offset: 14,
+                error: DecodeError::LengthOverflow {
+                    claimed: 27,
+                    available: 2,
+                },
+            })
+        );
+
+        // 2. exit-status (want_reply = false).
+        let status = ExitStatus { exit_status: 23 };
+        let n = status.encode_request(11, &mut buf).unwrap();
+        check_exact_and_short(&buf[..n], |out| status.encode_request(11, out));
+        let req = ChannelRequest::decode(&buf[..n]).unwrap();
+        assert_eq!(req.recipient_channel, 11);
+        assert_eq!(req.request_type, b"exit-status");
+        assert!(!req.want_reply);
+        assert_eq!(
+            req.parse_known(),
+            Ok(KnownChannelRequest::ExitStatus(status))
+        );
+        let short_status = ChannelRequest::decode(&buf[..n - 1]).unwrap();
+        assert_eq!(
+            short_status.parse_known(),
+            Err(MessageError::Field {
+                field: "exit_status",
+                offset: 21,
+                error: DecodeError::Truncated {
+                    needed: 4,
+                    available: 3,
+                },
+            })
+        );
+
+        // 3. exit-signal with non-zero boolean canonicalisation on decode.
+        let sig = ExitSignal {
+            signal_name: b"TERM",
+            core_dumped: true,
+            error_message: b"killed\xff",
+            language_tag: b"en",
+        };
+        let n = sig.encode_request(12, &mut buf).unwrap();
+        check_exact_and_short(&buf[..n], |out| sig.encode_request(12, out));
+        let req = ChannelRequest::decode(&buf[..n]).unwrap();
+        assert!(!req.want_reply);
+        assert_eq!(req.parse_known(), Ok(KnownChannelRequest::ExitSignal(sig)));
+
+        // 4. Unknown request keeps opaque type-specific tail without parsing it.
+        let unknown_wire = [
+            98, 0, 0, 0, 3, 0, 0, 0, 11, b'f', b'o', b'o', b'@', b'e', b'x', b'a', b'm', b'p',
+            b'l', b'e', 5, 0xDE, 0xAD, 0xBE,
+        ];
+        let u = ChannelRequest::decode(&unknown_wire).unwrap();
+        assert!(u.want_reply);
+        assert_eq!(
+            u.parse_known(),
+            Ok(KnownChannelRequest::Unknown {
+                request_type: b"foo@example",
+                type_specific: &[0xDE, 0xAD, 0xBE],
+            })
+        );
     }
 }

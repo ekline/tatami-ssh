@@ -100,6 +100,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "channel_session"
+path = "fuzz_targets/channel_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "json_values"
 path = "fuzz_targets/json_values.rs"
 test = false

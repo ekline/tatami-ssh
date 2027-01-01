@@ -180,7 +180,7 @@ cmd_smoke() {
 target_max_len() {
     case "$1" in
         tcp_initial_packets|tcp_probe|tcp_observer|observation_records) echo 524288 ;;
-        wire_messages|input_buffer|channel_opening|json_values) echo 65536 ;;
+        wire_messages|input_buffer|channel_opening|channel_session|json_values) echo 65536 ;;
         key_blobs|spki_conversion|tcp_negotiation|tcp_handshake) echo 16384 ;;  # full composite key + signature and framing
         known_hosts) echo 20480 ;;  # past the 16 KiB line cap
         openssh_private_key) echo 20480 ;;  # past the 16 KiB key-file cap
