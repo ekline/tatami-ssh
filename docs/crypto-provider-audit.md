@@ -593,6 +593,19 @@ Evidence for the update alone, without the 9E harness: `make test-quic`, `test-c
 
 **Hybrid TLS provider comparison (disposable).** The `ring` provider in `rustls` 0.23.46 has X25519, P-256 and P-384 only. An isolated manifest under ignored `target/` enabled `rustls/aws_lc_rs` (`aws-lc-rs` 1.20.0, `aws-lc-sys` 0.48.0) next to the same QUIC crate, restricted to `X25519MLKEM768`. All three [9E profiles](quic-bootstrap.md#6-round-9e-results) completed; results are listed there. It built in about 16 s on this host with GCC 16.2.1 and neither CMake nor NASM. On stable its fresh lock (webpki 0.103.17) had no advisory matches. Rust 1.85.0 also passed, but only with `time` held at 0.3.45, which brings back 0009 as in the workspace. To reproduce, depend on this crate with `quinn-backend,test-util` and on `rustls` `=0.23.46` with `aws_lc_rs`, include `tests/support/mod.rs`, and set both providers to `aws_lc_rs::default_provider()` and both group lists to `X25519MLKEM768`. It compiles a second C/assembly library besides `ring`, and was not tried on macOS or other targets. Neither provider offers `SecP384r1MLKEM1024`; AWS-LC's standalone `MLKEM1024` is a different group. No provider change is made or proposed here.
 
+### Test and fuzz JSON oracle update (2027-01-01)
+
+`cargo-audit` 0.23.0 `--no-yanked` against refreshed RustSec [`013a20c`](https://github.com/rustsec/advisory-db/commit/013a20c60ebd033bb2a202ec0b133343eb0e54df) (`2027-01-01T10:10:19+01:00`), no target filter, same database before and after; yanked releases were not checked. Updating only `serde_json` (`1.0.151` → `1.0.157`, declared MSRV 1.71) in `Cargo.lock` and `fuzz/protocol/Cargo.lock` removed [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html) and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html) with zero transitive churn (`fuzz/wire-core/Cargo.lock` unchanged). The 9E.0 QUIC floors (`quinn-proto` ≥0.11.19, `rustls` ≥0.23.46, `rustls-webpki` ≥0.103.16) and `ring`-only provider graph are unchanged.
+
+| Lock | Before | After | Exit before / after | Remaining matches |
+|---|---:|---:|---|---|
+| Workspace (`Cargo.lock`) | 5 | 2 | 1 / 1 | `crypto-bigint` 0.5.5 (`RUSTSEC-2026-0387`), `time` 0.3.45 (`RUSTSEC-2026-0009`) |
+| `fuzz/protocol/Cargo.lock` | 4 | 1 | 1 / 1 | `crypto-bigint` 0.5.5 (`RUSTSEC-2026-0387`) |
+| `fuzz/wire-core/Cargo.lock` | 0 | 0 | 0 / 0 | None |
+
+- **`crypto-bigint` 0.5.5 (`RUSTSEC-2026-0387`):** remains in `tatami_ssh_keys/openssh-key` for local RSA CRT exponent computation on secret private-key inputs; non-yanked patched releases (`≥0.7.9`) require Rust 1.87. Keep as a blocker before expanding RSA private-key use beyond the diagnostic observer.
+- **`time` 0.3.45 (`RUSTSEC-2026-0009`):** pulled only by `rcgen` 0.13.2 (`tatami_ssh_quic/quinn-backend` test certificate generation); the vulnerable RFC 2822 parser is not called, and patched `≥0.3.47` requires Rust 1.88.
+
 ### Original task
 
 **First 9E task, before expanding tests.** In an isolated maintenance change refresh RustSec and audit both locks. The [9D.2 snapshot](#integrated-hosted-verification-9d2) has 12 workspace and four overlapping protocol-fuzz matches, not 16 distinct findings. First patched releases on the listed lines:
@@ -609,7 +622,7 @@ Recheck current advisories before selecting versions. Review manifest lower boun
 
 The round 6 Rust 1.85, stable, bare-metal and required-OpenSSH gates passed
 at `d7bb394` ([validation evidence](../README.md#checks)).
-- Refresh the integrated audit before release; the [residual findings](#results-9e0-2026-12-31) remain open.
+- Refresh the integrated audit before release; the [residual findings](#test-and-fuzz-json-oracle-update-2027-01-01) remain open.
 
 - `ed25519-dalek` 3.x and `x25519-dalek` 3.x exist; they were not adopted
   because they move to `rand_core` 0.9 and newer MSRVs and offer nothing the
