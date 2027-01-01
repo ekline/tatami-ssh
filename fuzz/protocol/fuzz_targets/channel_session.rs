@@ -93,6 +93,7 @@ fn make_limits(b0: u8, b1: u8, b2: u8) -> ConnectionLimits {
         max_total_send_messages: 4 + usize::from((b2 >> 2) & 7) * 2,
         max_channel_pending_requests: 1 + usize::from((b2 >> 5) & 3),
         max_total_pending_requests: 2 + usize::from((b2 >> 5) & 3) * 2,
+        ..ConnectionLimits::default()
     }
 }
 

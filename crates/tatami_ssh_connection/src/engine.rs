@@ -47,10 +47,16 @@ use tatami_ssh_wire::channel::{
 use tatami_ssh_wire::{EncodeError, MessageError, msg};
 
 use crate::opening::{
-    self, AcceptParams, ChannelHandle, Credit, LateReply, LocalLookup, LocalNumber, OpenError,
-    OpenParams, OpeningEngine, OpeningLimits, PeerNumber, Phase,
+    self, AcceptParams, ChannelHandle, ConfirmationPreview, Credit, FailurePreview, LateReply,
+    LocalLookup, LocalNumber, OpenError, OpenParams, OpeningEngine, OpeningLimits, PeerNumber,
+    Phase,
 };
 use crate::window::{DataStream, InboundWindowViolation, RecvWindow, SendWindow, WindowOverflow};
+
+/// Fixed per-event structural footprint counted toward
+/// [`ConnectionLimits::max_event_bytes`] in addition to any owned variable-length
+/// byte buffers carried by the event.
+pub const EVENT_BASE_BYTES: usize = core::mem::size_of::<ConnectionEvent>();
 
 /// Resource limits for [`ConnectionEngine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +90,21 @@ pub struct ConnectionLimits {
     /// Maximum unanswered `want_reply = true` requests across all channels,
     /// enforced independently in each direction.
     pub max_total_pending_requests: usize,
+    /// Maximum discretionary non-data control messages queued in `outgoing`.
+    /// Mandatory replies to already-admitted `exec` requests and two-way
+    /// `CHANNEL_CLOSE` teardown retain bounded reserved progress above this
+    /// watermark.
+    pub max_control_messages: usize,
+    /// Maximum encoded bytes of discretionary non-data control messages queued
+    /// in `outgoing` (including owned variable-length fields).
+    pub max_control_bytes: usize,
+    /// Maximum discretionary application events queued in `events`. Mandatory
+    /// `Closed` / `PeerClosed` / `TransportLost` teardown notifications retain
+    /// bounded reserved progress above this watermark.
+    pub max_events: usize,
+    /// Maximum retained bytes of discretionary application events queued in
+    /// `events` ([`EVENT_BASE_BYTES`] per event plus all owned byte buffers).
+    pub max_event_bytes: usize,
 }
 
 impl Default for ConnectionLimits {
@@ -101,6 +122,10 @@ impl Default for ConnectionLimits {
             max_total_send_messages: 8_192,
             max_channel_pending_requests: 16,
             max_total_pending_requests: 128,
+            max_control_messages: 512,
+            max_control_bytes: 256 * 1024,
+            max_events: 1_024,
+            max_event_bytes: 256 * 1024,
         }
     }
 }
@@ -223,7 +248,9 @@ pub enum ConnectionEvent {
         /// Confirmation or refusal details.
         reply: LateReply,
     },
-    /// Inbound `DATA` or `EXTENDED_DATA` was queued for `handle`.
+    /// Inbound `DATA` or `EXTENDED_DATA` was queued for `handle`. Adjacent
+    /// nonempty notifications for the same handle and stream sum their lengths;
+    /// these are arrivals, not a snapshot of the current unread byte count.
     DataAvailable {
         /// Handle.
         handle: ChannelHandle,
@@ -233,7 +260,7 @@ pub enum ConnectionEvent {
         len: usize,
     },
     /// `CHANNEL_WINDOW_ADJUST` raised the peer's send window from `0` to
-    /// `peer_window`.
+    /// `peer_window`. Adjacent wakeups for one handle report the latest transition.
     WriteUnblocked {
         /// Handle.
         handle: ChannelHandle,
@@ -322,6 +349,71 @@ pub enum ConnectionEvent {
         /// Unread inbound payload bytes discarded on loss.
         discarded_recv_bytes: usize,
     },
+}
+
+impl ProcessExit {
+    fn var_bytes(&self) -> usize {
+        match self {
+            ProcessExit::Status(_) => 0,
+            ProcessExit::Signal {
+                signal_name,
+                error_message,
+                language_tag,
+                ..
+            } => signal_name.len() + error_message.len() + language_tag.len(),
+        }
+    }
+}
+
+impl ConnectionEvent {
+    /// Retained memory budget charged for this event ([`EVENT_BASE_BYTES`] plus
+    /// owned variable-length byte slices).
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        let extra = match self {
+            ConnectionEvent::IncomingOpen {
+                channel_type,
+                type_specific,
+                ..
+            } => channel_type.len() + type_specific.len(),
+            ConnectionEvent::Established {
+                channel_type,
+                peer_type_specific,
+                ..
+            } => channel_type.len() + peer_type_specific.len(),
+            ConnectionEvent::Refused {
+                description,
+                language_tag,
+                ..
+            } => description.len() + language_tag.len(),
+            ConnectionEvent::IncomingRefusedByLimit { channel_type, .. } => channel_type.len(),
+            ConnectionEvent::ExecRequested { command, .. } => command.len(),
+            ConnectionEvent::UnsupportedRequest { request_type, .. } => request_type.len(),
+            ConnectionEvent::RequestReply {
+                kind: LocalRequestKind::Custom(name),
+                ..
+            } => name.len(),
+            ConnectionEvent::ProcessExit { exit, .. } => exit.var_bytes(),
+            ConnectionEvent::Closed {
+                exit: Some(exit), ..
+            }
+            | ConnectionEvent::TransportLost {
+                exit: Some(exit), ..
+            } => exit.var_bytes(),
+            ConnectionEvent::LateReply { .. }
+            | ConnectionEvent::DataAvailable { .. }
+            | ConnectionEvent::WriteUnblocked { .. }
+            | ConnectionEvent::RequestReply {
+                kind: LocalRequestKind::Exec,
+                ..
+            }
+            | ConnectionEvent::PeerEof { .. }
+            | ConnectionEvent::PeerClosed { .. }
+            | ConnectionEvent::Closed { exit: None, .. }
+            | ConnectionEvent::TransportLost { exit: None, .. } => 0,
+        };
+        EVENT_BASE_BYTES.saturating_add(extra)
+    }
 }
 
 /// Wire messages (`90`–`100`) queued by [`ConnectionEngine`] in transmission
@@ -717,14 +809,109 @@ impl fmt::Display for ChannelViolation {
 use core::fmt::Display;
 impl core::error::Error for ChannelViolation {}
 
-/// Error returned by [`ConnectionEngine::handle_payload`].
+/// Replenishable local queue pressure on a valid inbound peer message.
+///
+/// Zero engine state was mutated. The caller/binding should pause reading new
+/// messages, drain local queues (`pop_outgoing`, `poll_event`, `read_chunk` or
+/// `discard_data`), and retry the exact retained message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalBackpressure {
+    /// Outbound non-data control queue (`max_control_messages` or
+    /// `max_control_bytes`) is currently full.
+    ControlQueue,
+    /// Application event queue (`max_events` or `max_event_bytes`) is
+    /// currently full.
+    EventQueue,
+    /// Inbound data receive queue (`max_channel_recv_*` or `max_total_recv_*`)
+    /// is currently full for a valid message within the advertised SSH window.
+    ReceiveQueue {
+        /// `recipient channel` field.
+        recipient: u32,
+    },
+}
+
+impl fmt::Display for LocalBackpressure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LocalBackpressure::ControlQueue => {
+                f.write_str("outbound channel control queue is full")
+            }
+            LocalBackpressure::EventQueue => f.write_str("application channel event queue is full"),
+            LocalBackpressure::ReceiveQueue { recipient } => write!(
+                f,
+                "channel {recipient}: local receive queue temporarily full"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for LocalBackpressure {}
+
+/// Static local capacity exceeded: a syntactically and protocol-valid message
+/// cannot fit `ConnectionLimits` even if all local queues were completely
+/// empty, so retrying after draining could never succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalCapacityError {
+    /// Required outbound control response exceeds `max_control_messages` or
+    /// `max_control_bytes` on an empty queue.
+    ControlQueue,
+    /// Required application event exceeds `max_events` or `max_event_bytes` on
+    /// an empty queue.
+    EventQueue,
+    /// Valid inbound payload exceeds `max_channel_recv_bytes`,
+    /// `max_total_recv_bytes`, or zero receive-message capacity on an empty
+    /// queue.
+    ReceiveQueue {
+        /// `recipient channel` field.
+        recipient: u32,
+    },
+}
+
+impl fmt::Display for LocalCapacityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LocalCapacityError::ControlQueue => {
+                f.write_str("control message exceeds configured max_control_bytes/messages")
+            }
+            LocalCapacityError::EventQueue => {
+                f.write_str("application event exceeds configured max_event_bytes/max_events")
+            }
+            LocalCapacityError::ReceiveQueue { recipient } => write!(
+                f,
+                "channel {recipient}: payload exceeds static local receive capacity"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for LocalCapacityError {}
+
+/// Error returned by inbound peer message handlers on [`ConnectionEngine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InboundError {
     /// Payload failed syntactic decoding or was not a channel message
     /// (`90`–`100`).
     Wire(MessageError),
-    /// Decoded channel message violated RFC 4254 or local resource caps.
+    /// Decoded channel message violated RFC 4254.
     Violation(ChannelViolation),
+    /// Valid wire message temporarily blocked by local control, event or
+    /// receive queue occupancy. Zero state was mutated; retry after draining.
+    Backpressure(LocalBackpressure),
+    /// Valid wire message exceeds static `ConnectionLimits` even on empty
+    /// queues (retrying cannot succeed).
+    Unfittable(LocalCapacityError),
+}
+
+impl From<MessageError> for InboundError {
+    fn from(value: MessageError) -> Self {
+        InboundError::Wire(value)
+    }
+}
+
+impl From<ChannelViolation> for InboundError {
+    fn from(value: ChannelViolation) -> Self {
+        InboundError::Violation(value)
+    }
 }
 
 impl fmt::Display for InboundError {
@@ -732,11 +919,56 @@ impl fmt::Display for InboundError {
         match self {
             InboundError::Wire(e) => write!(f, "invalid channel message: {e}"),
             InboundError::Violation(v) => Display::fmt(v, f),
+            InboundError::Backpressure(b) => Display::fmt(b, f),
+            InboundError::Unfittable(u) => Display::fmt(u, f),
         }
     }
 }
 
 impl core::error::Error for InboundError {}
+
+/// Error returned by [`ConnectionEngine::open`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectOpenError {
+    /// Opening limit or local channel-number exhaustion.
+    Opening(OpenError),
+    /// Outbound control queue is full; retry after draining [`ConnectionEngine::pop_outgoing`].
+    ControlQueueFull,
+    /// `CHANNEL_OPEN` message exceeds static `max_control_bytes` or `max_control_messages == 0`.
+    ControlPayloadTooLarge,
+    /// Drain queued application events before admitting a new open.
+    EventQueueFull,
+    /// Even the minimum establishment event cannot fit the configured limits.
+    EventPayloadTooLarge,
+}
+
+impl From<OpenError> for ConnectOpenError {
+    fn from(value: OpenError) -> Self {
+        ConnectOpenError::Opening(value)
+    }
+}
+
+impl fmt::Display for ConnectOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectOpenError::Opening(e) => Display::fmt(e, f),
+            ConnectOpenError::EventQueueFull => {
+                f.write_str("application channel event queue is full")
+            }
+            ConnectOpenError::EventPayloadTooLarge => {
+                f.write_str("establishment exceeds event capacity")
+            }
+            ConnectOpenError::ControlQueueFull => {
+                f.write_str("outbound channel control queue is full")
+            }
+            ConnectOpenError::ControlPayloadTooLarge => {
+                f.write_str("CHANNEL_OPEN exceeds configured max_control_bytes")
+            }
+        }
+    }
+}
+
+impl core::error::Error for ConnectOpenError {}
 
 /// Application command error on an existing [`ChannelHandle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -762,6 +994,12 @@ pub enum ChannelError {
     UnusablePacketLimit,
     /// Outgoing `want_reply = true` request limit reached.
     TooManyPendingRequests,
+    /// Outbound control or application event queue is temporarily full; drain
+    /// [`ConnectionEngine::pop_outgoing`] / [`ConnectionEngine::poll_event`] and retry.
+    ControlQueueFull,
+    /// Outbound control message or event exceeds static `max_control_bytes` /
+    /// `max_event_bytes`.
+    ControlPayloadTooLarge,
     /// An `exec` request is already pending or started on this channel.
     ExecAlreadyActive,
     /// Exit notification (`exit-status` / `exit-signal`) was already sent.
@@ -795,6 +1033,12 @@ impl fmt::Display for ChannelError {
             }
             ChannelError::TooManyPendingRequests => {
                 f.write_str("too many unanswered outgoing channel requests")
+            }
+            ChannelError::ControlQueueFull => {
+                f.write_str("outbound control or application event queue is full")
+            }
+            ChannelError::ControlPayloadTooLarge => {
+                f.write_str("control message or event exceeds configured byte capacity")
             }
             ChannelError::ExecAlreadyActive => {
                 f.write_str("exec already pending or started on this session channel")
@@ -933,6 +1177,7 @@ struct LiveChannel {
     queued_send_bytes: usize,
     queued_send_messages: usize,
     discarded_recv_bytes: usize,
+    deferred_consumed_bytes: usize,
     pending_local_replies: VecDeque<PendingLocalReply>,
     peer_reply_queue: VecDeque<PeerReplySlot>,
     local_exec: LocalExecState,
@@ -971,6 +1216,7 @@ struct LateClosing {
 struct QueuedOutgoing {
     origin: Option<ChannelHandle>,
     data_bytes: usize,
+    control_bytes: usize,
     is_data_msg: bool,
     msg: ChannelOutgoing,
 }
@@ -982,12 +1228,16 @@ pub struct ConnectionEngine {
     opening: OpeningEngine,
     channels: Vec<Option<LiveChannel>>,
     closing_late: Vec<LateClosing>,
+    deferred_grants: VecDeque<ChannelHandle>,
     outgoing: VecDeque<QueuedOutgoing>,
     events: VecDeque<ConnectionEvent>,
     total_recv_bytes: usize,
     total_recv_messages: usize,
     total_send_bytes: usize,
     total_send_messages: usize,
+    queued_control_messages: usize,
+    queued_control_bytes: usize,
+    queued_event_bytes: usize,
     total_pending_local_requests: usize,
     total_pending_peer_requests: usize,
     next_local_req_id: u64,
@@ -1003,12 +1253,16 @@ impl ConnectionEngine {
             limits,
             channels: Vec::new(),
             closing_late: Vec::new(),
+            deferred_grants: VecDeque::new(),
             outgoing: VecDeque::new(),
             events: VecDeque::new(),
             total_recv_bytes: 0,
             total_recv_messages: 0,
             total_send_bytes: 0,
             total_send_messages: 0,
+            queued_control_messages: 0,
+            queued_control_bytes: 0,
+            queued_event_bytes: 0,
             total_pending_local_requests: 0,
             total_pending_peer_requests: 0,
             next_local_req_id: 1,
@@ -1033,6 +1287,12 @@ impl ConnectionEngine {
     #[must_use]
     pub fn closing_late_channels(&self) -> usize {
         self.closing_late.len()
+    }
+
+    /// Cancelled outgoing opens still awaiting a late reply or eviction.
+    #[must_use]
+    pub fn tombstoned_channels(&self) -> usize {
+        self.opening.tombstones_len()
     }
 
     /// Active channel load (`live_channels() + closing_late_channels()`).
@@ -1089,6 +1349,32 @@ impl ConnectionEngine {
         self.total_pending_peer_requests
     }
 
+    /// Non-data control messages currently queued in `outgoing`.
+    #[must_use]
+    pub const fn queued_control_messages(&self) -> usize {
+        self.queued_control_messages
+    }
+
+    /// Encoded byte footprint of non-data control messages currently queued in
+    /// `outgoing`.
+    #[must_use]
+    pub const fn queued_control_bytes(&self) -> usize {
+        self.queued_control_bytes
+    }
+
+    /// Application events currently queued in `events`.
+    #[must_use]
+    pub fn queued_events(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Retained byte footprint of application events currently queued in
+    /// `events`.
+    #[must_use]
+    pub const fn queued_event_bytes(&self) -> usize {
+        self.queued_event_bytes
+    }
+
     /// Phase of `handle`, if live.
     #[must_use]
     pub fn phase(&self, handle: ChannelHandle) -> Option<Phase> {
@@ -1121,7 +1407,9 @@ impl ConnectionEngine {
 
     /// Pops the next application event in causal order.
     pub fn poll_event(&mut self) -> Option<ConnectionEvent> {
-        self.events.pop_front()
+        let ev = self.events.pop_front()?;
+        self.queued_event_bytes -= ev.retained_bytes();
+        Some(ev)
     }
 
     /// Inspects the front outgoing wire message without removing it.
@@ -1144,7 +1432,8 @@ impl ConnectionEngine {
     }
 
     /// Removes and returns the front outgoing wire message, releasing its
-    /// outbound data-queue accounting.
+    /// outbound queue accounting and flushing any deferred `WINDOW_ADJUST`s
+    /// for which control room is now available.
     pub fn pop_outgoing(&mut self) -> Option<ChannelOutgoing> {
         let item = self.outgoing.pop_front()?;
         if item.is_data_msg {
@@ -1156,6 +1445,10 @@ impl ConnectionEngine {
                     ch.queued_send_messages -= 1;
                 }
             }
+        } else {
+            self.queued_control_messages -= 1;
+            self.queued_control_bytes -= item.control_bytes;
+            self.flush_deferred_window_adjusts();
         }
         Some(item.msg)
     }
@@ -1168,13 +1461,34 @@ impl ConnectionEngine {
     // ----- opening lifecycle commands ---------------------------------------
 
     /// Opens an outgoing channel.
-    pub fn open(&mut self, params: OpenParams) -> Result<ChannelHandle, OpenError> {
+    pub fn open(&mut self, params: OpenParams) -> Result<ChannelHandle, ConnectOpenError> {
         if self.opening.pending_outgoing() >= self.limits.opening.max_pending_outgoing {
-            return Err(OpenError::TooManyPendingOutgoing);
+            return Err(OpenError::TooManyPendingOutgoing.into());
         }
         if self.active_channel_slots() >= self.limits.opening.max_channels {
-            return Err(OpenError::TooManyChannels);
+            return Err(OpenError::TooManyChannels.into());
         }
+        let open_bytes = 17usize
+            .saturating_add(params.channel_type.len())
+            .saturating_add(params.type_specific.len());
+        // Also gate admission across repeated loss/reuse with an undrained event queue.
+        let event = EVENT_BASE_BYTES.saturating_add(params.channel_type.len());
+        self.preflight_inbound(open_bytes, event)
+            .map_err(|err| match err {
+                InboundError::Unfittable(LocalCapacityError::ControlQueue) => {
+                    ConnectOpenError::ControlPayloadTooLarge
+                }
+                InboundError::Unfittable(LocalCapacityError::EventQueue) => {
+                    ConnectOpenError::EventPayloadTooLarge
+                }
+                InboundError::Backpressure(LocalBackpressure::ControlQueue) => {
+                    ConnectOpenError::ControlQueueFull
+                }
+                InboundError::Backpressure(LocalBackpressure::EventQueue) => {
+                    ConnectOpenError::EventQueueFull
+                }
+                _ => unreachable!("only checking control and event capacity"),
+            })?;
         let handle = self.opening.open(params)?;
         self.pull_opening_outgoing();
         Ok(handle)
@@ -1193,6 +1507,23 @@ impl ConnectionEngine {
         handle: ChannelHandle,
         params: AcceptParams,
     ) -> Result<(), ChannelError> {
+        match self.opening.phase(handle) {
+            None => return Err(ChannelError::Stale),
+            Some(Phase::PendingIncoming) => {}
+            Some(actual) => return Err(ChannelError::WrongPhase { actual }),
+        }
+        let type_len = self
+            .opening
+            .pending_incoming_type_len(handle)
+            .unwrap_or_default();
+        if self.opening.will_allocate_number() {
+            self.check_local_control(17usize.saturating_add(params.type_specific.len()))?;
+            // The confirmation tail is local, not part of the peer's event.
+            self.check_local_event(EVENT_BASE_BYTES.saturating_add(type_len))?;
+        } else {
+            self.check_local_control(17 + b"channel numbers exhausted".len())?;
+        }
+
         let ev = match self.opening.accept(handle, params) {
             Ok(ev) => ev,
             Err(e) => {
@@ -1212,6 +1543,13 @@ impl ConnectionEngine {
         reason_code: u32,
         description: Vec<u8>,
     ) -> Result<(), ChannelError> {
+        match self.opening.phase(handle) {
+            None => return Err(ChannelError::Stale),
+            Some(Phase::PendingIncoming) => {}
+            Some(actual) => return Err(ChannelError::WrongPhase { actual }),
+        }
+        let ctrl_bytes = 17usize.saturating_add(description.len());
+        self.check_local_control(ctrl_bytes)?;
         self.opening.refuse(handle, reason_code, description)?;
         self.pull_opening_outgoing();
         Ok(())
@@ -1304,6 +1642,7 @@ impl ConnectionEngine {
             self.outgoing.push_back(QueuedOutgoing {
                 origin: Some(handle),
                 data_bytes: len,
+                control_bytes: 0,
                 is_data_msg: true,
                 msg,
             });
@@ -1324,7 +1663,7 @@ impl ConnectionEngine {
             return Ok(ReadChunk::Empty);
         }
         let max_chan_bytes = self.limits.max_channel_recv_bytes;
-        let (result, consumed, popped_msg, bytes_taken, peer_number, can_grant, should_retire) = {
+        let (result, popped_msg, bytes_taken, can_grant, should_retire) = {
             let ch = self.live_mut(handle).expect("checked above");
             match ch.recv_queue.front_mut() {
                 None => {
@@ -1353,20 +1692,14 @@ impl ConnectionEngine {
                         ch.queued_recv_messages -= 1;
                     }
                     ch.queued_recv_bytes -= consumed;
-                    let can_grant = !ch.local_close_sent && !ch.wire_closed && !ch.peer_eof;
-                    let grant = if can_grant {
-                        ch.recv_window.replenish(consumed as u32)
-                    } else {
-                        0
-                    };
+                    let can_grant =
+                        consumed > 0 && !ch.local_close_sent && !ch.wire_closed && !ch.peer_eof;
                     let should_retire = ch.wire_closed && ch.recv_queue.is_empty();
                     (
                         ReadChunk::Data { stream, bytes },
-                        grant,
                         popped,
                         consumed,
-                        ch.peer_number,
-                        can_grant && grant > 0,
+                        can_grant,
                         should_retire,
                     )
                 }
@@ -1377,7 +1710,7 @@ impl ConnectionEngine {
         }
         self.total_recv_bytes -= bytes_taken;
         if can_grant {
-            self.push_or_coalesce_window_adjust(handle, peer_number, consumed);
+            self.schedule_grant(handle, bytes_taken);
         }
         if should_retire {
             self.finish_retirement(handle);
@@ -1396,7 +1729,7 @@ impl ConnectionEngine {
     ) -> Result<usize, ChannelError> {
         self.require_live(handle)?;
         let max_chan_bytes = self.limits.max_channel_recv_bytes;
-        let (discarded, popped_msgs, grant, peer_number, should_retire) = {
+        let (discarded, popped_msgs, can_grant, should_retire) = {
             let ch = self.live_mut(handle).expect("checked above");
             let mut left = max_bytes;
             let mut discarded = 0usize;
@@ -1425,19 +1758,15 @@ impl ConnectionEngine {
                 }
             }
             ch.queued_recv_bytes -= discarded;
-            let can_grant = !ch.local_close_sent && !ch.wire_closed && !ch.peer_eof;
-            let grant = if can_grant {
-                ch.recv_window.replenish(discarded as u32)
-            } else {
-                0
-            };
+            let can_grant =
+                discarded > 0 && !ch.local_close_sent && !ch.wire_closed && !ch.peer_eof;
             let should_retire = ch.wire_closed && ch.recv_queue.is_empty();
-            (discarded, popped_msgs, grant, ch.peer_number, should_retire)
+            (discarded, popped_msgs, can_grant, should_retire)
         };
         self.total_recv_messages -= popped_msgs;
         self.total_recv_bytes -= discarded;
-        if grant > 0 {
-            self.push_or_coalesce_window_adjust(handle, peer_number, grant);
+        if can_grant {
+            self.schedule_grant(handle, discarded);
         }
         if should_retire {
             self.finish_retirement(handle);
@@ -1455,6 +1784,8 @@ impl ConnectionEngine {
         command: &[u8],
         want_reply: bool,
     ) -> Result<Option<LocalRequestId>, ChannelError> {
+        self.require_live(handle)?;
+        self.check_local_control(18usize.saturating_add(command.len()))?;
         let max_chan_reqs = self.limits.max_channel_pending_requests;
         let max_tot_reqs = self.limits.max_total_pending_requests;
         let total_reqs = self.total_pending_local_requests;
@@ -1521,6 +1852,19 @@ impl ConnectionEngine {
     ) -> Result<Option<LocalRequestId>, ChannelError> {
         if matches!(request_type, b"exec" | b"exit-status" | b"exit-signal") {
             return Err(ChannelError::UnknownRequest);
+        }
+        self.require_live(handle)?;
+        self.check_local_control(
+            10usize
+                .saturating_add(request_type.len())
+                .saturating_add(type_specific.len()),
+        )?;
+        if want_reply
+            && (self.limits.max_events == 0
+                || EVENT_BASE_BYTES.saturating_add(request_type.len())
+                    > self.limits.max_event_bytes)
+        {
+            return Err(ChannelError::ControlPayloadTooLarge);
         }
         let max_chan_reqs = self.limits.max_channel_pending_requests;
         let max_tot_reqs = self.limits.max_total_pending_requests;
@@ -1642,6 +1986,8 @@ impl ConnectionEngine {
         handle: ChannelHandle,
         exit_status: u32,
     ) -> Result<(), ChannelError> {
+        self.require_live(handle)?;
+        self.check_local_control(10 + b"exit-status".len() + 4)?;
         let peer_number = {
             let ch = self.require_live_mut(handle)?;
             if ch.local_close_sent || ch.wire_closed {
@@ -1679,6 +2025,12 @@ impl ConnectionEngine {
         error_message: &[u8],
         language_tag: &[u8],
     ) -> Result<(), ChannelError> {
+        self.require_live(handle)?;
+        let cap = 13usize
+            .saturating_add(signal_name.len())
+            .saturating_add(error_message.len())
+            .saturating_add(language_tag.len());
+        self.check_local_control((10 + b"exit-signal".len()).saturating_add(cap))?;
         let peer_number = {
             let ch = self.require_live_mut(handle)?;
             if ch.local_close_sent || ch.wire_closed {
@@ -1693,7 +2045,6 @@ impl ConnectionEngine {
             ch.local_exit_sent = true;
             ch.peer_number
         };
-        let cap = 4 + signal_name.len() + 1 + 4 + error_message.len() + 4 + language_tag.len();
         let mut body = alloc::vec![0u8; cap];
         let n = ExitSignal {
             signal_name,
@@ -1717,6 +2068,8 @@ impl ConnectionEngine {
     /// accepted outbound data. Opposite-direction data and control messages
     /// continue normally, even at zero SSH window.
     pub fn send_eof(&mut self, handle: ChannelHandle) -> Result<(), ChannelError> {
+        self.require_live(handle)?;
+        self.check_local_control(5)?;
         let peer_number = {
             let ch = self.require_live_mut(handle)?;
             if ch.local_close_sent || ch.wire_closed {
@@ -1771,6 +2124,7 @@ impl ConnectionEngine {
                 (Some(ch.peer_number), ch.peer_closed, dropped, msgs)
             }
         };
+        self.cancel_grant(handle);
         self.total_recv_bytes -= dropped_bytes;
         self.total_recv_messages -= dropped_msgs;
         if let Some(peer_number) = send_close {
@@ -1800,7 +2154,10 @@ impl ConnectionEngine {
         }
         let lost = self.opening.transport_lost();
         self.closing_late.clear();
+        self.deferred_grants.clear();
         self.outgoing.clear();
+        self.queued_control_bytes = 0;
+        self.queued_control_messages = 0;
         self.total_recv_bytes = 0;
         self.total_recv_messages = 0;
         self.total_send_bytes = 0;
@@ -1814,7 +2171,7 @@ impl ConnectionEngine {
                     .get_mut(handle.index() as usize)
                     .and_then(Option::take)
                     .unwrap_or((None, 0));
-                self.events.push_back(ConnectionEvent::TransportLost {
+                self.push_event(ConnectionEvent::TransportLost {
                     handle,
                     phase,
                     exit,
@@ -1834,51 +2191,47 @@ impl ConnectionEngine {
         match num {
             msg::CHANNEL_OPEN => {
                 let m = ChannelOpen::decode(payload).map_err(InboundError::Wire)?;
-                self.handle_open(&m).map_err(InboundError::Violation)
+                self.handle_open(&m)
             }
             msg::CHANNEL_OPEN_CONFIRMATION => {
                 let m = ChannelOpenConfirmation::decode(payload).map_err(InboundError::Wire)?;
                 self.handle_open_confirmation(&m)
-                    .map_err(InboundError::Violation)
             }
             msg::CHANNEL_OPEN_FAILURE => {
                 let m = ChannelOpenFailure::decode(payload).map_err(InboundError::Wire)?;
                 self.handle_open_failure(&m)
-                    .map_err(InboundError::Violation)
             }
             msg::CHANNEL_WINDOW_ADJUST => {
                 let m = ChannelWindowAdjust::decode(payload).map_err(InboundError::Wire)?;
                 self.handle_window_adjust(&m)
-                    .map_err(InboundError::Violation)
             }
             msg::CHANNEL_DATA => {
                 let m = ChannelData::decode(payload).map_err(InboundError::Wire)?;
-                self.handle_data(&m).map_err(InboundError::Violation)
+                self.handle_data(&m)
             }
             msg::CHANNEL_EXTENDED_DATA => {
                 let m = ChannelExtendedData::decode(payload).map_err(InboundError::Wire)?;
                 self.handle_extended_data(&m)
-                    .map_err(InboundError::Violation)
             }
             msg::CHANNEL_EOF => {
                 let m = ChannelEof::decode(payload).map_err(InboundError::Wire)?;
-                self.handle_eof(&m).map_err(InboundError::Violation)
+                self.handle_eof(&m)
             }
             msg::CHANNEL_CLOSE => {
                 let m = ChannelClose::decode(payload).map_err(InboundError::Wire)?;
-                self.handle_close(&m).map_err(InboundError::Violation)
+                self.handle_close(&m)
             }
             msg::CHANNEL_REQUEST => {
                 let m = ChannelRequest::decode(payload).map_err(InboundError::Wire)?;
-                self.handle_request(&m).map_err(InboundError::Violation)
+                self.handle_request(&m)
             }
             msg::CHANNEL_SUCCESS => {
                 let m = ChannelSuccess::decode(payload).map_err(InboundError::Wire)?;
-                self.handle_success(&m).map_err(InboundError::Violation)
+                self.handle_success(&m)
             }
             msg::CHANNEL_FAILURE => {
                 let m = ChannelFailure::decode(payload).map_err(InboundError::Wire)?;
-                self.handle_failure(&m).map_err(InboundError::Violation)
+                self.handle_failure(&m)
             }
             found => Err(InboundError::Wire(MessageError::UnexpectedMessage {
                 expected: msg::CHANNEL_OPEN,
@@ -1888,36 +2241,33 @@ impl ConnectionEngine {
     }
 
     /// Handles a decoded `CHANNEL_OPEN` (`90`).
-    pub fn handle_open(&mut self, msg: &ChannelOpen<'_>) -> Result<(), ChannelViolation> {
+    pub fn handle_open(&mut self, msg: &ChannelOpen<'_>) -> Result<(), InboundError> {
         let peer_number = PeerNumber(msg.sender_channel);
-        if self.peer_in_closing_late(peer_number) {
-            return Err(ChannelViolation::Opening(
-                opening::Violation::DuplicatePeerNumber { peer_number },
-            ));
+        if self.peer_in_closing_late(peer_number) || self.opening_uses_peer(peer_number) {
+            return Err(
+                ChannelViolation::Opening(opening::Violation::DuplicatePeerNumber { peer_number })
+                    .into(),
+            );
         }
-        // Account for late-closing channels against `max_channels` while still
-        // checking peer-number uniqueness in `OpeningEngine` first.
-        if !self.closing_late.is_empty()
-            && self.active_channel_slots() >= self.limits.opening.max_channels
+        let event = EVENT_BASE_BYTES.saturating_add(msg.channel_type.len());
+        if self.active_channel_slots() >= self.limits.opening.max_channels
+            || self.pending_incoming() >= self.limits.opening.max_pending_incoming
         {
-            if self.opening_uses_peer(peer_number) {
-                return Err(ChannelViolation::Opening(
-                    opening::Violation::DuplicatePeerNumber { peer_number },
-                ));
-            }
+            let description = b"too many pending channels";
+            self.preflight_inbound(17 + description.len(), event)?;
             self.push_control_outgoing(ChannelOutgoing::OpenFailure {
                 recipient_channel: peer_number,
                 reason_code: tatami_ssh_wire::channel::open_failure_reason::RESOURCE_SHORTAGE,
-                description: b"too many pending channels".to_vec(),
+                description: description.to_vec(),
                 language_tag: Vec::new(),
             });
-            self.events
-                .push_back(ConnectionEvent::IncomingRefusedByLimit {
-                    peer_number,
-                    channel_type: msg.channel_type.to_vec(),
-                });
+            self.push_event(ConnectionEvent::IncomingRefusedByLimit {
+                peer_number,
+                channel_type: msg.channel_type.to_vec(),
+            });
             return Ok(());
         }
+        self.preflight_inbound(0, event.saturating_add(msg.type_specific.len()))?;
         let ev = self
             .opening
             .handle_open(msg)
@@ -1931,24 +2281,26 @@ impl ConnectionEngine {
     pub fn handle_open_confirmation(
         &mut self,
         msg: &ChannelOpenConfirmation<'_>,
-    ) -> Result<(), ChannelViolation> {
+    ) -> Result<(), InboundError> {
         let peer_number = PeerNumber(msg.sender_channel);
-        // Check recipient validity before peer-number collision if recipient
-        // itself is invalid, matching `OpeningEngine::handle_open_confirmation`.
+        let preview = self
+            .opening
+            .preview_open_confirmation(msg)
+            .map_err(ChannelViolation::Opening)?;
         if self.peer_in_closing_late(peer_number) {
-            // Only report DuplicatePeerNumber when recipient is a valid target.
-            match self
-                .opening
-                .lookup_local(LocalNumber(msg.recipient_channel))
-            {
-                LocalLookup::PendingOutgoing(_) | LocalLookup::Tombstoned => {
-                    return Err(ChannelViolation::Opening(
-                        opening::Violation::DuplicatePeerNumber { peer_number },
-                    ));
-                }
-                _ => {}
-            }
+            return Err(
+                ChannelViolation::Opening(opening::Violation::DuplicatePeerNumber { peer_number })
+                    .into(),
+            );
         }
+        let extra = match preview {
+            ConfirmationPreview::Pending { channel_type_len } => {
+                channel_type_len.saturating_add(msg.type_specific.len())
+            }
+            // The reciprocal CLOSE has reserved capacity, not a discretionary slot.
+            ConfirmationPreview::Tombstone => 0,
+        };
+        self.preflight_inbound(0, EVENT_BASE_BYTES.saturating_add(extra))?;
         let ev = self
             .opening
             .handle_open_confirmation(msg)
@@ -1962,7 +2314,16 @@ impl ConnectionEngine {
     pub fn handle_open_failure(
         &mut self,
         msg: &ChannelOpenFailure<'_>,
-    ) -> Result<(), ChannelViolation> {
+    ) -> Result<(), InboundError> {
+        let extra = match self
+            .opening
+            .preview_open_failure(msg)
+            .map_err(ChannelViolation::Opening)?
+        {
+            FailurePreview::Pending => msg.description.len().saturating_add(msg.language_tag.len()),
+            FailurePreview::Tombstone => 0,
+        };
+        self.preflight_inbound(0, EVENT_BASE_BYTES.saturating_add(extra))?;
         let ev = self
             .opening
             .handle_open_failure(msg)
@@ -1973,27 +2334,24 @@ impl ConnectionEngine {
     }
 
     /// Handles a decoded `CHANNEL_WINDOW_ADJUST` (`93`).
-    pub fn handle_window_adjust(
-        &mut self,
-        msg: &ChannelWindowAdjust,
-    ) -> Result<(), ChannelViolation> {
+    pub fn handle_window_adjust(&mut self, msg: &ChannelWindowAdjust) -> Result<(), InboundError> {
         match self.route_post_open(msg.recipient_channel)? {
             PostOpenTarget::Live(handle) => {
-                let ch = self.live_mut(handle).expect("routed live");
-                let unblocked = ch
-                    .send_window
-                    .adjust(msg.bytes_to_add)
-                    .map_err(|overflow| ChannelViolation::WindowOverflow {
+                let ch = self.live(handle).expect("routed live");
+                let mut next = ch.send_window;
+                let unblocked = next.adjust(msg.bytes_to_add).map_err(|overflow| {
+                    ChannelViolation::WindowOverflow {
                         recipient: msg.recipient_channel,
                         overflow,
-                    })?;
-                let peer_window = ch.send_window.available();
+                    }
+                })?;
                 if unblocked && !ch.local_close_sent {
-                    self.events.push_back(ConnectionEvent::WriteUnblocked {
+                    self.notify(ConnectionEvent::WriteUnblocked {
                         handle,
-                        peer_window,
-                    });
+                        peer_window: next.available(),
+                    })?;
                 }
+                self.live_mut(handle).expect("routed live").send_window = next;
                 Ok(())
             }
             PostOpenTarget::Late(idx) => {
@@ -2010,7 +2368,7 @@ impl ConnectionEngine {
     }
 
     /// Handles a decoded `CHANNEL_DATA` (`94`).
-    pub fn handle_data(&mut self, msg: &ChannelData<'_>) -> Result<(), ChannelViolation> {
+    pub fn handle_data(&mut self, msg: &ChannelData<'_>) -> Result<(), InboundError> {
         self.handle_inbound_bytes(msg.recipient_channel, DataStream::Normal, msg.data)
     }
 
@@ -2018,7 +2376,7 @@ impl ConnectionEngine {
     pub fn handle_extended_data(
         &mut self,
         msg: &ChannelExtendedData<'_>,
-    ) -> Result<(), ChannelViolation> {
+    ) -> Result<(), InboundError> {
         self.handle_inbound_bytes(
             msg.recipient_channel,
             DataStream::Extended(msg.data_type_code),
@@ -2031,7 +2389,7 @@ impl ConnectionEngine {
         recipient: u32,
         stream: DataStream,
         data: &[u8],
-    ) -> Result<(), ChannelViolation> {
+    ) -> Result<(), InboundError> {
         match self.route_post_open(recipient)? {
             PostOpenTarget::Live(handle) => {
                 let max_chan_bytes = self.limits.max_channel_recv_bytes;
@@ -2042,10 +2400,16 @@ impl ConnectionEngine {
                 let tot_msgs = self.total_recv_messages;
 
                 let (local_closing, added_entry) = {
-                    let ch = self.live_mut(handle).expect("routed live");
+                    let ch = self.live(handle).expect("routed live");
                     if ch.peer_eof {
-                        return Err(ChannelViolation::DataAfterEof { recipient });
+                        return Err(ChannelViolation::DataAfterEof { recipient }.into());
                     }
+                    ch.recv_window.check(data.len()).map_err(|violation| {
+                        ChannelViolation::InboundWindow {
+                            recipient,
+                            violation,
+                        }
+                    })?;
                     let coalesces = !data.is_empty()
                         && ch
                             .recv_queue
@@ -2062,15 +2426,20 @@ impl ConnectionEngine {
                             .checked_add(data.len())
                             .is_some_and(|n| n <= max_tot_bytes);
                         if !(fits_msgs && fits_chan_bytes && fits_tot_bytes) {
-                            return Err(ChannelViolation::ReceiveQueueFull { recipient });
+                            return Err(ChannelViolation::ReceiveQueueFull { recipient }.into());
                         }
                     }
+                    if !ch.local_close_sent {
+                        self.notify(ConnectionEvent::DataAvailable {
+                            handle,
+                            stream,
+                            len: data.len(),
+                        })?;
+                    }
+                    let ch = self.live_mut(handle).expect("routed live");
                     ch.recv_window
                         .check_and_debit(data.len())
-                        .map_err(|violation| ChannelViolation::InboundWindow {
-                            recipient,
-                            violation,
-                        })?;
+                        .expect("preflighted");
                     if ch.local_close_sent {
                         ch.discarded_recv_bytes += data.len();
                         (true, false)
@@ -2093,18 +2462,13 @@ impl ConnectionEngine {
                     if added_entry {
                         self.total_recv_messages += 1;
                     }
-                    self.events.push_back(ConnectionEvent::DataAvailable {
-                        handle,
-                        stream,
-                        len: data.len(),
-                    });
                 }
                 Ok(())
             }
             PostOpenTarget::Late(idx) => {
                 let late = &mut self.closing_late[idx];
                 if late.peer_eof {
-                    return Err(ChannelViolation::DataAfterEof { recipient });
+                    return Err(ChannelViolation::DataAfterEof { recipient }.into());
                 }
                 late.recv_window
                     .check_and_debit(data.len())
@@ -2118,22 +2482,21 @@ impl ConnectionEngine {
     }
 
     /// Handles a decoded `CHANNEL_EOF` (`96`).
-    pub fn handle_eof(&mut self, msg: &ChannelEof) -> Result<(), ChannelViolation> {
+    pub fn handle_eof(&mut self, msg: &ChannelEof) -> Result<(), InboundError> {
         match self.route_post_open(msg.recipient_channel)? {
             PostOpenTarget::Live(handle) => {
-                let local_closing = {
-                    let ch = self.live_mut(handle).expect("routed live");
-                    if ch.peer_eof {
-                        return Err(ChannelViolation::DuplicateEof {
-                            recipient: msg.recipient_channel,
-                        });
+                let ch = self.live(handle).expect("routed live");
+                if ch.peer_eof {
+                    return Err(ChannelViolation::DuplicateEof {
+                        recipient: msg.recipient_channel,
                     }
-                    ch.peer_eof = true;
-                    ch.local_close_sent
-                };
-                if !local_closing {
-                    self.events.push_back(ConnectionEvent::PeerEof { handle });
+                    .into());
                 }
+                if !ch.local_close_sent {
+                    self.notify(ConnectionEvent::PeerEof { handle })?;
+                }
+                self.live_mut(handle).expect("routed live").peer_eof = true;
+                self.cancel_grant(handle);
                 Ok(())
             }
             PostOpenTarget::Late(idx) => {
@@ -2141,7 +2504,8 @@ impl ConnectionEngine {
                 if late.peer_eof {
                     return Err(ChannelViolation::DuplicateEof {
                         recipient: msg.recipient_channel,
-                    });
+                    }
+                    .into());
                 }
                 late.peer_eof = true;
                 Ok(())
@@ -2150,7 +2514,7 @@ impl ConnectionEngine {
     }
 
     /// Handles a decoded `CHANNEL_CLOSE` (`97`).
-    pub fn handle_close(&mut self, msg: &ChannelClose) -> Result<(), ChannelViolation> {
+    pub fn handle_close(&mut self, msg: &ChannelClose) -> Result<(), InboundError> {
         match self.route_post_open(msg.recipient_channel)? {
             PostOpenTarget::Live(handle) => {
                 let (reciprocal, retire_now) = {
@@ -2168,6 +2532,7 @@ impl ConnectionEngine {
                     }
                     (reciprocal, ch.recv_queue.is_empty())
                 };
+                self.cancel_grant(handle);
                 if let Some(peer_number) = reciprocal {
                     self.push_control_outgoing(ChannelOutgoing::Close {
                         recipient_channel: peer_number,
@@ -2189,8 +2554,7 @@ impl ConnectionEngine {
                     };
                     self.total_pending_local_requests -= local_reqs;
                     self.total_pending_peer_requests -= peer_reqs;
-                    self.events
-                        .push_back(ConnectionEvent::PeerClosed { handle });
+                    self.push_event(ConnectionEvent::PeerClosed { handle });
                 }
                 Ok(())
             }
@@ -2202,7 +2566,7 @@ impl ConnectionEngine {
     }
 
     /// Handles a decoded `CHANNEL_REQUEST` (`98`).
-    pub fn handle_request(&mut self, msg: &ChannelRequest<'_>) -> Result<(), ChannelViolation> {
+    pub fn handle_request(&mut self, msg: &ChannelRequest<'_>) -> Result<(), InboundError> {
         let recipient = msg.recipient_channel;
         let parsed = msg
             .parse_known()
@@ -2215,169 +2579,117 @@ impl ConnectionEngine {
                     KnownChannelRequest::ExitStatus(_) | KnownChannelRequest::ExitSignal(_)
                 ) && msg.want_reply
                 {
-                    return Err(ChannelViolation::InvalidExitRequest { recipient });
+                    return Err(ChannelViolation::InvalidExitRequest { recipient }.into());
                 }
                 // We already sent CHANNEL_CLOSE for this cancelled channel;
                 // RFC 4254 §5.3 forbids sending CHANNEL_FAILURE afterwards.
                 Ok(())
             }
             PostOpenTarget::Live(handle) => {
-                let max_chan_reqs = self.limits.max_channel_pending_requests;
-                let max_tot_reqs = self.limits.max_total_pending_requests;
-                let tot_peer_reqs = self.total_pending_peer_requests;
-                let next_req_id = PeerRequestId(self.next_peer_req_id);
-
-                match parsed {
-                    KnownChannelRequest::ExitStatus(ExitStatus { exit_status }) => {
-                        if msg.want_reply {
-                            return Err(ChannelViolation::InvalidExitRequest { recipient });
+                let ch = self.live(handle).expect("routed live");
+                let command = match parsed {
+                    KnownChannelRequest::ExitStatus(_) | KnownChannelRequest::ExitSignal(_) => {
+                        if msg.want_reply || !ch.is_session() || ch.process_exit.is_some() {
+                            return Err(ChannelViolation::InvalidExitRequest { recipient }.into());
                         }
-                        let ch = self.live_mut(handle).expect("routed live");
-                        if !ch.is_session() || ch.process_exit.is_some() {
-                            return Err(ChannelViolation::InvalidExitRequest { recipient });
-                        }
-                        let exit = ProcessExit::Status(exit_status);
-                        ch.process_exit = Some(exit.clone());
-                        self.events
-                            .push_back(ConnectionEvent::ProcessExit { handle, exit });
-                        Ok(())
-                    }
-                    KnownChannelRequest::ExitSignal(sig) => {
-                        if msg.want_reply {
-                            return Err(ChannelViolation::InvalidExitRequest { recipient });
-                        }
-                        let ch = self.live_mut(handle).expect("routed live");
-                        if !ch.is_session() || ch.process_exit.is_some() {
-                            return Err(ChannelViolation::InvalidExitRequest { recipient });
-                        }
-                        let exit = ProcessExit::Signal {
-                            signal_name: sig.signal_name.to_vec(),
-                            core_dumped: sig.core_dumped,
-                            error_message: sig.error_message.to_vec(),
-                            language_tag: sig.language_tag.to_vec(),
+                        let exit = match parsed {
+                            KnownChannelRequest::ExitStatus(status) => {
+                                self.preflight_inbound(0, EVENT_BASE_BYTES)?;
+                                ProcessExit::Status(status.exit_status)
+                            }
+                            KnownChannelRequest::ExitSignal(sig) => {
+                                let cost = EVENT_BASE_BYTES
+                                    .saturating_add(sig.signal_name.len())
+                                    .saturating_add(sig.error_message.len())
+                                    .saturating_add(sig.language_tag.len());
+                                self.preflight_inbound(0, cost)?;
+                                ProcessExit::Signal {
+                                    signal_name: sig.signal_name.to_vec(),
+                                    core_dumped: sig.core_dumped,
+                                    error_message: sig.error_message.to_vec(),
+                                    language_tag: sig.language_tag.to_vec(),
+                                }
+                            }
+                            _ => unreachable!(),
                         };
-                        ch.process_exit = Some(exit.clone());
-                        self.events
-                            .push_back(ConnectionEvent::ProcessExit { handle, exit });
-                        Ok(())
+                        self.live_mut(handle).expect("routed live").process_exit =
+                            Some(exit.clone());
+                        self.push_event(ConnectionEvent::ProcessExit { handle, exit });
+                        return Ok(());
                     }
-                    KnownChannelRequest::Exec(ExecRequest { command }) => {
-                        let mut immediate_failure = None;
-                        let mut emit_exec = false;
-                        {
-                            let ch = self.live_mut(handle).expect("routed live");
-                            if ch.local_close_sent {
-                                return Ok(());
-                            }
-                            if msg.want_reply
-                                && (ch.peer_reply_queue.len() >= max_chan_reqs
-                                    || tot_peer_reqs >= max_tot_reqs)
-                            {
-                                return Err(ChannelViolation::TooManyPendingPeerRequests {
-                                    recipient,
-                                });
-                            }
-                            if ch.is_session() && ch.peer_exec == PeerExecState::Idle {
-                                ch.peer_exec = PeerExecState::AwaitingDecision {
-                                    id: next_req_id,
-                                    want_reply: msg.want_reply,
-                                };
-                                if msg.want_reply {
-                                    ch.peer_reply_queue
-                                        .push_back(PeerReplySlot::AwaitingApp(next_req_id));
-                                }
-                                emit_exec = true;
-                            } else if msg.want_reply {
-                                if ch.peer_reply_queue.is_empty() {
-                                    immediate_failure = Some(ch.peer_number);
-                                } else {
-                                    ch.peer_reply_queue.push_back(PeerReplySlot::Ready(false));
-                                }
-                            }
-                        }
-                        if emit_exec {
-                            self.next_peer_req_id += 1;
-                            if msg.want_reply {
-                                self.total_pending_peer_requests += 1;
-                            }
-                            self.events.push_back(ConnectionEvent::ExecRequested {
-                                handle,
-                                request_id: next_req_id,
-                                command: command.to_vec(),
-                                want_reply: msg.want_reply,
-                            });
-                        } else {
-                            if msg.want_reply && immediate_failure.is_none() {
-                                self.total_pending_peer_requests += 1;
-                            }
-                            if let Some(peer_number) = immediate_failure {
-                                self.push_control_outgoing(ChannelOutgoing::Failure {
-                                    recipient_channel: peer_number,
-                                });
-                            }
-                            self.events.push_back(ConnectionEvent::UnsupportedRequest {
-                                handle,
-                                request_type: b"exec".to_vec(),
-                                replied_failure: msg.want_reply,
-                            });
-                        }
-                        Ok(())
+                    KnownChannelRequest::Exec(exec)
+                        if ch.is_session() && ch.peer_exec == PeerExecState::Idle =>
+                    {
+                        Some(exec.command)
                     }
-                    KnownChannelRequest::Unknown { request_type, .. } => {
-                        let mut immediate_failure = None;
-                        let mut queued_behind_awaiting = false;
-                        let local_closing = {
-                            let ch = self.live_mut(handle).expect("routed live");
-                            if ch.local_close_sent {
-                                true
-                            } else {
-                                if msg.want_reply {
-                                    if ch.peer_reply_queue.len() >= max_chan_reqs
-                                        || tot_peer_reqs >= max_tot_reqs
-                                    {
-                                        return Err(ChannelViolation::TooManyPendingPeerRequests {
-                                            recipient,
-                                        });
-                                    }
-                                    if ch.peer_reply_queue.is_empty() {
-                                        immediate_failure = Some(ch.peer_number);
-                                    } else {
-                                        ch.peer_reply_queue.push_back(PeerReplySlot::Ready(false));
-                                        queued_behind_awaiting = true;
-                                    }
-                                }
-                                false
-                            }
-                        };
-                        if !local_closing {
-                            if queued_behind_awaiting {
-                                self.total_pending_peer_requests += 1;
-                            }
-                            if let Some(peer_number) = immediate_failure {
-                                self.push_control_outgoing(ChannelOutgoing::Failure {
-                                    recipient_channel: peer_number,
-                                });
-                            }
-                            self.events.push_back(ConnectionEvent::UnsupportedRequest {
-                                handle,
-                                request_type: request_type.to_vec(),
-                                replied_failure: msg.want_reply,
-                            });
-                        }
-                        Ok(())
-                    }
+                    _ => None,
+                };
+                if ch.local_close_sent {
+                    return Ok(());
                 }
+                let deferred =
+                    msg.want_reply && (command.is_some() || !ch.peer_reply_queue.is_empty());
+                if deferred
+                    && (ch.peer_reply_queue.len() >= self.limits.max_channel_pending_requests
+                        || self.total_pending_peer_requests
+                            >= self.limits.max_total_pending_requests)
+                {
+                    return Err(ChannelViolation::TooManyPendingPeerRequests { recipient }.into());
+                }
+                // Require headroom even for deferred replies: repeated application
+                // refusals must not continually refill the reserved reply slots.
+                let extra = command.unwrap_or(msg.request_type).len();
+                self.preflight_inbound(
+                    if msg.want_reply { 5 } else { 0 },
+                    EVENT_BASE_BYTES.saturating_add(extra),
+                )?;
+                let peer_number = ch.peer_number;
+                let reply = if let Some(command) = command {
+                    let request_id = PeerRequestId(self.next_peer_req_id);
+                    self.next_peer_req_id += 1;
+                    self.live_mut(handle).expect("routed live").peer_exec =
+                        PeerExecState::AwaitingDecision {
+                            id: request_id,
+                            want_reply: msg.want_reply,
+                        };
+                    self.push_event(ConnectionEvent::ExecRequested {
+                        handle,
+                        request_id,
+                        command: command.to_vec(),
+                        want_reply: msg.want_reply,
+                    });
+                    PeerReplySlot::AwaitingApp(request_id)
+                } else {
+                    self.push_event(ConnectionEvent::UnsupportedRequest {
+                        handle,
+                        request_type: msg.request_type.to_vec(),
+                        replied_failure: msg.want_reply,
+                    });
+                    PeerReplySlot::Ready(false)
+                };
+                if deferred {
+                    self.live_mut(handle)
+                        .expect("routed live")
+                        .peer_reply_queue
+                        .push_back(reply);
+                    self.total_pending_peer_requests += 1;
+                } else if msg.want_reply {
+                    self.push_control_outgoing(ChannelOutgoing::Failure {
+                        recipient_channel: peer_number,
+                    });
+                }
+                Ok(())
             }
         }
     }
 
     /// Handles a decoded `CHANNEL_SUCCESS` (`99`).
-    pub fn handle_success(&mut self, msg: &ChannelSuccess) -> Result<(), ChannelViolation> {
+    pub fn handle_success(&mut self, msg: &ChannelSuccess) -> Result<(), InboundError> {
         self.handle_request_reply(msg.recipient_channel, true)
     }
 
     /// Handles a decoded `CHANNEL_FAILURE` (`100`).
-    pub fn handle_failure(&mut self, msg: &ChannelFailure) -> Result<(), ChannelViolation> {
+    pub fn handle_failure(&mut self, msg: &ChannelFailure) -> Result<(), InboundError> {
         self.handle_request_reply(msg.recipient_channel, false)
     }
 
@@ -2385,15 +2697,27 @@ impl ConnectionEngine {
         &mut self,
         recipient: u32,
         succeeded: bool,
-    ) -> Result<(), ChannelViolation> {
+    ) -> Result<(), InboundError> {
         match self.route_post_open(recipient)? {
-            PostOpenTarget::Late(_) => Err(ChannelViolation::UnexpectedRequestReply { recipient }),
+            PostOpenTarget::Late(_) => {
+                Err(ChannelViolation::UnexpectedRequestReply { recipient }.into())
+            }
             PostOpenTarget::Live(handle) => {
                 let (pending, local_closing) = {
+                    let ch = self.live(handle).expect("routed live");
+                    let pending = ch
+                        .pending_local_replies
+                        .front()
+                        .ok_or(ChannelViolation::UnexpectedRequestReply { recipient })?;
+                    if !ch.local_close_sent {
+                        let extra = match &pending.kind {
+                            LocalRequestKind::Exec => 0,
+                            LocalRequestKind::Custom(name) => name.len(),
+                        };
+                        self.preflight_inbound(0, EVENT_BASE_BYTES.saturating_add(extra))?;
+                    }
                     let ch = self.live_mut(handle).expect("routed live");
-                    let Some(pending) = ch.pending_local_replies.pop_front() else {
-                        return Err(ChannelViolation::UnexpectedRequestReply { recipient });
-                    };
+                    let pending = ch.pending_local_replies.pop_front().expect("checked above");
                     if ch.local_exec == LocalExecState::PendingReply(pending.id) {
                         ch.local_exec = if succeeded {
                             LocalExecState::Started
@@ -2405,7 +2729,7 @@ impl ConnectionEngine {
                 };
                 self.total_pending_local_requests -= 1;
                 if !local_closing {
-                    self.events.push_back(ConnectionEvent::RequestReply {
+                    self.push_event(ConnectionEvent::RequestReply {
                         handle,
                         request_id: pending.id,
                         kind: pending.kind,
@@ -2420,56 +2744,190 @@ impl ConnectionEngine {
     // ----- internal helpers -------------------------------------------------
 
     fn pull_opening_outgoing(&mut self) {
-        while let Some(msg) = self.opening.next_outgoing() {
+        while let Some(mut msg) = self.opening.next_outgoing() {
+            // These vectors may have come from a caller with arbitrarily large
+            // spare capacity. Retain only the bytes charged to the queue.
+            match &mut msg {
+                opening::Outgoing::Open {
+                    channel_type,
+                    type_specific,
+                    ..
+                } => {
+                    channel_type.shrink_to_fit();
+                    type_specific.shrink_to_fit();
+                }
+                opening::Outgoing::OpenConfirmation { type_specific, .. } => {
+                    type_specific.shrink_to_fit()
+                }
+                opening::Outgoing::OpenFailure {
+                    description,
+                    language_tag,
+                    ..
+                } => {
+                    description.shrink_to_fit();
+                    language_tag.shrink_to_fit();
+                }
+            }
             self.push_control_outgoing(msg.into());
         }
     }
 
+    // Zero means no output of this kind. Check both static bounds before
+    // reporting pressure: draining cannot make an oversized response fit.
+    fn preflight_inbound(&self, control: usize, event: usize) -> Result<(), InboundError> {
+        let lim = &self.limits;
+        if control != 0 && (lim.max_control_messages == 0 || control > lim.max_control_bytes) {
+            return Err(InboundError::Unfittable(LocalCapacityError::ControlQueue));
+        }
+        if event != 0 && (lim.max_events == 0 || event > lim.max_event_bytes) {
+            return Err(InboundError::Unfittable(LocalCapacityError::EventQueue));
+        }
+        if control != 0
+            && (self.queued_control_messages >= lim.max_control_messages
+                || self.queued_control_bytes > lim.max_control_bytes - control)
+        {
+            return Err(InboundError::Backpressure(LocalBackpressure::ControlQueue));
+        }
+        if event != 0
+            && (self.events.len() >= lim.max_events
+                || self.queued_event_bytes > lim.max_event_bytes - event)
+        {
+            return Err(InboundError::Backpressure(LocalBackpressure::EventQueue));
+        }
+        Ok(())
+    }
+
+    fn local_pressure(err: InboundError) -> ChannelError {
+        match err {
+            InboundError::Backpressure(_) => ChannelError::ControlQueueFull,
+            InboundError::Unfittable(_) => ChannelError::ControlPayloadTooLarge,
+            _ => unreachable!("queue preflight cannot reject wire input"),
+        }
+    }
+
+    fn check_local_control(&self, bytes: usize) -> Result<(), ChannelError> {
+        self.preflight_inbound(bytes, 0)
+            .map_err(Self::local_pressure)
+    }
+
+    fn check_local_event(&self, bytes: usize) -> Result<(), ChannelError> {
+        self.preflight_inbound(0, bytes)
+            .map_err(Self::local_pressure)
+    }
+
     fn push_control_outgoing(&mut self, msg: ChannelOutgoing) {
+        let control_bytes = msg.encoded_len();
+        self.queued_control_messages += 1;
+        self.queued_control_bytes += control_bytes;
         self.outgoing.push_back(QueuedOutgoing {
             origin: None,
             data_bytes: 0,
+            control_bytes,
             is_data_msg: false,
             msg,
         });
     }
 
-    /// Coalesces consecutive `WINDOW_ADJUST` credits into the back of
-    /// `self.outgoing` when it belongs to the same `handle` and is not the
-    /// front element (leaving index `0` immutable for [`Self::peek_outgoing`]).
-    fn push_or_coalesce_window_adjust(
-        &mut self,
-        handle: ChannelHandle,
-        peer_number: PeerNumber,
-        grant: u32,
-    ) {
-        debug_assert!(grant > 0);
-        if self.outgoing.len() > 1 {
-            if let Some(back) = self.outgoing.back_mut() {
-                if back.origin == Some(handle) {
-                    if let ChannelOutgoing::WindowAdjust {
-                        recipient_channel,
-                        bytes_to_add,
-                    } = &mut back.msg
-                    {
-                        debug_assert_eq!(*recipient_channel, peer_number);
-                        if let Some(sum) = bytes_to_add.checked_add(grant) {
-                            *bytes_to_add = sum;
-                            return;
-                        }
-                    }
+    fn push_event(&mut self, event: ConnectionEvent) {
+        self.queued_event_bytes += event.retained_bytes();
+        self.events.push_back(event);
+    }
+
+    // Only adjacent wakeups can merge, never across a different stream,
+    // an empty message or another event. Call after all other checks pass.
+    fn notify(&mut self, event: ConnectionEvent) -> Result<(), InboundError> {
+        use ConnectionEvent::{DataAvailable, WriteUnblocked};
+        match (self.events.back_mut(), &event) {
+            (
+                Some(DataAvailable {
+                    handle,
+                    stream,
+                    len,
+                }),
+                DataAvailable {
+                    handle: h,
+                    stream: s,
+                    len: n,
+                },
+            ) if handle == h && stream == s && *len != 0 && *n != 0 => {
+                if let Some(sum) = len.checked_add(*n) {
+                    *len = sum;
+                    return Ok(());
                 }
             }
+            (
+                Some(WriteUnblocked {
+                    handle,
+                    peer_window,
+                }),
+                WriteUnblocked {
+                    handle: h,
+                    peer_window: n,
+                },
+            ) if handle == h => {
+                *peer_window = *n;
+                return Ok(());
+            }
+            _ => {}
         }
-        self.outgoing.push_back(QueuedOutgoing {
-            origin: Some(handle),
-            data_bytes: 0,
-            is_data_msg: false,
-            msg: ChannelOutgoing::WindowAdjust {
-                recipient_channel: peer_number,
-                bytes_to_add: grant,
-            },
-        });
+        self.preflight_inbound(0, event.retained_bytes())?;
+        self.push_event(event);
+        Ok(())
+    }
+
+    fn cancel_grant(&mut self, handle: ChannelHandle) {
+        let ch = self.live_mut(handle).expect("live until retirement");
+        if ch.deferred_consumed_bytes != 0 {
+            ch.deferred_consumed_bytes = 0;
+            self.deferred_grants.retain(|h| *h != handle);
+        }
+    }
+
+    fn schedule_grant(&mut self, handle: ChannelHandle, consumed: usize) {
+        let ch = self.live_mut(handle).expect("consumed on live channel");
+        ch.deferred_consumed_bytes += consumed;
+        if ch.deferred_consumed_bytes == consumed {
+            self.deferred_grants.push_back(handle);
+        }
+        self.flush_deferred_window_adjusts();
+    }
+
+    // One entry per live channel, in order of first uncredited consumption.
+    // Do not restore advertised credit until its adjustment has a queue slot.
+    fn flush_deferred_window_adjusts(&mut self) {
+        while let Some(&handle) = self.deferred_grants.front() {
+            let ch = self.live(handle).expect("closed channels cancel grants");
+            let grant = ch.deferred_consumed_bytes as u32;
+            let recipient_channel = ch.peer_number;
+            // The front intent is immutable even after a short-buffer retry.
+            let merged = self.outgoing.len() > 1
+                && self.outgoing.back_mut().is_some_and(|back| {
+                    if back.origin == Some(handle) {
+                        if let ChannelOutgoing::WindowAdjust { bytes_to_add, .. } = &mut back.msg {
+                            if let Some(sum) = bytes_to_add.checked_add(grant) {
+                                *bytes_to_add = sum;
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+            if !merged {
+                if self.check_local_control(9).is_err() {
+                    break;
+                }
+                self.push_control_outgoing(ChannelOutgoing::WindowAdjust {
+                    recipient_channel,
+                    bytes_to_add: grant,
+                });
+                self.outgoing.back_mut().expect("just queued").origin = Some(handle);
+            }
+            self.deferred_grants.pop_front();
+            let ch = self.live_mut(handle).expect("live grant");
+            let restored = ch.recv_window.replenish(grant);
+            debug_assert_eq!(restored, grant);
+            ch.deferred_consumed_bytes = 0;
+        }
     }
 
     fn ingest_opening_event(&mut self, ev: opening::Event) {
@@ -2481,7 +2939,7 @@ impl ConnectionEngine {
                 peer,
                 type_specific,
             } => {
-                self.events.push_back(ConnectionEvent::IncomingOpen {
+                self.push_event(ConnectionEvent::IncomingOpen {
                     handle,
                     channel_type,
                     peer_number,
@@ -2511,6 +2969,7 @@ impl ConnectionEngine {
                     queued_send_bytes: 0,
                     queued_send_messages: 0,
                     discarded_recv_bytes: 0,
+                    deferred_consumed_bytes: 0,
                     pending_local_replies: VecDeque::new(),
                     peer_reply_queue: VecDeque::new(),
                     local_exec: LocalExecState::Idle,
@@ -2523,7 +2982,7 @@ impl ConnectionEngine {
                     peer_closed: false,
                     wire_closed: false,
                 });
-                self.events.push_back(ConnectionEvent::Established {
+                self.push_event(ConnectionEvent::Established {
                     handle,
                     channel_type: est.channel_type,
                     local_number: est.local_number,
@@ -2539,7 +2998,7 @@ impl ConnectionEngine {
                 description,
                 language_tag,
             } => {
-                self.events.push_back(ConnectionEvent::Refused {
+                self.push_event(ConnectionEvent::Refused {
                     handle,
                     reason_code,
                     description,
@@ -2550,11 +3009,10 @@ impl ConnectionEngine {
                 peer_number,
                 channel_type,
             } => {
-                self.events
-                    .push_back(ConnectionEvent::IncomingRefusedByLimit {
-                        peer_number,
-                        channel_type,
-                    });
+                self.push_event(ConnectionEvent::IncomingRefusedByLimit {
+                    peer_number,
+                    channel_type,
+                });
             }
             opening::Event::LateReply {
                 local_number,
@@ -2579,7 +3037,7 @@ impl ConnectionEngine {
                         recipient_channel: *peer_number,
                     });
                 }
-                self.events.push_back(ConnectionEvent::LateReply {
+                self.push_event(ConnectionEvent::LateReply {
                     local_number,
                     reply,
                 });
@@ -2626,7 +3084,7 @@ impl ConnectionEngine {
         }
         let retired = self.opening.retire_established(handle);
         debug_assert!(retired);
-        self.events.push_back(ConnectionEvent::Closed {
+        self.push_event(ConnectionEvent::Closed {
             handle,
             exit: ch.process_exit,
             discarded_recv_bytes: ch.discarded_recv_bytes,
@@ -2897,5 +3355,48 @@ mod tests {
         // Transport loss releases all remaining backing storage immediately.
         engine.transport_lost();
         assert_eq!(engine.retained_recv_storage(), (0, 0));
+    }
+
+    #[test]
+    fn coalesced_data_notifications_do_not_multiply_when_event_consumer_stalls() {
+        let mut engine = ConnectionEngine::new(ConnectionLimits::default());
+        let _h = engine
+            .open(OpenParams {
+                channel_type: b"session".to_vec(),
+                local: Credit {
+                    initial_window_size: 256,
+                    maximum_packet_size: 256,
+                },
+                type_specific: Vec::new(),
+            })
+            .unwrap();
+        let _ = engine.pop_outgoing();
+        engine
+            .handle_open_confirmation(&ChannelOpenConfirmation {
+                recipient_channel: 0,
+                sender_channel: 1,
+                initial_window_size: 256,
+                maximum_packet_size: 256,
+                type_specific: b"",
+            })
+            .unwrap();
+        while engine.poll_event().is_some() {}
+
+        // Send 50 consecutive 1-byte Normal chunks while the event consumer is stalled.
+        for b in 0..50u8 {
+            engine
+                .handle_data(&ChannelData {
+                    recipient_channel: 0,
+                    data: &[b],
+                })
+                .unwrap();
+        }
+        assert_eq!(engine.queued_events(), 1);
+        assert_eq!(engine.queued_event_bytes(), EVENT_BASE_BYTES);
+        assert!(matches!(
+            engine.poll_event(),
+            Some(ConnectionEvent::DataAvailable { len: 50, .. })
+        ));
+        assert_eq!(engine.queued_event_bytes(), 0);
     }
 }

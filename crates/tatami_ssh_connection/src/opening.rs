@@ -465,6 +465,20 @@ pub struct EstablishedChannel {
     pub peer_type_specific: Vec<u8>,
 }
 
+/// Read-only preview of `handle_open_confirmation` for preflight checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmationPreview {
+    Pending { channel_type_len: usize },
+    Tombstone,
+}
+
+/// Read-only preview of `handle_open_failure` for preflight checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailurePreview {
+    Pending,
+    Tombstone,
+}
+
 /// Classification of a `recipient channel` for post-open channel messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalLookup {
@@ -654,6 +668,55 @@ impl OpeningEngine {
 
     pub(crate) fn has_peer_number(&self, peer_number: PeerNumber) -> bool {
         self.peer_number_in_use(peer_number)
+    }
+
+    pub(crate) fn tombstones_len(&self) -> usize {
+        self.tombstones.len()
+    }
+
+    pub(crate) const fn will_allocate_number(&self) -> bool {
+        !self.numbers_exhausted
+    }
+
+    pub(crate) fn pending_incoming_type_len(&self, handle: ChannelHandle) -> Option<usize> {
+        match self.get(handle)? {
+            State::PendingIncoming { channel_type, .. } => Some(channel_type.len()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn preview_open_confirmation(
+        &self,
+        msg: &ChannelOpenConfirmation<'_>,
+    ) -> Result<ConfirmationPreview, Violation> {
+        let peer_number = PeerNumber(msg.sender_channel);
+        let target = self.locate_reply(msg.recipient_channel)?;
+        if self.peer_number_in_use(peer_number) {
+            return Err(Violation::DuplicatePeerNumber { peer_number });
+        }
+        match target {
+            ReplyTarget::Pending(handle) => match self.get(handle) {
+                Some(State::PendingOutgoing { channel_type, .. }) => {
+                    Ok(ConfirmationPreview::Pending {
+                        channel_type_len: channel_type.len(),
+                    })
+                }
+                _ => Err(Violation::UnknownRecipient {
+                    recipient: msg.recipient_channel,
+                }),
+            },
+            ReplyTarget::Tombstone(_) => Ok(ConfirmationPreview::Tombstone),
+        }
+    }
+
+    pub(crate) fn preview_open_failure(
+        &self,
+        msg: &ChannelOpenFailure<'_>,
+    ) -> Result<FailurePreview, Violation> {
+        match self.locate_reply(msg.recipient_channel)? {
+            ReplyTarget::Pending(_) => Ok(FailurePreview::Pending),
+            ReplyTarget::Tombstone(_) => Ok(FailurePreview::Tombstone),
+        }
     }
 
     // ----- application commands -------------------------------------------------

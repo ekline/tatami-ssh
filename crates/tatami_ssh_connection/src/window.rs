@@ -226,8 +226,8 @@ impl RecvWindow {
     }
 
     /// Validates inbound payload length against `maximum_packet_size` and
-    /// `available` without mutating state on failure, then debits `available`.
-    pub fn check_and_debit(&mut self, payload_len: usize) -> Result<u32, InboundWindowViolation> {
+    /// `available` without mutating state.
+    pub fn check(&self, payload_len: usize) -> Result<u32, InboundWindowViolation> {
         let len = match u32::try_from(payload_len) {
             Ok(n) => n,
             Err(_) => {
@@ -249,6 +249,13 @@ impl RecvWindow {
                 available: self.available,
             });
         }
+        Ok(len)
+    }
+
+    /// Validates inbound payload length against `maximum_packet_size` and
+    /// `available` without mutating state on failure, then debits `available`.
+    pub fn check_and_debit(&mut self, payload_len: usize) -> Result<u32, InboundWindowViolation> {
+        let len = self.check(payload_len)?;
         self.available -= len;
         Ok(len)
     }
