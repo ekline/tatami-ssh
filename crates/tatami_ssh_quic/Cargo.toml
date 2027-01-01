@@ -28,6 +28,7 @@ quinn-backend = [
     "std",
     "dep:quinn-proto",
     "dep:rustls",
+    "dep:rustls-webpki",
     "dep:rustls-pki-types",
     "dep:rcgen",
     "dep:ring",
@@ -52,8 +53,11 @@ tatami_ssh_wire = { workspace = true, features = ["alloc"] }
 tatami_ssh_keys = { workspace = true }
 tatami_ssh_auth = { workspace = true }
 tatami_ssh_connection = { workspace = true }
-quinn-proto = { version = "0.11.18", default-features = false, features = ["rustls-ring", "ring"], optional = true }
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring", "ring"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+# Not used directly: rustls 0.23 accepts webpki 0.103.14, so this raises the
+# floor past RUSTSEC-2026-0382 for downstream lockfiles too.
+rustls-webpki = { version = "0.103.16", default-features = false, optional = true }
 rustls-pki-types = { version = "1.15", default-features = false, features = ["std"], optional = true }
 rcgen = { version = "0.13.2", default-features = false, features = ["ring", "pem"], optional = true }
 ring = { version = "0.17.14", default-features = false, optional = true }
