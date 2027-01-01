@@ -1044,86 +1044,47 @@ impl fmt::Display for ChannelError {
 
 impl core::error::Error for ChannelError {}
 
-/// Minimum consumed prefix before an un-appended [`RecvEntry`] compacts during
-/// incremental reads, keeping single-byte reads `O(1)` amortized.
-const COMPACT_MIN_PREFIX: usize = 64;
-
 #[derive(Clone, Debug)]
 struct RecvEntry {
     stream: DataStream,
-    bytes: Vec<u8>,
-    offset: usize,
+    // A full entry can alternate a one-byte read and append indefinitely.
+    // Reuse the vacated head instead of moving the entire suffix each time.
+    bytes: VecDeque<u8>,
 }
 
 impl RecvEntry {
     fn new(stream: DataStream, data: &[u8]) -> Self {
-        let mut bytes = Vec::new();
-        bytes.reserve_exact(data.len());
-        bytes.extend_from_slice(data);
         RecvEntry {
             stream,
-            bytes,
-            offset: 0,
+            bytes: data.to_vec().into(),
         }
     }
 
     fn remaining(&self) -> usize {
-        self.bytes.len() - self.offset
+        self.bytes.len()
     }
 
-    fn compact(&mut self) {
-        if self.offset == 0 {
-            return;
-        }
-        let rem = self.remaining();
-        if rem == 0 {
-            self.bytes.clear();
-        } else {
-            self.bytes.copy_within(self.offset.., 0);
-            self.bytes.truncate(rem);
-        }
-        self.offset = 0;
-    }
-
-    /// Advances `offset` by `taken` without shifting on every byte; compacts
-    /// once at least half the buffer (and at least [`COMPACT_MIN_PREFIX`]
-    /// bytes) has been consumed, shrinking excess heap capacity.
-    fn advance(&mut self, taken: usize, max_chan_bytes: usize) {
-        self.offset += taken;
-        let rem = self.remaining();
-        if self.offset >= rem && self.offset >= COMPACT_MIN_PREFIX {
-            self.compact();
-            let keep = (rem * 2)
-                .max(COMPACT_MIN_PREFIX)
-                .min(max_chan_bytes.max(rem));
-            if self.bytes.capacity() > keep * 2 {
-                self.bytes.shrink_to(keep);
-            }
+    fn advance(&mut self, taken: usize) {
+        self.bytes.drain(..taken);
+        // Hysteresis keeps shrinking amortized and avoids retaining large
+        // allocations for tiny suffixes across many channels.
+        let keep = self.remaining().saturating_mul(2).max(64);
+        if self.bytes.capacity() > keep.saturating_mul(2) {
+            self.bytes.shrink_to(keep);
         }
     }
 
-    /// Appends `data`, reclaiming any consumed prefix first whenever appending
-    /// would exceed `max_chan_bytes`, current capacity or `remaining()`, and
-    /// capping allocation growth at `max_chan_bytes`.
     fn append(&mut self, data: &[u8], max_chan_bytes: usize) {
-        let rem = self.remaining();
-        let cap_bound = max_chan_bytes.max(rem + data.len());
-        if self.offset > 0
-            && (self.bytes.len() + data.len() > self.bytes.capacity()
-                || self.bytes.len() + data.len() > cap_bound
-                || self.offset >= rem)
-        {
-            self.compact();
-        }
-        let needed = self.bytes.len() + data.len();
+        let needed = self.remaining() + data.len();
+        debug_assert!(needed <= max_chan_bytes);
         if self.bytes.capacity() < needed {
             let target = needed
                 .checked_next_power_of_two()
                 .unwrap_or(needed)
-                .min(cap_bound);
-            self.bytes.reserve_exact(target - self.bytes.len());
+                .min(max_chan_bytes);
+            self.bytes.reserve_exact(target - self.remaining());
         }
-        self.bytes.extend_from_slice(data);
+        self.bytes.extend(data.iter().copied());
     }
 }
 
@@ -1653,7 +1614,6 @@ impl ConnectionEngine {
         if max_bytes == 0 {
             return Ok(ReadChunk::Empty);
         }
-        let max_chan_bytes = self.limits.max_channel_recv_bytes;
         let (result, popped_msg, bytes_taken, can_grant, should_retire) = {
             let ch = self.live_mut(handle).expect("checked above");
             match ch.recv_queue.front_mut() {
@@ -1668,14 +1628,13 @@ impl ConnectionEngine {
                 Some(front) => {
                     let stream = front.stream;
                     let avail = front.remaining();
-                    let (bytes, popped) = if avail == 0 {
-                        (Vec::new(), true)
-                    } else if avail <= max_bytes {
-                        (front.bytes[front.offset..].to_vec(), true)
+                    let popped = avail <= max_bytes;
+                    let bytes: Vec<u8> = if popped {
+                        core::mem::take(&mut front.bytes).into()
                     } else {
-                        let slice = front.bytes[front.offset..front.offset + max_bytes].to_vec();
-                        front.advance(max_bytes, max_chan_bytes);
-                        (slice, false)
+                        let slice = front.bytes.iter().take(max_bytes).copied().collect();
+                        front.advance(max_bytes);
+                        slice
                     };
                     let consumed = bytes.len();
                     if popped {
@@ -1719,7 +1678,6 @@ impl ConnectionEngine {
         max_bytes: usize,
     ) -> Result<usize, ChannelError> {
         self.require_live(handle)?;
-        let max_chan_bytes = self.limits.max_channel_recv_bytes;
         let (discarded, popped_msgs, can_grant, should_retire) = {
             let ch = self.live_mut(handle).expect("checked above");
             let mut left = max_bytes;
@@ -1743,7 +1701,7 @@ impl ConnectionEngine {
                     ch.queued_recv_messages -= 1;
                     popped_msgs += 1;
                 } else {
-                    front.advance(left, max_chan_bytes);
+                    front.advance(left);
                     discarded += left;
                     left = 0;
                 }
@@ -3164,6 +3122,24 @@ mod tests {
     }
 
     #[test]
+    fn replacing_one_byte_of_a_full_entry_does_not_move_the_unread_suffix() {
+        let initial: Vec<_> = (0..=255u8).collect();
+        let mut entry = RecvEntry::new(DataStream::Normal, &initial);
+        for byte in initial.iter().copied().cycle().take(1024) {
+            let next = core::ptr::from_ref(&entry.bytes[1]);
+            entry.advance(1);
+            entry.append(&[byte], 256);
+            assert_eq!(entry.remaining(), 256);
+            assert_eq!(entry.bytes.capacity(), 256);
+            assert!(
+                core::ptr::eq(next, &entry.bytes[0]),
+                "moved the entire unread suffix"
+            );
+            assert_eq!(entry.bytes[0], byte.wrapping_add(1));
+        }
+    }
+
+    #[test]
     fn partial_read_and_discard_with_coalescing_bounds_backing_storage() {
         for use_discard in [false, true] {
             for stream in [DataStream::Normal, DataStream::STDERR] {
@@ -3228,7 +3204,7 @@ mod tests {
                         assert_eq!(engine.discard_data(h, 15), Ok(15));
                         read_seq = read_seq.wrapping_add(15);
                     } else {
-                        // Consume 15 bytes in 1-byte steps to verify amortized compaction too.
+                        // Consume 15 bytes in 1-byte steps to exercise wraparound too.
                         for _ in 0..15 {
                             let ReadChunk::Data {
                                 stream: got_s,
@@ -3318,7 +3294,7 @@ mod tests {
         while engine.poll_event().is_some() {}
 
         // Fill both channels to 512 bytes, then drain ch0 down to 16 bytes in
-        // single-byte reads: amortized compaction shrinks ch0's heap capacity!
+        // single-byte reads: the ring releases excess capacity geometrically.
         for rc in 0..2u32 {
             engine
                 .handle_data(&ChannelData {
