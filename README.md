@@ -80,6 +80,8 @@ when idle; there is no background worker. The default lifetime cap of 64
 protected packets per direction spans exchanges. Choose `LifetimeQuota::Packets(n)`
 or `Unlimited` explicitly for longer sessions.
 
+- **[`tatami exec`](#running-one-checked-tcp-command)** — on Unix, authenticate
+  with an explicit Ed25519 agent identity and run one non-PTY command over TCP.
 - **`tatami probe`** — connects to an SSH server, sends a client
   identification, and reports the server's identification and its initial
   `KEXINIT` proposal. It does **not** send a client `KEXINIT`, perform key
@@ -127,12 +129,12 @@ user identity](docs/agent-and-key-policy.md#9d--post-quantum-signatures). The
 engine and Unix agent codec, while the
 [OpenSSH agent login test](crates/tatami_ssh/tests/openssh_agent_login.rs)
 proves live TCP login against disposable stock `sshd`, `ssh-agent` and
-`ssh-add` after deleting the user private key. The CLI (`tatami handshake`)
+`ssh-add` after deleting the user private key. The `tatami handshake` command
 remains diagnostic-only and still stops at service acceptance. See the
 [architecture guide](docs/architecture.md#embedding-tatami) for the public call
 sequence and library boundaries.
 
-Not implemented: CLI login flags, standalone RSA/ECDSA user authentication, a TCP SSH server handshake,
+Not implemented: interactive login, standalone RSA/ECDSA user authentication, a TCP SSH server handshake,
 writing or enrolling `known_hosts` (or reading `~/.ssh` implicitly),
 `@cert-authority` and host certificates, encrypted host keys, any SSH cipher
 other than `aes128-gcm@openssh.com`, interactive shell/PTY, forwarding, SFTP,
@@ -141,6 +143,57 @@ is under review. Its experimental ALPN, control stream and framing are not
 implemented; session binding is the subject of Round 8B.
 
 ## Running one checked TCP command
+
+On Unix, load your Ed25519 key into an existing SSH agent first. Replace the
+account, destination and file paths below. No key conversion or separate
+handshake is needed. The default build and the reduced `std,tcp,kex` build
+support this command.
+
+```sh
+cargo build --locked -p tatami_ssh_cli --bin tatami
+./target/debug/tatami exec --agent \
+  --identity "$HOME/.ssh/id_ed25519.pub" \
+  --known-hosts "$HOME/.ssh/known_hosts" \
+  alice@host.example 'uname -s'
+
+# Alternatively, name the agent socket and use an independently verified pin.
+./target/debug/tatami exec --agent-socket /path/to/agent.sock \
+  --identity /path/to/id_ed25519.pub --port 2222 \
+  --host-key-sha256 'SHA256:REPLACE_WITH_VERIFIED_PIN' \
+  alice@host.example 'uname -s'
+```
+
+- `--agent` explicitly uses `SSH_AUTH_SOCK`; `--agent-socket` never falls back
+  to it. `--identity` is one OpenSSH `ssh-ed25519` public line (optional comment,
+  at most 8,192 bytes including newline). The client contacts the agent only after
+  host verification, selects that exact blob, and never forwards the agent.
+- Specify **one** trust source. No implicit config, trust reads, prompts, enrollment
+  or writes. A pin is `SHA256:` plus 43 unpadded base64 characters; it cannot
+  discover revocations in files you did not select. The named `known_hosts`
+  file (1 MiB maximum) is read afresh; revocations take precedence. Use an ASCII
+  DNS name, IPv4 or `alice@[2001:db8::1]`. The reference host, not a resolved
+  address, is lowercased and looked up bare for port 22 or as `[host]:port` for
+  other ports. Hashed entries require adding `--features openssh-hashed-hosts`
+  to the build. Without it the entire file is refused.
+- The server must support `mlkem768x25519-sha256`, `aes128-gcm@openssh.com`,
+  Ed25519 host and user signatures and public-key authentication. No classical
+  fallback, alternate key or command retry. A failure does not prove the command
+  did not run.
+- Quote **one** UTF-8 argument (1–16,384 bytes, no NUL). Use `USER@HOST -- '-command'`
+  for a leading dash. Tatami sends the argument unchanged, not as an argv list;
+  the **remote shell** may interpret it. Never interpolate untrusted input.
+- No PTY; stdin is immediate EOF. Agent login has a 15-second budget after host
+  verification. The command has a separate 30-second deadline including rekeys
+  and shutdown. Output is captured up to **1 MiB each** for stdout and stderr.
+  Overflow or incomplete execution fails rather than returning a truncated success.
+  On completion, **untrusted binary output goes directly to your streams**, even
+  for nonzero status. Redirect it if terminal control sequences are a risk.
+  Order is preserved within each stream, not across them.
+- Remote status 0–255 passes through. Local usage errors return 2; runtime
+  failures (including write errors), missing status, signals and larger statuses
+  return 255. Both codes can also be remote statuses.
+
+### Embedding example (different arguments and exit codes)
 
 The [Unix example](crates/tatami_ssh/examples/checked_exec.rs) uses the public
 `tatami_ssh` facade, not a system SSH client. It requires an independently
@@ -162,7 +215,7 @@ and never prints peer text. Exit codes: 0 for clean remote status zero, 1 for
 any other remote result (including unknown), 2 for local or SSH failure. An
 error does not mean the command didn't run. Applications can stream stdin
 and output via [`CommandIo`](crates/tatami_ssh/src/client/command.rs).
-There is no `tatami exec` subcommand or interactive login yet.
+Streaming CLI output and stdin with bounded backpressure are future work.
 
 ## Running the probe
 
@@ -515,6 +568,11 @@ TATAMI_REQUIRE_OPENSSH_HYBRID=1 cargo test --locked -p tatami_ssh_tcp \
 TATAMI_REQUIRE_OPENSSH_HYBRID=1 make test-login
 ```
 
+**[Round 10B.4 binary fixture](crates/tatami_ssh_cli/tests/exec_cli.rs):** run
+`TATAMI_REQUIRE_OPENSSH=1 TATAMI_REQUIRE_OPENSSH_HYBRID=1 cargo test --locked -p tatami_ssh_cli --test exec_cli -- --nocapture`
+as an unprivileged Unix user. The hybrid CI job requires `10B.4 TATAMI EXEC OK`.
+Add `--features openssh-hashed-hosts` before `--` to exercise hashed entries.
+
 **[Round 10B](docs/tcp-rekey.md#checked-command-evidence):** `make test-login`
 requires a non-root Unix account, stock OpenSSH tools and `/usr/bin/python3`
 for a fixed, disposable loopback command helper. The command test uses
@@ -597,8 +655,9 @@ See the [canonical roadmap](docs/roadmap.md) for [checked TCP policy](docs/agent
 The TCP library supports opt-in composite host and user signatures. Against
 OpenSSH 10.7p2, the client [requested a protected rekey](docs/tcp-rekey.md)
 after login. The [checked command](#running-one-checked-tcp-command) proof
-uses Ed25519 signatures. Next is a separately reviewed, restricted TCP server
-fixture (10C). The CLI stops at service acceptance.
+uses Ed25519 signatures. Next are explicit read-only OpenSSH settings (10B.5),
+native configuration (10B.6) and import preview (10B.7), before the separately
+reviewed, restricted TCP server fixture (10C).
 
 Before any early-access sharing or public announcement, complete the
 [historical OpenSSH CVE review](docs/openssh-cve-review.md) for the candidate

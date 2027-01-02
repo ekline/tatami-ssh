@@ -21,7 +21,7 @@ TCP. Shipped QUIC remains diagnostic only.
 | Portable binding state with optional host integration | `tatami_ssh_tcp`, `tatami_ssh_quic` | Always `no_std` with `alloc`; `std` exposes `io` modules. `tatami_ssh_tcp/kex` is **portable `no_std` crypto** (pure Rust, entropy injected via `rand_core`; `getrandom` only under `std`). |
 | Host-only backend | `tatami_ssh_quic/quinn-backend` | Enables `std`; pulls `quinn-proto`, `rustls`, `ring` (C/assembly), `rcgen`. Never present in default, `tcp`-only or portable builds (`check-workspace.sh` verifies both directions). |
 | Application composition | `tatami_ssh` | `client` (`std,kex`: verified TCP session establishment, scheduled rekeying, caller-driven Ed25519 or opt-in composite `publickey` login returning a live `AuthenticatedTcpClient`) and `server` (documentation-only scaffold); `std` exposes `host::{agent,environment,files,process,pty}` (`files`: bounded reads of explicitly named files, owner-only private keys on Unix; `agent`: Unix + `kex` RFC 9987 client) and, with `kex` or `quic-diag`, `trust` (pin or `known_hosts` selection); `kex` = `tcp` + portable crypto + `known-hosts` + Ed25519 client authentication; `quic-diag` = `std` + `quic` + backend + `known-hosts` + `openssh-key`. |
-| Command-line application | `tatami_ssh_cli` | Depends on `tatami_ssh` only; each feature forwards to the facade feature of the same name. Portable `json`/`text` modules; `std,tcp` exposes `client::probe`, `server::observe` and the `tatami`/`tatamid` binaries; `kex` (with `std`) adds `client::handshake`; `quic-diag` adds `quic_diag` and `--transport quic` to both binaries (W-35). |
+| Command-line application | `tatami_ssh_cli` | `tatami_ssh` is the only workspace dependency; `kex` also enables `base64ct` for public identity lines. Each feature forwards to the facade feature of the same name. Portable `json`/`text` modules; `std,tcp` exposes `client::probe`, `server::observe` and the `tatami`/`tatamid` binaries; `kex` (with `std`) adds `client::handshake` and on Unix `client::exec`; `quic-diag` adds `quic_diag` and `--transport quic` to both binaries (W-35). |
 
 `alloc` provides owned collections without requiring `std`. A final application
 that uses them needs an allocator; the libraries do not install one. Passing a
@@ -106,7 +106,7 @@ from `tatami_ssh_cli` with the same feature list.
 | `std,quic` | QUIC with `std` | Facade and QUIC (no backend) |
 | `std,tcp,quic` | Both with `std` | Facade and both bindings |
 | `kex` (implies `tcp`) | TCP + `tatami_ssh_tcp/kex` + `tatami_ssh_keys/{ed25519,known-hosts}` + `tatami_ssh_auth/ed25519` | None; portable — `check-workspace.sh` checks it on `thumbv7em-none-eabi` (required in CI) and that it pulls no `ssh-key`/`rustls`/`ring` |
-| `std,tcp,kex` | as above with `std` | `tatami handshake` (pin or `--known-hosts`) |
+| `std,tcp,kex` | as above with `std` | `tatami handshake` and, on Unix, `tatami exec` (pin or `--known-hosts`) |
 | `quic-diag` (implies `std,quic`) | QUIC + `tatami_ssh_quic/quinn-backend` + `tatami_ssh_keys/{known-hosts,openssh-key}` | `tatami_ssh_cli::quic_diag` (no binaries without `tcp`) |
 | `std,tcp,quic-diag` | TCP with `std` + QUIC backend | `tatami probe`, `tatami handshake --transport quic`, `tatamid observe [--transport quic]` |
 | `std,tcp,kex,quic-diag` | everything above | every command of both binaries (W-35) |
@@ -162,7 +162,7 @@ The [proposed QUIC binding](quic-channel-mapping.md) places opens and global rep
 
 11B.1 is the dual-window comparison baseline. The preferred [11B.2 candidate](quic-channel-mapping.md#5-flow-control-and-fair-scheduling) would use only QUIC byte credit for reliable channels, retaining SSH packet limits and application backpressure. This requires separating SSH window accounting from reusable state, not suppressing adjustments while still debiting SSH credit. The shipped QUIC diagnostic still opens zero streams.
 
-Diagnostic command wrappers and renderers live in `tatami_ssh_cli`. The
+Command wrappers and renderers live in `tatami_ssh_cli`. The
 following [W-50](decisions.md#w-50--library-first-ssh-capabilities-2026-12-20)
 goals do not imply a stable Rust API or a crates.io release.
 
@@ -269,10 +269,11 @@ conformance.
 | `crates/tatami_ssh_auth/src/client.rs` (`ed25519`) | One portable client attempt with external signing (9A) |
 | `crates/tatami_ssh_connection/src/{opening,window,engine}.rs` | Portable RFC 4254 channel lifecycle engine (10A): opening (`90`–`92`), payload-byte SSH window and packetization accounting ([`docs/channel-matrix.md`](channel-matrix.md)), bounded data/stderr queues, FIFO request/reply correlation, `exec` and `exit-status`/`exit-signal`, directional `EOF` and two-way `CLOSE` |
 | `crates/tatami_ssh_cli/src/client.rs` | `client::probe` (`std,tcp`) and `client::handshake` (`std,tcp,kex`): options, structured reports, text and JSON rendering |
+| `crates/tatami_ssh_cli/src/client/exec.rs` | Unix `tatami exec` (`std,kex`): explicit CLI inputs, checked login, bounded capture and process exit mapping |
 | `crates/tatami_ssh_cli/src/server.rs` | `server::observe`: listener options, JSON Lines encoder, RFC 3339 time (`std,tcp`) |
 | `crates/tatami_ssh_cli/src/json.rs` | Small RFC 8259 serializer used for JSON Lines |
 | `crates/tatami_ssh_cli/src/text.rs` | Escaping of untrusted bytes for terminal display (not JSON) |
-| `crates/tatami_ssh_cli/src/bin/` | `tatami probe` and `tatamid observe` (`std,tcp`); `tatami handshake` on TCP with `kex`; `--transport quic` for `handshake` and `observe` with `quic-diag` (W-35) |
+| `crates/tatami_ssh_cli/src/bin/` | `tatami probe` and `tatamid observe` (`std,tcp`); `tatami handshake` on TCP and Unix `tatami exec` with `kex`; `--transport quic` for `handshake` and `observe` with `quic-diag` (W-35) |
 | `crates/tatami_ssh_cli/tests/` | End-to-end binary tests; JSON validated with `serde_json` (dev-dependency only) |
 | `docs/specification-inventory.md` | Which specifications touch which layer, and their status |
 | `docs/openssh-cve-review.md` | Pre-release OpenSSH CVE review requirement and initial log |
@@ -564,8 +565,12 @@ Both [TCP composites](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability)
 passed host-only, user-only and combined logins. The combined cases include
 client-requested protected rekey after login. A separate [10B stock OpenSSH
 proof](tcp-rekey.md#checked-command-evidence) uses Ed25519 and three rekey
-initiators under load. Next: the [restricted server review](server-session-security.md). A second cipher and
-`hmac-sha2-256` require a specified negotiation path (W-30 gap).
+initiators under load. A second cipher and `hmac-sha2-256` require a
+specified negotiation path (W-30 gap).
+
+The 10B.4 Unix `tatami exec` profile uses the [checked TCP command](../README.md#running-one-checked-tcp-command) with explicit agent, identity and trust inputs. Required hybrid KEX, Ed25519-only keys, stdin EOF, a 30 s deadline and 1 MiB capture per stream are CLI constraints, not limits on `CommandIo`.
+
+Next, [10B.5–10B.7](roadmap.md#configuration-and-resolution) add read-only OpenSSH inputs, native drop-ins and one-time import. Host adapters supply effective settings and provenance to the facade. Reapply mandatory policy and named trust sources for each new connection, then freeze the checked inputs (W-51). Keep file access out of portable engines. The [restricted server review](server-session-security.md) precedes any 10C command launch.
 
 The workspace still deliberately does not define QUIC record framing, window
 mapping, stream association, session-binding construction or a crypto

@@ -1,8 +1,8 @@
 # SSH agents and key policy
 
-Round 9 lets an embedding Rust application sign in over TCP using an existing Unix SSH agent. The portable client attempt (9A), Unix agent adapter (9B), and live TCP Ed25519 login composition and stock OpenSSH acceptance test (9C) are implemented; 9D.2 adds opt-in composite host and user signatures over TCP. CLI login flags and QUIC userauth remain planned. Tatami does not need to run an agent, forward its socket or read the user's private key to authenticate.
+Round 9 lets an embedding Rust application sign in over TCP using an existing Unix SSH agent. The portable client attempt (9A), Unix agent adapter (9B), and live TCP Ed25519 login composition and stock OpenSSH acceptance test (9C) are implemented; 9D.2 adds opt-in composite host and user signatures over TCP. On Unix, [`tatami exec`](../README.md#running-one-checked-tcp-command) uses the checked TCP path with one explicit Ed25519 agent identity, required hybrid KEX and Ed25519 host verification. QUIC userauth remains planned. Tatami does not need to run an agent, forward its socket or read the user's private key to authenticate.
 
-## Today: library TCP login, diagnostic CLI
+## Today: library TCP login and one checked CLI command
 
 Library callers using `tatami_ssh::client` (`std,kex`) can verify the server, reach `ssh-userauth` service acceptance, authenticate one Ed25519 or explicitly enabled composite user identity via an external signer or `tatami_ssh::host::agent::UnixAgent`, and receive back the live `AuthenticatedTcpClient` (`ServiceConnection`). For one non-PTY command, use the [checked path](#using-the-checked-facade) instead. The `tatami handshake` CLI remains diagnostic-only and disconnects at `ssh-userauth` service acceptance. The QUIC diagnostic verifies a server identity but carries no SSH records. See [workspace decisions](decisions.md) W-33, W-36–W-43 and W-50, and the [shared identity examples](../README.md#one-host-identity-across-tcp-and-quic).
 

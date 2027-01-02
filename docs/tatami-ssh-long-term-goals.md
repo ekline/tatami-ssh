@@ -1,10 +1,12 @@
 # Tatami SSH · Long-term configuration and transport goals
 
-These are design questions for later work. They leave the current trust defaults, wire proposal, and Round 9 schedule unchanged.
+The [roadmap](roadmap.md) schedules these configuration proposals after the explicit Unix `tatami exec` command (10B.4). Transport experiments do not change trust defaults.
 
 ## 1. Let administrators manage configuration one file at a time
 
-Design the native configuration loader so that independent tools can add, rename, replace, and remove their own files without rewriting a shared file. Explore this layout under `$XDG_CONFIG_HOME/tatami/`, normally `~/.config/tatami/`. The suffix illustrates the existing textproto proposal. The format remains open.
+**10B.5 · Direct OpenSSH reads.** Parse a small subset in read-only mode on each invocation. Select user (`~/.ssh/config`) and system (`/etc/ssh/ssh_config`) inputs explicitly and track their sources separately. Support literal host aliases, hostname, user, port, a supported identity reference and named trust sources. Never assume a drop-in directory is active without an applicable `Include`. Reject the target if an applicable `Include`, routing, execution, authentication or trust directive is unresolved or unsupported. Never run `Match exec`, proxy commands or `ssh -G`.
+
+**10B.6 · Native settings.** Aim for `tatami exec my-server 'uptime'`. Load deterministic drop-ins under `$XDG_CONFIG_HOME/tatami/`, normally `~/.config/tatami/`, and retain each setting’s source. Keep mandatory policy in a separate administrator-owned location. Administrator rules and revocations take precedence over user settings in every mode. The textproto layout is illustrative:
 
 | Candidate path | Purpose |
 |---|---|
@@ -12,13 +14,14 @@ Design the native configuration loader so that independent tools can add, rename
 | `known_hosts.txtpb` and `known_hosts.d/*.txtpb` | Host identities, endpoint policies, and revocations |
 | `agent_config.txtpb` and `agent_config.d/*.txtpb` | Optional agent policies, if a native agent is built |
 
-A deployment tool could write a temporary file, then rename it to `known_hosts.d/engineering.txtpb`. Removing it would withdraw only that file’s contributions on the next successful load. Renaming it within the accepted set should leave trust unchanged. Revoking a key must also defeat grants from other files.
+Administrators can publish or replace independent drop-ins by atomic rename, or remove their own files without rewriting shared configuration. Removal withdraws only that file’s contributions on the next successful load. Renaming within the accepted set must not change trust.
 
 - Merge compatible entries by logical host and endpoint. Report conflicting settings with both source paths. Avoid filename precedence for trust decisions. Preserve endpoint-specific overrides, host-wide revocation, and the [existing trust rules](agent-and-key-policy.md#configuration-and-trust-proposals).
 - Define which files qualify, who may write them, how to handle symlinks, and how to bound the file count and total bytes. Build and validate a complete snapshot before publishing it. Never silently skip a malformed revocation file. Specify what new connections do after a failed reload. A single atomic rename cannot coordinate a multi-file deployment.
-- Keep OpenSSH file import available. Let embedding applications supply policy explicitly. Evaluate a separate administrator-owned directory for mandatory policy, since the user controls their own configuration tree.
 
-**First experiment.** Have two managers publish overlapping host entries. Rotate a key, rename a file, remove one grant, add a revocation in the other file, and interrupt an update. Check the effective policy and its source files after each step.
+**10B.7 · Inspect and import.** Show effective settings and sources. Preview conflicts and unsupported settings before writing. On explicit request, copy supported settings once into a new user-owned file. Keep identity and trust references live. Never overwrite files, copy private keys or freeze system policy. Defer `--managed`, refresh, change tracking and merging later edits.
+
+**Acceptance checks.** Change the OpenSSH port after import: the next direct read follows the change; the imported port stays put. Revoke a key in a named trust source: both modes must reject it on the next invocation. Test overlapping grants, rotation, rename, removal and interrupted updates across two managers, checking policy and provenance each time.
 
 ## 2. Explore PKIX server authentication for SSH over QUIC
 

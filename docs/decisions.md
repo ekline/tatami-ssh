@@ -243,6 +243,8 @@ Keep the outer stream record rule (AQ-018), deferred cross-stream `EOF`/`CLOSE` 
 
 CI checks 1.88.0 and stable, including embedded builds, and uses verified 1.88.0 tools for both Debian OpenSSH fixtures. Keep edition 2024, resolver 3, the separate pinned fuzz nightly and no global toolchain override.
 
+**Proposed release policy (not a rolling bump).** During development, raise the common Rust 1.88 floor only for a concrete need. At Tatami 0.1.0, target two Rust stable minor releases behind the then-current stable. Reassess at each subsequent pre-1.0 minor release. Avoid raising the minimum in patch releases when feasible, but prioritize security. Revisit a six-month support window before 1.0.
+
 ## Package naming (2026-09-27)
 
 All Cargo packages and Rust crate identifiers use the `tatami_ssh` prefix.
