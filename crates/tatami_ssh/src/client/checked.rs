@@ -154,11 +154,19 @@ impl Snapshot {
     }
 
     fn exchange(&mut self, transport: &ScheduledTransport) {
+        for (selection, ordinal) in Self::exchange_uses(transport) {
+            self.record(selection, ordinal);
+        }
+    }
+
+    fn exchange_uses(transport: &ScheduledTransport) -> [(Selection, Option<u64>); 2] {
         let n = transport.completed_rekeys();
         let ordinal = (n != 0).then_some(n);
         let exchange = transport.current_exchange();
-        self.record(Selection::Kex(exchange.kex_method()), ordinal);
-        self.record(Selection::Host(exchange.host_key_scheme()), ordinal);
+        [
+            (Selection::Kex(exchange.kex_method()), ordinal),
+            (Selection::Host(exchange.host_key_scheme()), ordinal),
+        ]
     }
 }
 

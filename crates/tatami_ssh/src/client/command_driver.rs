@@ -38,7 +38,7 @@ pub(super) trait Port {
     fn pending(&self) -> bool;
     fn rekeying(&self) -> bool;
     fn request_rekey(&mut self) -> Result<()>;
-    fn report_rekey(&mut self) -> Result<()>;
+    fn report_rekey(&mut self, io: &impl CommandIo, budget: Budget) -> Result<()>;
     fn poll(&mut self, read: bool, end: Instant) -> Result<DuplexStep>;
     /// None starts the final disconnect. False means pre-acceptance Busy.
     fn submit(&mut self, payload: Option<&[u8]>, end: Instant) -> Result<bool>;
@@ -59,9 +59,12 @@ impl Port for CheckedPort<'_> {
     fn request_rekey(&mut self) -> Result<()> {
         self.socket.request_rekey().map_err(CommandError::Transport)
     }
-    fn report_rekey(&mut self) -> Result<()> {
-        self.snapshot
-            .exchange(self.socket.transport().ok_or(CommandError::Protocol)?);
+    fn report_rekey(&mut self, io: &impl CommandIo, budget: Budget) -> Result<()> {
+        let transport = self.socket.transport().ok_or(CommandError::Protocol)?;
+        for (selection, ordinal) in Snapshot::exchange_uses(transport) {
+            self.snapshot.record(selection, ordinal);
+            budget.check(io, Instant::now)?;
+        }
         Ok(())
     }
     fn poll(&mut self, read: bool, end: Instant) -> Result<DuplexStep> {
@@ -162,7 +165,7 @@ impl Session<'_> {
             let mut progress = !idle;
             match step {
                 DuplexStep::Event(ServiceEvent::Rekeyed) => {
-                    port.report_rekey()?;
+                    port.report_rekey(io, budget)?;
                     budget.check(io, || port.now())?;
                 }
                 DuplexStep::Event(ServiceEvent::Payload(bytes)) => self.receive(bytes)?,
@@ -171,12 +174,13 @@ impl Session<'_> {
             if !disconnecting {
                 let before = self.engine.total_recv_messages();
                 let bytes = self.engine.total_recv_bytes();
+                budget.check(io, || port.now())?;
                 progress |= self.output(io)?;
                 budget.check(io, || port.now())?;
                 let consumed = before > self.engine.total_recv_messages()
                     || bytes > self.engine.total_recv_bytes();
                 if !port.pending() && !port.rekeying() && self.blocked.is_none() {
-                    progress |= self.input(io)?;
+                    progress |= self.input(io, budget, || port.now())?;
                     budget.check(io, || port.now())?;
                 }
                 let controls = self.engine.queued_control_messages();
@@ -207,6 +211,7 @@ impl Session<'_> {
                     && !port.pending()
                     && !port.rekeying()
                 {
+                    budget.check(io, || port.now())?;
                     disconnecting = port.submit(None, end)?;
                     progress |= disconnecting;
                 }

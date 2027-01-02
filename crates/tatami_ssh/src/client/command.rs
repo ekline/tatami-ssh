@@ -341,7 +341,12 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn input(&mut self, io: &mut impl CommandIo) -> Result<bool> {
+    fn input(
+        &mut self,
+        io: &mut impl CommandIo,
+        budget: Budget,
+        now: impl Fn() -> Instant,
+    ) -> Result<bool> {
         if self.phase != Phase::Running
             || self.eof
             || self.engine.process_exit(self.handle).is_some()
@@ -350,7 +355,9 @@ impl<'a> Session<'a> {
             return Ok(false);
         }
         if self.unread.is_empty() {
-            let Some(n) = transfer(io.read_stdin(&mut self.input), CHUNK)? else {
+            let read = io.read_stdin(&mut self.input);
+            budget.check(io, now)?;
+            let Some(n) = transfer(read, CHUNK)? else {
                 return Ok(false);
             };
             if n == 0 {

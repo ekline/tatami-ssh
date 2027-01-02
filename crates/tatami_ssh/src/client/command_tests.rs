@@ -8,6 +8,10 @@ use core::cell::Cell;
 enum Turn {
     After(u8),
     Payload(Vec<u8>),
+    Busy(u8),
+    BeginRekey,
+    Rekeyed,
+    Stop,
     Loss,
 }
 use Turn::{After, Loss, Payload};
@@ -94,6 +98,11 @@ struct Peer {
     pending: usize,
     disconnected: bool,
     deadline_checks: usize,
+    rekey: bool,
+    reports: usize,
+    refused: Option<Vec<u8>>,
+    cancel_at_stop: Option<Rc<Cell<bool>>>,
+    paused: usize,
 }
 
 impl Peer {
@@ -108,6 +117,11 @@ impl Peer {
             pending: 0,
             disconnected: false,
             deadline_checks: 0,
+            rekey: false,
+            reports: 0,
+            refused: None,
+            cancel_at_stop: None,
+            paused: 0,
         }
     }
     fn run(&mut self, streams: &mut Streams) -> Result<CommandOutcome> {
@@ -139,27 +153,50 @@ impl Port for Peer {
         self.pending != 0
     }
     fn rekeying(&self) -> bool {
-        false
+        self.rekey
     }
     fn request_rekey(&mut self) -> Result<()> {
         panic!("unexpected rekey")
     }
-    fn report_rekey(&mut self) -> Result<()> {
-        panic!("unexpected report")
+    fn report_rekey(&mut self, _: &impl CommandIo, _: Budget) -> Result<()> {
+        self.reports += 1;
+        Ok(())
     }
     fn poll(&mut self, read: bool, end: Instant) -> Result<DuplexStep> {
         self.check(end);
+        if matches!(self.script.front(), Some(Turn::Stop)) {
+            self.script.pop_front();
+            if let Some(cancel) = &self.cancel_at_stop {
+                cancel.set(true);
+            } else {
+                self.now = end;
+            }
+            return Ok(DuplexStep::Idle);
+        }
         if self.pending > 0 {
             self.pending -= 1;
             return Ok(DuplexStep::Progress);
         }
-        if !read || matches!(self.script.front(), Some(After(_))) {
+        if !read {
+            self.paused += 1;
+            return Ok(DuplexStep::Idle);
+        }
+        if matches!(self.script.front(), Some(After(_) | Turn::Busy(_))) {
             return Ok(DuplexStep::Idle);
         }
         match self.script.pop_front() {
             Some(Payload(bytes)) => Ok(DuplexStep::Event(ServiceEvent::Payload(bytes))),
             Some(Loss) => Err(CommandError::Transport(ServiceIoError::Closed)),
-            Some(After(_)) => unreachable!(),
+            Some(Turn::BeginRekey) => {
+                self.rekey = true;
+                Ok(DuplexStep::Progress)
+            }
+            Some(Turn::Rekeyed) => {
+                assert!(self.rekey);
+                self.rekey = false;
+                Ok(DuplexStep::Event(ServiceEvent::Rekeyed))
+            }
+            Some(After(_) | Turn::Busy(_) | Turn::Stop) => unreachable!(),
             None => Ok(DuplexStep::Idle),
         }
     }
@@ -167,7 +204,17 @@ impl Port for Peer {
         self.check(end);
         assert!(!self.pending() && !self.disconnected);
         if let Some(bytes) = payload {
-            if matches!(self.script.front(),Some(After(kind)) if *kind==bytes[0]) {
+            assert!(!self.rekey);
+            if matches!(self.script.front(), Some(Turn::Busy(kind)) if *kind == bytes[0]) {
+                self.script.pop_front();
+                self.refused = Some(bytes.to_vec());
+                self.rekey = true;
+                return Ok(false);
+            }
+            if let Some(previous) = self.refused.take() {
+                assert_eq!(bytes, previous);
+            }
+            if matches!(self.script.front(), Some(After(kind)) if *kind == bytes[0]) {
                 self.script.pop_front();
             }
             self.writes.push(bytes.to_vec());
@@ -186,11 +233,20 @@ struct Streams {
     reads: usize,
     stall: usize,
     broken: bool,
+    stall_input: usize,
+    cancel_on_read: bool,
     cancelled: Rc<Cell<bool>>,
 }
 impl CommandIo for Streams {
     fn read_stdin(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.reads += 1;
+        if self.stall_input > 0 {
+            self.stall_input -= 1;
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if self.cancel_on_read {
+            self.cancelled.set(true);
+        }
         let n = self.input.len();
         buf[..n].copy_from_slice(&self.input);
         self.input.clear();
@@ -209,6 +265,211 @@ impl CommandIo for Streams {
     }
     fn cancelled(&self) -> bool {
         self.cancelled.get()
+    }
+}
+
+#[test]
+fn cancellation_and_expiry_are_terminal_at_each_boundary() {
+    use Turn::{BeginRekey, Stop};
+    for cancel in [false, true] {
+        for (script, expected) in [
+            (vec![Stop], vec![]),
+            (vec![After(90), confirm(), Stop], vec![90]),
+            (vec![After(90), confirm(), After(98), Stop], vec![90, 98]),
+            (
+                vec![
+                    After(90),
+                    confirm(),
+                    After(98),
+                    channel(99),
+                    BeginRekey,
+                    Stop,
+                ],
+                vec![90, 98, 96],
+            ),
+            (
+                vec![
+                    After(90),
+                    confirm(),
+                    After(98),
+                    channel(99),
+                    status(0),
+                    data(1, b"tail"),
+                    channel(97),
+                    Stop,
+                ],
+                vec![90, 98, 96, 93, 97],
+            ),
+        ] {
+            let mut peer = Peer::new(script);
+            let mut io = Streams {
+                stall: 100,
+                ..Streams::default()
+            };
+            if cancel {
+                peer.cancel_at_stop = Some(io.cancelled.clone());
+            }
+            let budget = Budget {
+                end: peer.end,
+                expiry: Some(peer.end),
+            };
+            let result = Session::new("x", 32_781)
+                .unwrap()
+                .run(&mut peer, &mut io, budget);
+            if cancel {
+                assert!(matches!(result, Err(CommandError::Cancelled)));
+            } else {
+                assert!(matches!(result, Err(CommandError::Expired)));
+            }
+            assert_eq!(peer.kinds(), expected);
+            assert!(!peer.disconnected && peer.script.is_empty() && io.output.is_empty());
+            assert_eq!(peer.reports, 0);
+        }
+    }
+    let mut peer = Peer::new(accepted());
+    let mut io = Streams {
+        cancel_on_read: true,
+        input: vec![1],
+        ..Streams::default()
+    };
+    assert!(matches!(peer.run(&mut io), Err(CommandError::Cancelled)));
+    assert_eq!(peer.kinds(), [90, 98]);
+}
+
+#[test]
+fn busy_at_exec_and_data_retains_exact_front_and_one_charged_suffix() {
+    use Turn::{Busy, Rekeyed};
+    let mut peer = Peer::new(vec![
+        After(90),
+        confirm(),
+        Busy(98),
+        Rekeyed,
+        After(98),
+        channel(99),
+        Busy(94),
+        data(1, b"reply"),
+        Rekeyed,
+        After(94),
+        After(94),
+        Payload(vec![93, 0, 0, 0, 0, 0, 0, 0, 3]),
+        After(94),
+        After(96),
+        status(0),
+        channel(97),
+    ]);
+    let bytes = b"a\x00c\xffefg";
+    let mut io = Streams {
+        input: bytes.to_vec(),
+        stall_input: 3,
+        stall: 5,
+        ..Streams::default()
+    };
+    assert!(peer.run(&mut io).unwrap().success());
+    assert_eq!(peer.reports, 2);
+    assert!(peer.refused.is_none() && peer.script.is_empty());
+    let chunks: Vec<_> = peer
+        .writes
+        .iter()
+        .filter(|b| b[0] == 94)
+        .map(|b| ChannelData::decode(b).unwrap().data)
+        .collect();
+    assert_eq!(chunks, [&bytes[..3], &bytes[3..4], &bytes[4..]]);
+    assert_eq!(peer.kinds().iter().filter(|&&kind| kind == 96).count(), 1);
+    assert_eq!(io.reads, 5);
+    assert_eq!(
+        io.output.iter().map(|&(_, b)| b).collect::<Vec<_>>(),
+        b"reply"
+    );
+}
+
+#[test]
+fn ordered_retry_after_full_queue_includes_empty_messages_and_no_later_rekey() {
+    let mut script = accepted();
+    script.push(data(0, b"!"));
+    for _ in 0..64 {
+        script.push(data(0, b""));
+    }
+    script.extend([
+        data(1, b"last"),
+        Turn::BeginRekey,
+        Turn::Rekeyed,
+        status(0),
+        channel(97),
+    ]);
+    let mut peer = Peer::new(script);
+    let mut io = Streams {
+        stall: 100,
+        ..Streams::default()
+    };
+    assert!(peer.run(&mut io).unwrap().success());
+    assert!(peer.paused >= 30);
+    assert_eq!(peer.reports, 1);
+    assert_eq!(
+        io.output.iter().map(|&(_, b)| b).collect::<Vec<_>>(),
+        b"!last"
+    );
+    assert_eq!(io.output[1].0, OutputStream::Stderr);
+}
+
+#[test]
+fn full_control_queue_defers_grant_until_rekey_releases_the_front() {
+    let mut script = accepted();
+    script.push(Turn::BeginRekey);
+    for _ in 0..16 {
+        let mut buf = [0; 64];
+        let n = ChannelRequest {
+            recipient_channel: 0,
+            request_type: b"unsupported",
+            want_reply: true,
+            type_specific: b"",
+        }
+        .encode(&mut buf)
+        .unwrap();
+        script.push(Payload(buf[..n].to_vec()));
+    }
+    script.extend([
+        data(0, b"released"),
+        Turn::Rekeyed,
+        After(93),
+        status(0),
+        channel(97),
+    ]);
+    let mut peer = Peer::new(script);
+    let mut io = Streams::default();
+    assert!(peer.run(&mut io).unwrap().success());
+    assert_eq!(peer.reports, 1);
+    assert_eq!(peer.kinds()[3..19], [100; 16]);
+    assert_eq!(peer.kinds()[19..], [93, 97]);
+    assert_eq!(
+        ChannelWindowAdjust::decode(&peer.writes[19])
+            .unwrap()
+            .bytes_to_add,
+        8
+    );
+    assert_eq!(io.output.len(), 8);
+}
+
+#[test]
+fn stalled_or_broken_consumer_never_reports_success() {
+    for broken in [false, true] {
+        let mut script = accepted();
+        script.extend([status(0), data(0, b"not delivered"), channel(97)]);
+        let mut peer = Peer::new(script);
+        let mut io = Streams {
+            broken,
+            stall: if broken { 0 } else { usize::MAX },
+            ..Streams::default()
+        };
+        let result = peer.run(&mut io);
+        if broken {
+            assert!(
+                matches!(result,Err(CommandError::Io(e)) if e.kind()==io::ErrorKind::BrokenPipe)
+            );
+        } else {
+            assert!(matches!(result, Err(CommandError::TimedOut)));
+            assert_eq!(peer.now, peer.end);
+        }
+        assert!(!peer.disconnected);
     }
 }
 
