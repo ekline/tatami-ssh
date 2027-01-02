@@ -482,6 +482,11 @@ file is never modified; matching agrees with `ssh-keygen -F` on 16 plain
 
 ## Checks
 
+`make audit` scans all three tracked Cargo locks, including both fuzz workspaces,
+against fresh RustSec and crates.io yank data. It is independent of the build and
+currently fails on [unapproved findings](docs/crypto-provider-audit.md#post-10b-lockfile-review).
+See [dependency monitoring](docs/dependency-monitoring.md) and [security policy](SECURITY.md).
+
 ```sh
 scripts/check-workspace.sh
 ```

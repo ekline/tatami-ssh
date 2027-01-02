@@ -5,7 +5,7 @@ SECONDS ?= 60
 
 .PHONY: help build release clean check fmt fmt-check clippy doc doc-open
 .PHONY: test test-auth test-agent test-login test-login-composite test-openssh test-tcp test-quic test-keys test-cli
-.PHONY: check-portable check-msrv ci fuzz-list fuzz-lint fuzz-build fuzz-replay fuzz-run fuzz-reproduce
+.PHONY: audit check-portable check-msrv ci fuzz-list fuzz-lint fuzz-build fuzz-replay fuzz-run fuzz-reproduce
 
 help: ## List developer commands
 	@awk 'BEGIN { print "Tatami SSH — developer commands" } \
@@ -91,6 +91,9 @@ test-cli: ## Test the default CLI
 	$(CARGO) test --locked -p tatami_ssh_cli
 
 ## Verification
+audit: ## Scan all tracked Cargo locks against fresh RustSec and crates.io yank data
+	python3 -I scripts/dependency_audit.py
+
 check-portable: ## Check minimal workspace, allocator-free wire and portable KEX
 	$(CARGO) check --locked --workspace --no-default-features
 	$(CARGO) check --locked -p tatami_ssh_wire --no-default-features

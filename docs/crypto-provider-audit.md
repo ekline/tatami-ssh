@@ -297,7 +297,7 @@ with both features contains no `ring`, `rustls`, `getrandom`, `rsa` or
 | `ecdsa-sha2-nistp256` blob (curve name, 65-byte uncompressed point) and signature (strict non-zero `r`, `s` ≤ 32 bytes) | `tatami_ssh_keys::ecdsa` | own code |
 | P-256 point validity, `r`/`s` < n | facade `host::signature` | `ring` `ECDSA_P256_SHA256_FIXED`; no low-S rule |
 | SPKI ⇄ SSH blob (rsaEncryption + `NULL`; id-ecPublicKey + prime256v1 + uncompressed point) | `tatami_ssh_keys::spki` | own strict DER; canonical re-encoding only |
-| OpenSSH RSA / P-256 private key import | `tatami_ssh_keys::openssh_key` | `ssh-key` 0.6.7 parsing (feature `ecdsa` → `sec1` 0.7.3, `base16ct` 0.2.0); RSA CRT exponents `d mod (p−1)`, `d mod (q−1)` and the checks `p·q = n`, `d < n` with `crypto-bigint` 0.5.5 (constant time in the secret dividend) |
+| OpenSSH RSA / P-256 private key import | `tatami_ssh_keys::openssh_key` | `ssh-key` 0.6.7 parsing (feature `ecdsa` → `sec1` 0.7.3, `base16ct` 0.2.0); RSA CRT exponents `d mod (p−1)`, `d mod (q−1)` and the checks `p·q = n`, `d < n` with `crypto-bigint` 0.5.5 (no constant-time import guarantee; see the [post-10B review](#post-10b-lockfile-review)) |
 | TLS `CertificateVerify` with the same key (QUIC) | `tatami_ssh_quic` | rustls `any_supported_type` on `ring`: RSA-PSS or ECDSA P-256/SHA-256 in TLS 1.3 (never PKCS#1 v1.5); scheme must match the key type |
 
 **Signature scheme binding.** The signature label must equal the negotiated
@@ -606,6 +606,27 @@ Evidence for the update alone, without the 9E harness: `make test-quic`, `test-c
 - **`crypto-bigint` 0.5.5 (`RUSTSEC-2026-0387`):** remains in `tatami_ssh_keys/openssh-key` for local RSA CRT exponent computation on secret private-key inputs; non-yanked patched releases (`≥0.7.9`) require Rust 1.87. Keep as a blocker before expanding RSA private-key use beyond the diagnostic observer.
 - **`time` 0.3.45 (`RUSTSEC-2026-0009`):** pulled only by `rcgen` 0.13.2 (`tatami_ssh_quic/quinn-backend` test certificate generation); the vulnerable RFC 2822 parser is not called, and patched `≥0.3.47` requires Rust 1.88.
 
+### Post-10B lockfile review
+
+At `d8335f2`, cargo-audit **0.23.0** refreshed RustSec to [`4aa6f0f`](https://github.com/RustSec/advisory-db/commit/4aa6f0f063d6bc82de71ffb96c2e6ac5477029e2) (database commit 2027-01-01 20:21 UTC, 1,729 advisories). Both sides of the disposable trial below used this same checkout, `--no-fetch --no-yanked --json --file`, no filters or ignores. Unlike the [earlier audit](#test-and-fuzz-json-oracle-update-2027-01-01), a separate [live crates.io sparse-index check](dependency-monitoring.md) covered every locked registry version. These are local results, not GitHub Dependabot data or an approval.
+
+| Lock | Packages, current → trial | Vulnerability matches, current → trial | Scanner exit, current → trial | Yank warnings on both |
+|---|---:|---|---|---|
+| `Cargo.lock` | 132 → 137 | 0387 and 0009 → none | 1 → 0 | `pin-project-lite` 0.2.17 and the three serde packages below |
+| `fuzz/protocol/Cargo.lock` | 85 → 90 | 0387 → none | 1 → 0 | `serde`, `serde_core`, `serde_derive` 1.0.229 |
+| `fuzz/wire-core/Cargo.lock` | 17 → 17 | none → none | 0 → 0 | none |
+
+No RustSec advisory warnings. The separate index check covered 123/75/15 registry versions before and 128/80/15 after. Investigate the yanks separately; they are not additional vulnerability IDs.
+
+- **Higher priority: [RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387.html).** `crypto-bigint` 0.5.5 is used by [`openssh_key.rs`](../crates/tatami_ssh_keys/src/openssh_key.rs) with RSA enabled. Import checks the product and computes CRT exponents on private inputs. Do not claim constant-time behavior. No assessment here of practical exploitability. This is distinct from RSA public signature verification. Keep private RSA loading out of new server paths pending a reviewed port. RustSec's machine range starts at 0.7.6, but 0.7.6–0.7.8 are yanked. Use at least 0.7.9 (Rust 1.87) for review.
+- **Lower observed exposure: [RUSTSEC-2026-0009](https://rustsec.org/advisories/RUSTSEC-2026-0009.html).** `cargo tree --locked --workspace --all-features -e features -i time` and `cargo tree --locked -p tatami_ssh_cli -e features -i time` show `time` 0.3.45 through `rcgen` 0.13.2 directly and via `yasna` 0.5.2. The optional QUIC diagnostic is enabled in the default CLI. Only `alloc` and `std` are active on `time`, **not `parsing`**. The [identity adapter](../crates/tatami_ssh_quic/src/diag/identity.rs) generates certificates; no route to the affected RFC 2822 parser from untrusted bytes was found in either graph. This is not a waiver; review again on feature changes. Fix: 0.3.47 or later (1.88 for that release).
+
+**Disposable trial, not adopted.** Pinning `crypto-bigint` 0.7.9 (defaults off, `zeroize`) in both affected graphs added `cpubits` 0.1.1, `ctutils` 0.4.9, `cmov` 0.5.4, `num-traits` 0.2.19 and build dependency `autocfg` 1.5.2. Workspace `time` 0.3.47 also moved `time-core` to 0.1.8 and `num-conv` to 0.2.2. Wire-core's lock stayed identical. A compatible bigint requirement alone selected 0.7.12; the trial deliberately resolved 0.7.9. Changing only the compiler would not remove either finding.
+
+Rust 1.85 rejected the proposed floor. With 1.88, porting `mul_wide` to the library's `widening_mul` and dropping the obsolete `Encoding` import fixed the importer build. Checking the protocol fuzz workspace with 1.88 also required replacing an unrelated nightly `if let` guard with a tuple match. Workspace all-target/all-feature and both fuzz checks passed on 1.88 and stable 1.101.0 after those trial-only edits. On 1.88, portable and `thumbv7em-none-eabi` checks, 112 keys tests, 11 isolated OpenSSH import tests, 282 TCP tests, 9 stock login/command tests, 28 pinned composite tests, 122 QUIC and 8 QUIC CLI tests passed. Replayed 15 private-key and 71 handshake seeds; no mutation campaign or timing-security measurement. These counts describe the isolated `d8335f2` trial, not the later fixed-MTU baseline.
+
+**Decision pending:** a common 1.88 minimum would also drop 1.85 support for unaffected consumers and require CI, Makefile and documentation changes. Review that cost and the API port separately. No tracked resolution, feature or MSRV changed here; the two findings remain open.
+
 ### Original task
 
 **First 9E task, before expanding tests.** In an isolated maintenance change refresh RustSec and audit both locks. The [9D.2 snapshot](#integrated-hosted-verification-9d2) has 12 workspace and four overlapping protocol-fuzz matches, not 16 distinct findings. First patched releases on the listed lines:
@@ -622,7 +643,7 @@ Recheck current advisories before selecting versions. Review manifest lower boun
 
 The round 6 Rust 1.85, stable, bare-metal and required-OpenSSH gates passed
 at `d7bb394` ([validation evidence](../README.md#checks)).
-- Refresh the integrated audit before release; the [residual findings](#test-and-fuzz-json-oracle-update-2027-01-01) remain open.
+- Refresh the integrated audit before release; the [residual findings](#post-10b-lockfile-review) remain open.
 
 - `ed25519-dalek` 3.x and `x25519-dalek` 3.x exist; they were not adopted
   because they move to `rand_core` 0.9 and newer MSRVs and offer nothing the

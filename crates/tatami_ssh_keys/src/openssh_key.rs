@@ -22,7 +22,7 @@
 //! | Key type | Checked here | Checked when the host loads the converted key |
 //! |---|---|---|
 //! | Ed25519 | public key re-derived from the seed (`ed25519-dalek`) | — |
-//! | RSA | public key within the `crate::rsa` policy; `p · q = n` and `d < n` (`crypto-bigint`, constant time) | `ring` validates the PKCS#1 components (and a probe signature, in the QUIC adapter) |
+//! | RSA | public key within the `crate::rsa` policy; `p · q = n` and `d < n` (`crypto-bigint`; no timing guarantee) | `ring` validates the PKCS#1 components (and a probe signature, in the QUIC adapter) |
 //! | ECDSA P-256 | point encoding | `ring` re-derives the public point from the scalar and compares |
 //!
 //! The QUIC host adapter always loads the converted key with `ring` and
@@ -32,9 +32,11 @@
 //! RSA keys are converted to PKCS#1 `RSAPrivateKey` (RFC 8017 A.1.2).
 //! OpenSSH stores `n, e, d, iqmp, p, q` but not the CRT exponents
 //! `dP = d mod (p−1)` and `dQ = d mod (q−1)`; they are computed with
-//! `crypto-bigint` (`Uint::rem`, constant time in the dividend, variable
-//! only in the divisor's bit length, which is public: half the modulus
-//! size). No RSA signing or decryption happens here, and the `rsa` crate
+//! `crypto-bigint`. The locked 0.5.5 is affected by RUSTSEC-2026-0387.
+//! Treat the factors and their lengths as private; fixed-width storage does
+//! not establish constant-time import. Do not expand private RSA loading
+//! beyond the diagnostic pending remediation. This is separate from public
+//! signature verification. No RSA signing or decryption happens here, and the `rsa` crate
 //! (RUSTSEC-2023-0071) is not used. P-256 keys become a SEC1
 //! `ECPrivateKey` (RFC 5915) with the public key included; Ed25519 keys an
 //! RFC 8410 PKCS#8 `OneAsymmetricKey`.

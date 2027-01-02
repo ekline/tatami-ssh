@@ -1,0 +1,54 @@
+name: Dependency audit
+
+on:
+  schedule:
+    - cron: '37 6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # Never execute the candidate Makefile, Python modules or Cargo configuration.
+      - name: Check out trusted checker and exception policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Check out revision to inspect as data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Scan all tracked Cargo locks
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 -I "$GITHUB_WORKSPACE/trusted/scripts/dependency_audit.py" \
+            --project "$GITHUB_WORKSPACE/candidate" --reports "$RUNNER_TEMP/audit-reports"
+      - name: Summarize even when findings block the check
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/audit-reports/summary.md" >> "$GITHUB_STEP_SUMMARY" || {
+            echo 'Incomplete audit: missing summary. Check setup and scanner logs.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+      - name: Retain raw reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dependency-audit
+          path: ${{ runner.temp }}/audit-reports/
+          if-no-files-found: error
+          retention-days: 5
+      - name: Offline checker tests (trusted revision)
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: python3 -I -B -m unittest discover -s "$GITHUB_WORKSPACE/trusted/scripts" -p test_dependency_audit.py
