@@ -157,6 +157,7 @@ impl Attempt {
 pub struct Options {
     pub client: Arc<TransportConfig>,
     pub server: Arc<TransportConfig>,
+    pub endpoint_seeds: Option<[[u8; 32]; 2]>,
     pub allow_migration: bool,
     pub budget: Budget,
 }
@@ -166,6 +167,7 @@ impl Default for Options {
         Options {
             client: transport(|_| {}),
             server: one_stream(),
+            endpoint_seeds: None,
             allow_migration: true,
             budget: Budget::default(),
         }
@@ -192,6 +194,7 @@ pub fn attempt(client: &Client, server: &Server, o: Options) -> Result<Attempt, 
     let net = Network::new(Setup {
         client: (c, o.client),
         server: (s, o.server),
+        endpoint_seeds: o.endpoint_seeds,
         server_name: client.name,
         allow_migration: o.allow_migration,
         server_addr: server_addr(),

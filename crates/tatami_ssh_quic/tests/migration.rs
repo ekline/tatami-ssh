@@ -1,4 +1,4 @@
-//! Round 9E.2: one connection and one open stream across changes of the
+//! Rounds 9E.2 and 10B.0b: one connection and one open stream across changes of the
 //! client's address, in memory. The payload is a counter pattern, not SSH, and
 //! its ALPN is not a candidate profile.
 //!
@@ -9,6 +9,8 @@
 
 #![cfg(feature = "quinn-backend")]
 
+#[path = "migration/mtu.rs"]
+mod mtu;
 mod support;
 
 use std::collections::BTreeSet;
@@ -38,21 +40,25 @@ fn pattern(direction: Direction, offset: usize) -> u8 {
 }
 
 fn network(allow_migration: bool, budget: Budget) -> Network {
-    let (mut client, mut server, _) = matching(Profile::RpkV0);
-    client.alpn = vec![b"tatami-migration-test/0".to_vec()];
-    server.alpn.clone_from(&client.alpn);
-    let options = Options {
+    configured_network(Options {
         allow_migration,
         budget,
         ..Options::default()
-    };
+    })
+}
+
+fn configured_network(options: Options) -> Network {
+    let (mut client, mut server, _) = matching(Profile::RpkV0);
+    client.alpn = vec![b"tatami-migration-test/0".to_vec()];
+    server.alpn.clone_from(&client.alpn);
     attempt(&client, &server, options).unwrap().net
 }
 
 /// Marks one direction's progress on the open stream.
 #[derive(Default)]
 struct Flow {
-    sent: usize,
+    generated: Vec<u8>,
+    accepted: usize,
     received: usize,
 }
 
@@ -67,14 +73,14 @@ struct Session {
 }
 
 impl Session {
-    /// Confirmed connection with a spare CID and proven two-way progress.
-    fn start() -> Self {
-        let mut net = network(true, Budget::default());
-        net.handshake().unwrap();
-        net.run(None, |n| n.migration_ready().is_ok()).unwrap();
+    fn open(mut net: Network) -> Self {
+        net.run(Some(IDLE), |n| {
+            n.client.connected() && n.server.connected() && n.migration_ready().is_ok()
+        })
+        .unwrap();
         let id = net.client.conn().streams().open(Dir::Bi).unwrap();
         assert_eq!(id, StreamId::new(Initiator::Client, Dir::Bi, 0));
-        let mut s = Session {
+        Session {
             id,
             up: Flow::default(),
             down: Flow::default(),
@@ -82,26 +88,44 @@ impl Session {
             peer: peer_key(&mut net),
             crypto_frames: crypto_frames(&mut net),
             net,
-        };
+        }
+    }
+
+    /// Confirmed connection with a spare CID and proven two-way progress.
+    fn start() -> Self {
+        let mut s = Self::open(network(true, Budget::default()));
         s.send(Direction::ToServer, CHUNK);
         s.receive(None).unwrap();
-        assert_eq!(s.net.server.conn().streams().accept(Dir::Bi), Some(id));
+        assert_eq!(s.net.server.conn().streams().accept(Dir::Bi), Some(s.id));
         s.exchange(3);
         assert_eq!(s.net.server.conn().remote_address(), home());
         s
     }
 
+    fn flow(&mut self, direction: Direction) -> &mut Flow {
+        match direction {
+            Direction::ToServer => &mut self.up,
+            Direction::ToClient => &mut self.down,
+        }
+    }
+
     fn send(&mut self, direction: Direction, len: usize) {
+        let flow = self.flow(direction);
+        let start = flow.generated.len();
+        flow.generated
+            .extend((start..start + len).map(|i| pattern(direction, i)));
+        self.submit(direction, len);
+    }
+
+    fn submit(&mut self, direction: Direction, len: usize) {
         let (side, flow) = match direction {
             Direction::ToServer => (&mut self.net.client, &mut self.up),
             Direction::ToClient => (&mut self.net.server, &mut self.down),
         };
-        let data: Vec<_> = (flow.sent..flow.sent + len)
-            .map(|i| pattern(direction, i))
-            .collect();
-        let n = side.conn().send_stream(self.id).write(&data).unwrap();
+        let data = &flow.generated[flow.accepted..flow.accepted + len];
+        let n = side.conn().send_stream(self.id).write(data).unwrap();
+        flow.accepted += n;
         assert_eq!(n, len, "test data fits the default windows");
-        flow.sent += len;
     }
 
     /// Runs until everything sent has arrived, checking every byte.
@@ -114,13 +138,16 @@ impl Session {
             ] {
                 let mut got = Vec::new();
                 assert_eq!(read(side.conn(), id, 1 << 16, &mut got), ReadEnd::Open);
-                for b in got {
-                    assert!(b == pattern(direction, flow.received), "stream corrupted");
-                    flow.received += 1;
-                }
-                assert!(flow.received <= flow.sent, "duplicate stream bytes");
+                let end = flow.received + got.len();
+                assert!(end <= flow.accepted, "duplicate stream bytes");
+                assert!(
+                    got == flow.generated[flow.received..end],
+                    "{direction:?} stream corrupted at offset {}",
+                    flow.received
+                );
+                flow.received = end;
             }
-            up.received == up.sent && down.received == down.sent
+            up.received == up.accepted && down.received == down.accepted
         })
     }
 
@@ -136,7 +163,11 @@ impl Session {
 
     /// Same connection, stream, peer and exporter; server now sees `at`.
     fn assert_continuous(&mut self, at: SocketAddr) {
+        assert_eq!(self.net.source(), at);
+        assert_eq!(self.net.client.conn().remote_address(), server_addr());
         assert_eq!(self.net.server.conn().remote_address(), at);
+        assert_eq!(self.net.server.conn().streams().accept(Dir::Bi), None);
+        assert!(!self.net.client.conn().is_closed() && !self.net.server.conn().is_closed());
         assert_eq!((self.net.accepts, self.net.refused), (1, 0));
         assert_eq!(crypto_frames(&mut self.net), self.crypto_frames);
         assert!(peer_key(&mut self.net) == self.peer);

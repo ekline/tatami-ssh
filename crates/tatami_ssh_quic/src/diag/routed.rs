@@ -76,6 +76,9 @@ pub struct Setup {
     pub client: (Arc<QuicClientConfig>, Arc<TransportConfig>),
     /// Server TLS and transport configuration.
     pub server: (Arc<QuicServerConfig>, Arc<TransportConfig>),
+    /// Optional client and server Quinn seeds for reproducible packet-number
+    /// skips and loss recovery. Test network only; does not seed TLS.
+    pub endpoint_seeds: Option<[[u8; 32]; 2]>,
     /// Name given to TLS.
     pub server_name: &'static str,
     /// The server accepts packets from a changed client address.
@@ -114,6 +117,10 @@ pub struct Link {
     pub to_server: bool,
     /// Server to client works.
     pub to_client: bool,
+    /// Inclusive UDP payload ceiling toward the server; `None` is unlimited.
+    pub max_payload_to_server: Option<usize>,
+    /// Inclusive UDP payload ceiling toward the client; `None` is unlimited.
+    pub max_payload_to_client: Option<usize>,
     /// Applied to the next datagrams sent to the server, in order.
     pub faults_to_server: VecDeque<Fault>,
     /// Applied to the next datagrams sent to the client, in order.
@@ -126,8 +133,22 @@ impl Link {
             bound: true,
             to_server: true,
             to_client: true,
+            max_payload_to_server: None,
+            max_payload_to_client: None,
             faults_to_server: VecDeque::new(),
             faults_to_client: VecDeque::new(),
+        }
+    }
+
+    fn route(&mut self, direction: Direction) -> Option<(Option<usize>, &mut VecDeque<Fault>)> {
+        match direction {
+            Direction::ToServer if self.to_server => {
+                Some((self.max_payload_to_server, &mut self.faults_to_server))
+            }
+            Direction::ToClient if self.to_client => {
+                Some((self.max_payload_to_client, &mut self.faults_to_client))
+            }
+            _ => None,
         }
     }
 
@@ -136,6 +157,17 @@ impl Link {
         self.to_server = false;
         self.to_client = false;
     }
+}
+
+/// Sender counter changes during a single, unsegmented `poll_transmit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Traffic {
+    /// Included at least one STREAM frame (possibly a retransmission).
+    Stream,
+    /// Quinn counted a path MTU probe.
+    MtuProbe,
+    /// Neither counter increased, or a direct endpoint response.
+    Other,
 }
 
 /// Metadata of one sent datagram. No payload.
@@ -153,11 +185,18 @@ pub struct Sent {
     pub size: usize,
     /// Destination connection ID of a short-header packet.
     pub cid: Option<[u8; CID_LEN]>,
+    /// Sender-side evidence, not a count of bytes received by the application.
+    pub traffic: Traffic,
+    /// Exceeded the live route's UDP payload ceiling at send time.
+    pub oversized: bool,
     /// Lost at the sender's link.
     pub dropped: bool,
+    /// Copies actually handed to the destination endpoint (zero to two).
+    pub delivered: u8,
 }
 
 struct Packet {
+    sent_index: usize,
     direction: Direction,
     source: SocketAddr,
     destination: SocketAddr,
@@ -284,7 +323,8 @@ pub struct Network {
     pub client: Side,
     /// Server endpoint.
     pub server: Side,
-    /// Metadata of every datagram sent within budget.
+    /// Metadata of every datagram sent within budget. Keep indices stable:
+    /// in-flight copies update their entry on arrival.
     pub log: Vec<Sent>,
     /// `Endpoint::accept` calls. Continuity requires exactly one.
     pub accepts: usize,
@@ -318,7 +358,17 @@ impl Network {
         let mut cc = quinn_proto::ClientConfig::new(setup.client.0);
         cc.transport_config(setup.client.1);
         cc.version(QUIC_VERSION_1);
-        let mut client = Side::new(Endpoint::new(endpoint_config(), None, false, None));
+        // This virtual link never fragments. Only transports explicitly opting
+        // into discovery use this capability; the diagnostic disables it.
+        let allow_mtud = true;
+        let config = |index: usize| {
+            let mut config = endpoint_config();
+            if let Some(seeds) = setup.endpoint_seeds {
+                Arc::make_mut(&mut config).rng_seed(Some(seeds[index]));
+            }
+            config
+        };
+        let mut client = Side::new(Endpoint::new(config(0), None, allow_mtud, None));
         client.conn = Some(
             client
                 .endpoint
@@ -328,9 +378,9 @@ impl Network {
         Ok(Network {
             client,
             server: Side::new(Endpoint::new(
-                endpoint_config(),
+                config(1),
                 Some(Arc::new(sc)),
-                false,
+                allow_mtud,
                 None,
             )),
             log: Vec::new(),
@@ -568,7 +618,7 @@ impl Network {
             }
         }
         loop {
-            let transmit = {
+            let (transmit, traffic) = {
                 let side = match direction {
                     Direction::ToServer => &mut self.client,
                     Direction::ToClient => &mut self.server,
@@ -577,12 +627,21 @@ impl Network {
                     break;
                 };
                 side.buf.clear();
-                conn.poll_transmit(self.now, 1, &mut side.buf)
+                let before = conn.stats();
+                let Some(t) = conn.poll_transmit(self.now, 1, &mut side.buf) else {
+                    break;
+                };
+                let after = conn.stats();
+                let traffic = if after.path.sent_plpmtud_probes > before.path.sent_plpmtud_probes {
+                    Traffic::MtuProbe
+                } else if after.frame_tx.stream > before.frame_tx.stream {
+                    Traffic::Stream
+                } else {
+                    Traffic::Other
+                };
+                (t, traffic)
             };
-            let Some(t) = transmit else {
-                break;
-            };
-            self.send_from_side_buf(direction, t)?;
+            self.send_from_side_buf(direction, transmit, traffic)?;
         }
         let side = match direction {
             Direction::ToServer => &mut self.client,
@@ -597,7 +656,12 @@ impl Network {
 
     /// Checks datagram, byte and in-flight allowances *before* copying out of
     /// the emitting side's scratch buffer, logging `Sent` or queuing delivery.
-    fn send_from_side_buf(&mut self, direction: Direction, t: Transmit) -> Result<(), Stop> {
+    fn send_from_side_buf(
+        &mut self,
+        direction: Direction,
+        t: Transmit,
+        traffic: Traffic,
+    ) -> Result<(), Stop> {
         assert!(t.segment_size.is_none(), "segmentation is off");
         let source = match direction {
             Direction::ToServer => self.source,
@@ -610,28 +674,17 @@ impl Network {
             Direction::ToServer => source,
             Direction::ToClient => t.destination,
         };
-        // Peek the fault first so an overrun changes no link schedule or state.
-        let link_pos = self.links.iter().position(|(a, _)| *a == client);
-        let (fault, pop_fault) = match (link_pos, direction) {
-            (Some(i), Direction::ToServer) if self.links[i].1.to_server => (
-                self.links[i]
-                    .1
-                    .faults_to_server
-                    .front()
-                    .copied()
-                    .unwrap_or(Fault::None),
-                true,
-            ),
-            (Some(i), Direction::ToClient) if self.links[i].1.to_client => (
-                self.links[i]
-                    .1
-                    .faults_to_client
-                    .front()
-                    .copied()
-                    .unwrap_or(Fault::None),
-                true,
-            ),
-            _ => (Fault::Drop, false),
+        // Each attempt on a live route consumes one scheduled slot, even
+        // when the ceiling overrides a delay or duplicate. Peek until budgeted.
+        let route = self
+            .links
+            .iter_mut()
+            .find(|(a, _)| *a == client)
+            .and_then(|(_, link)| link.route(direction));
+        let (fault, oversized) = match &route {
+            Some((Some(limit), _)) if t.size > *limit => (Fault::Drop, true),
+            Some((_, faults)) => (faults.front().copied().unwrap_or(Fault::None), false),
+            None => (Fault::Drop, false),
         };
         let copies = match fault {
             Fault::Drop => 0,
@@ -649,17 +702,8 @@ impl Network {
             return Err(Stop::Budget);
         }
 
-        if pop_fault {
-            if let Some(i) = link_pos {
-                match direction {
-                    Direction::ToServer => {
-                        self.links[i].1.faults_to_server.pop_front();
-                    }
-                    Direction::ToClient => {
-                        self.links[i].1.faults_to_client.pop_front();
-                    }
-                }
-            }
+        if let Some((_, faults)) = route {
+            faults.pop_front();
         }
         self.used.datagrams = next_datagrams.unwrap();
         self.used.bytes = next_bytes.unwrap();
@@ -679,7 +723,10 @@ impl Network {
             destination: t.destination,
             size: t.size,
             cid,
+            traffic,
+            oversized,
             dropped: fault == Fault::Drop,
+            delivered: 0,
         });
         let base = self.now + self.latency;
         match (fault, payload) {
@@ -710,6 +757,7 @@ impl Network {
     ) {
         self.order += 1;
         let packet = Packet {
+            sent_index: self.log.len() - 1,
             direction,
             source,
             destination: t.destination,
@@ -753,6 +801,7 @@ impl Network {
                         &mut self.client
                     }
                 };
+                self.log[p.sent_index].delivered += 1;
                 side.buf.clear();
                 let event = side.endpoint.handle(
                     now,
@@ -799,7 +848,7 @@ impl Network {
                     Direction::ToServer => Direction::ToClient,
                     Direction::ToClient => Direction::ToServer,
                 };
-                self.send_from_side_buf(back, t)?;
+                self.send_from_side_buf(back, t, Traffic::Other)?;
             }
         }
         Ok(())
