@@ -8,7 +8,7 @@
 |---|---|
 | 9E | Extend the [virtual-clock harness](../crates/tatami_ssh_quic/src/diag/inmem.rs). Keep both endpoints, connection state and a test stream alive through path changes. Compare regular test-label exporter output in memory before and after. No SSH derivation; respect the [P-04 stop](quic-bootstrap.md#binding-review-plan). |
 | 10 | Application channel handles, authenticated identities and SSH state must not depend on socket addresses, QUIC connection IDs, stream IDs or key phases. |
-| 10B.0b | Exercise smaller and larger IPv4 paths in virtual time using length-prefixed test bytes on one open stream. No channel mapping. |
+| 10B.0b | Keep one open stream across smaller and larger virtual IPv4 paths with outgoing UDP payloads capped at 1,200 octets. Require exact ordered test bytes without reconnect. No channel mapping or adaptive discovery required. |
 | 11A | After binding approval, prove unchanged SSH SID, verified host, authenticated principal and agent call count across migration and key update. A separate reconnect control must derive a fresh SID. |
 | 11B | Real UDP with simultaneous channels: observe the intended new peer tuple at the server and sustained bidirectional progress with the old path disabled. |
 | 11C | Run the fault matrix and opt-in Linux namespaces with veth, netem, multiple routes and optional NAT. Exercise IPv4 and IPv6 separately. Changing family or server address is a separate feasibility question. |
@@ -52,15 +52,36 @@ Every success kept one accepted connection, no further CRYPTO frames, the same p
 
 **1 January 2027 · IPv4, virtual time, `quinn-proto` 0.11.19.** [Draft §8.3.1, Maximum packet size](ssh-over-quic-draft-00.md#831-maximum-packet-size) counts the data string, not the stream record or a UDP payload. A reliable record can span many packets and be repacketized after loss. Neither advertised SSH maximum changes with the route. The [test](../crates/tatami_ssh_quic/tests/migration/mtu.rs) exercises transport packetization, **not** negotiation or enforcement of those maxima.
 
-Run `cargo test --locked -p tatami_ssh_quic --all-features --test migration mtu:: -- --nocapture --test-threads=1` for per-direction counts, sizes and timing. The [routed link](../crates/tatami_ssh_quic/src/diag/routed.rs) never fragments. With GSO off, it charges each full transmit once and silently drops anything over that route's directional ceiling. A live-route attempt consumes its fault slot even when oversize; a budget overrun does not. An independent boundary test delivered a 1,252-byte transmit twice under duplication and rejected 1,253 whole under the same schedule. Drops consume no flight slots. Arrival uses the original tuples, not the current route.
+**Post-10B clarification agreed 1 January 2027.** The continuity baseline uses a fixed **1,200-octet UDP payload ceiling** at both endpoints for the connection lifetime. It assumes each working path can carry that payload in both directions. Adaptive MTU discovery is optional, not an acceptance gate or a selected performance default.
+
+Run `CARGO_TARGET_DIR=target/10b-migration cargo test --locked -p tatami_ssh_quic --all-features --test migration mtu:: -- --nocapture --test-threads=1` for the baseline and link boundary test. Add `--ignored` after `--` to run only the five Quinn discovery observations.
+
+The [routed link](../crates/tatami_ssh_quic/src/diag/routed.rs) never fragments. With GSO off, it charges each full transmit once and silently drops anything over that route's directional ceiling. A live-route attempt consumes its fault slot even when oversize; a budget overrun does not. An independent boundary test delivered a 1,252-byte transmit twice under duplication and rejected 1,253 whole under the same schedule. Drops consume no flight slots. Arrival uses the original tuples, not the current route.
 
 - Minimal headers: IP MTUs `1500 → 1280 → 1500` give UDP payload ceilings **`1472 → 1252 → 1472`** for IPv4 (subtract 20 + 8), `1452 → 1232 → 1452` for IPv6 (subtract 40 + 8, no extensions). These are **before** QUIC overhead. Every working path permits 1,200. IPv6 was not run here.
-- Only the test transports opt into discovery on both ends (upper bound 1,472); the server grants one bidirectional stream. Fixed Quinn endpoint seeds stabilize packet-number skips, not TLS keys. The 10 ms one-way delay, five-second idle timeout and default network caps remain: 20,000 steps, 20,000 sends, 8 MiB UDP payload, 100,000 events and 2,048 simultaneous copies. The shipping diagnostic still disables discovery, streams and DATAGRAMs.
-- A four-byte big-endian length precedes opaque patterns of `9 + 32768` or `13 + 32768` bytes: **32,781 or 32,785** bytes on the stream. Both directions first delivered STREAM-bearing datagrams larger than 1,252. On each cut the client had generated the full next record, Quinn had accepted **4,996** bytes, and the server had read and checked **4,096**. The link dropped the transmission carrying the next 900 bytes. The client moved IP only, disabled the old route and submitted the rest without replaying the accepted prefix.
+- The test server grants one bidirectional stream. Fixed Quinn endpoint seeds stabilize packet-number skips, not TLS keys. The 10 ms one-way delay, five-second idle timeout and default network caps remain: 20,000 steps, 20,000 sends, 8 MiB UDP payload, 100,000 events and 2,048 simultaneous copies. The shipping diagnostic still disables discovery, streams and DATAGRAMs.
+- A four-byte big-endian length precedes opaque patterns of `9 + 32768` or `13 + 32768` bytes: **32,781 or 32,785** bytes on the stream. In both out-and-back runs, on each cut the client had generated the full next record, Quinn had accepted **4,996** bytes, and the server had read and checked **4,096**. The link dropped the transmission carrying the next 900 bytes. The client moved IP only, disabled the old route and submitted the rest without replaying the accepted prefix.
+
+The client moved from `192.0.2.10:50000` (A) to `198.51.100.10:50000` (B) and back. Up is client → server. Tables show **count / maximum UDP payload bytes** on the named tuple, grouped by send epoch, including handshake traffic on the first path and the injected loss before each move. A dash means none. The STREAM column is a subset of endpoint deliveries, not an application byte count.
+
+### Fixed 1,200: continuity only
+
+With discovery disabled, `fixed_1200_preserves_stream_continuity_mid_record` checked every transmit in both directions, including the handshake and disabled routes. No probes, no payload over 1,200 and no oversize drops. In addition to the two injected losses below, one 1,200-byte server transmit to the disabled tuple was lost at each move.
+
+| Path / ceiling | Direction | Attempted | Dropped | Delivered | Delivered with STREAM |
+|---|---|---:|---:|---:|---:|
+| A / 1472 | Up | 101 / 1200 | 1 / 945 | 100 / 1200 | 91 / 1200 |
+| A / 1472 | Down | 70 / 1200 | — | 70 / 1200 | 58 / 1200 |
+| B / 1252 | Up | 95 / 1200 | 1 / 945 | 94 / 1200 | 87 / 1200 |
+| B / 1252 | Down | 72 / 1200 | — | 72 / 1200 | 58 / 1200 |
+| A again / 1472 | Up | 91 / 1200 | — | 91 / 1200 | 83 / 1200 |
+| A again / 1472 | Down | 69 / 1200 | — | 69 / 1200 | 58 / 1200 |
+
+Both interrupted records finished in **30 ms** of virtual time after the move. Each phase took about **208 ms** including two more records each way and 50 ms to settle. Ordered reads matched **295,045 bytes up / 196,698 down** on the original stream. One accepted connection, no refused reconnect, no additional received CRYPTO frames, unchanged peer key and matching unchanged test exporters. This shows stream continuity, not MTU adaptation, SSH channel operation or relative performance.
 
 ### Out and back with loss
 
-The client moved from `192.0.2.10:50000` (A) to `198.51.100.10:50000` (B) and back. Up is client → server. Cells are **count / maximum UDP payload bytes** on the named tuple, grouped by send epoch, including handshake traffic on the first path and the injected loss before each move. A dash means none. The STREAM column is a subset of endpoint deliveries, not an application byte count.
+**Optional Quinn discovery observation.** Both test endpoints enabled discovery with an upper bound of 1,472. Before the first move both directions delivered STREAM-bearing datagrams larger than 1,252. This precondition and the controls below apply only to the discovery experiment.
 
 | Path / ceiling | Direction | Attempted | Dropped | Delivered | Delivered with STREAM |
 |---|---|---:|---:|---:|---:|
@@ -94,9 +115,9 @@ These are observed sizes and counts, not constants for other Quinn releases or n
 
 | Owner | Evidence still required |
 |---|---|
-| 11B.0–11B.2 | Model then replay these cuts with actual mapped DATA and stderr, a second active channel, dual windows (11B.1) and QUIC-only byte credit (11B.2). Preserve SID, identities, authentication count, channel IDs, stream associations and both directional maxima. Verify record boundaries, credit, control progress, final bytes, EOF, FIN, exit and close. Include [real UDP loopback migration](#socket-fixtures) of the reliable baseline in 11B.2. Aliases establish address changes, not MTU changes. |
-| 11C | Opt-in isolated Linux network namespaces and veth links with distinct MTUs. Run IPv4 and IPv6 separately with loss, a return path and key update. Capture sizes at the link with offloads disabled or accounted for. Separate silent drops from ICMP feedback. Use teardown guards; never change host routes or host interface MTUs. |
-| 16, after reliable forwarding | Feasibility and review only: exercise the following checks with real RFC 9221 DATAGRAMs before any feature decision. |
+| 11B.0–11B.2 | Model then repeat the fixed 1,200 mid-record cuts on authenticated reliable channels with actual mapped DATA and stderr, a second active channel, dual windows (11B.1) and QUIC-only byte credit (11B.2). Require exact ordered bytes without reconnect. Preserve SID, verified host and user identities, authentication count, channel IDs, stream associations and both directional SSH maxima. Verify record boundaries, credit, control progress, final bytes, EOF, FIN, exit and close. Include [real UDP loopback migration](#socket-fixtures) of the reliable baseline in 11B.2. Aliases establish address changes, not MTU changes. |
+| 11C | Before choosing a performance default, compare fixed 1,200 with Quinn discovery on moves to smaller and larger paths. Measure silent loss, recovery time, bulk throughput and CPU cost on ordinary networks and, where available, jumbo-frame networks. Use opt-in isolated Linux network namespaces and veth links with distinct MTUs. Run IPv4 and IPv6 separately with loss, a return path and key update. Capture sizes at the link with offloads disabled or accounted for. Separate silent drops from ICMP feedback. Use teardown guards; never change host routes or host interface MTUs. |
+| 16, after reliable forwarding | Feasibility and review only: verify with real RFC 9221 DATAGRAMs that the entire encoded message (`9 + N`) fits the current QUIC DATAGRAM payload budget at send time, including after migration. |
 
 ### Future DATAGRAM size checks
 

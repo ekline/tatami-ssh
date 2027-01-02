@@ -547,11 +547,13 @@ Receivers MUST NOT require a record to fit in a single read, QUIC `STREAM` frame
 
 The maximum packet size fields of `SSH_MSG_CHANNEL_OPEN` and `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` retain their function as directional limits on the size of individual channel data messages. For this specification, the maximum packet size specifies the maximum number of octets in the data string of an `SSH_MSG_CHANNEL_DATA` or `SSH_MSG_CHANNEL_EXTENDED_DATA` message, excluding the string length field and other message framing.
 
-For channels carried over reliable QUIC streams, the maximum packet size is independent of the path MTU and the maximum QUIC datagram size. A single SSH channel data message can be carried in multiple QUIC packets. Changes in the path MTU do not require renegotiation of the SSH channel maximum packet size.
+Each endpoint advertises the limit it is prepared to receive. The opener's value limits data sent to the opener. The confirmer's value limits data sent to the confirmer. A sender MUST respect the recipient's limit and the applicable record and transport limits. An endpoint MUST NOT advertise a maximum larger than it can receive for every permitted data message type after accounting for framing.
 
-**Conditional future work (RFC 9221).** For channels carried in QUIC DATAGRAM frames, the sender MUST additionally ensure that the complete encapsulated message fits within the currently applicable QUIC DATAGRAM size limit.
+For channels carried over reliable QUIC streams, the maximum packet size is independent of the path MTU and the maximum QUIC datagram size. A single SSH channel data message can be carried in multiple QUIC packets.
 
-Each endpoint advertises the limit it is prepared to receive. The opener's value limits data sent to the opener. The confirmer's value limits data sent to the confirmer. A sender MUST respect the recipient's limit and the applicable record and transport limits. An endpoint MUST NOT advertise a maximum larger than it can receive for every permitted data message type after accounting for framing. A change of network path does not change either advertised value.
+An endpoint MAY limit the UDP payload size of its outgoing QUIC datagrams to 1,200 octets for the lifetime of the connection. When larger datagrams are used, the QUIC transport handles path MTU discovery and packetization in accordance with [RFC 9000 §14](https://www.rfc-editor.org/rfc/rfc9000.html#section-14). Changes in path MTU do not alter either endpoint’s advertised SSH channel maximum packet size.
+
+**Conditional future work (RFC 9221).** At send time, including after migration, the sender MUST additionally ensure that the entire encoded message fits within the current QUIC DATAGRAM payload budget. For Section 8.5 this is `9 + N` octets, not just the `N` data octets. The sender MUST NOT split a message across DATAGRAM frames.
 
 ### 8.4. Cross-stream ordering, termination and error handling
 
