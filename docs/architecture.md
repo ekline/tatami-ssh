@@ -9,8 +9,8 @@ and `tatami_ssh_cli` (the command-line programs, split out of the facade).
 All contain working code (see [Locations](#locations-and-next-implementation-slice)
 below). Client TCP `publickey` authentication (Ed25519 and opt-in composites
 with checked policy) and the portable RFC 4254 channel engine (`90`–`100`) are
-implemented; live TCP channel execution belongs to 10B and shipped QUIC remains
-diagnostic only.
+implemented. A checked client can run one non-PTY command against OpenSSH over
+TCP. Shipped QUIC remains diagnostic only.
 
 ## Portability layers
 
@@ -148,11 +148,15 @@ proves end-to-end TCP login against stock `sshd`, `ssh-agent` and `ssh-add`
 with the user's private key deleted before connecting. The facade's `server`
 composition remains a scaffold.
 
+For a single command, start instead with the [checked policy and login](agent-and-key-policy.md#using-the-checked-facade). `CheckedClient::exec(command, io, deadline)` consumes that login. It opens one `session`, waits for confirmation and correlates one `exec` reply. Neither login nor `exit-status` implies exec acceptance. A server cannot open a channel or start a local process. Unsupported globals (including OpenSSH host-key advertisements) and channel requests have separate failure paths, only when a reply was requested. No new trust comes from the connection.
+
+`CommandIo` supplies nonblocking input, ordered tagged binary output, local rekey requests and cancellation. The [example](../crates/tatami_ssh/examples/checked_exec.rs) uses bounded in-memory capture. The driver sends one EOF at end of stdin and keeps reading. Peer close may arrive without EOF or with unread output. The engine queues reciprocal close; the driver drains the data and waits for the final protected disconnect write. `CommandOutcome::exit` is an optional full `u32` status or signal record. Only `success()` with an explicit zero after clean completion means success. Errors consume the connection; there is no replay or reconnect.
+
 In the channel layer, three responsibilities stay strictly separated ([W-54](decisions.md#w-54--reuse-ssh-channel-encodings-with-delivery-independent-identity-10a4), [W-55](decisions.md#w-55--split-controldata-quic-channel-experiment-10a4)):
 
 - `tatami_ssh_wire::channel` owns allocator-free syntactic codecs for RFC 4254 messages `90`–`100` (including `exec`, `exit-status` and `exit-signal`). Retaining the fields and channel numbers lets a dual-transport implementation reuse reviewed parsing, routing and authorization logic. It does not make a TCP-only peer QUIC-capable.
 - `tatami_ssh_connection` owns portable (`no_std` + `alloc`) protocol state: `OpeningEngine` (`90`–`92` admission, monotonic non-reused local numbers, tombstoned cancellations) and `ConnectionEngine` (`90`–`100` routing, generation-checked `ChannelHandle`s, OpenSSH-compatible payload-byte SSH windows, bounded data/stderr/control/event queues, FIFO request replies, `exec`/exit state, directional `EOF` and two-way `CLOSE`; see [`channel-matrix.md`](channel-matrix.md)). Neither knows about sockets or QUIC stream IDs.
-- The transport bindings (`tatami_ssh_tcp` and `tatami_ssh_quic`) own framing and scheduling. In 10B/10C, keep TCP's single encrypted packet stream and SSH windows. Track reusable parsers, channel state, policy checks and tests, and record dependencies on a single message order. Keep QUIC types out of the portable engine.
+- The transport bindings own framing and scheduling. [TCP duplex I/O](tcp-rekey.md#resumable-command-driver) retains one encrypted packet order per direction and SSH windows. The checked facade applies role, request-order and policy checks without exposing the socket. The codecs, channel state, policy decisions and scripted transcripts are reusable; TCP's shared backpressure, arrival order for exit versus output, and in-band rekey are not assumptions for QUIC. No QUIC types enter the portable engine.
 
 The [proposed QUIC binding](quic-channel-mapping.md) places opens and global replies on stream `0` so the client can apply the last eligible forwarded open before a successful cancellation reply. Other controls share that dispatch path by choice. This preserves per-direction transmission order, not serial execution. A gap there can delay unrelated controls. The binding would generate and consume the empty `CHANNEL_DATA` association marker, synchronize start requests, data, `EOF`, `FIN`, exit and `CLOSE`, and schedule bounded queues under shared connection credit and congestion control.
 
@@ -240,6 +244,8 @@ conformance.
 | `crates/tatami_ssh_tcp/src/handshake/{link,engine}.rs` | Packet layer with per-direction key state; the key-exchange `Core` shared by the handshake and live rekey (W-48) |
 | `crates/tatami_ssh_tcp/src/handshake/{service,schedule}.rs` | Live `ServiceTransport` and opt-in `ScheduledTransport` (W-46, W-47) |
 | `crates/tatami_ssh_tcp/src/io/handshake.rs` (`std`+`kex`) | Blocking driver with connect + overall deadlines and OS entropy (round 4) |
+| `crates/tatami_ssh_tcp/src/io/handshake/duplex.rs` | Resumable encrypted service I/O with one socket owner and bounded pending ciphertext |
+| `crates/tatami_ssh/src/client/{command,command_driver,command_tests}.rs` | Checked command lifecycle, nonblocking I/O callbacks, policy deadline and deterministic peer tests |
 | `crates/tatami_ssh_tcp/tests/openssh_handshake.rs` | Loopback OpenSSH interop; `TATAMI_REQUIRE_OPENSSH=1` requires the tools, `TATAMI_REQUIRE_OPENSSH_HYBRID=1` also requires `sshd` to accept the hybrid method |
 | `crates/tatami_ssh_quic/src/diag/{mod,identity,tls,server,client,inmem,udp}.rs` (`quinn-backend`) | QUIC/TLS diagnostic handshake observer: sans-I/O `ServerCore`/`ClientCore`, recording `ResolvesServerCert`, pinned certificate and RFC 7250 raw-public-key verifiers, rcgen test identities, in-memory pair for tests (`inmem`, feature `test-util` only), UDP adapter (round 4); `HostKeyIdentity` and `SshHostKeyVerifier` for SSH host keys as raw public keys (round 5, W-40) |
 | `crates/tatami_ssh_quic/tests/{inmem_handshake,loopback,exporter,rpk,host_key}.rs` | Evidence for the QUIC experiment (see `quic-observer-readiness.md`) (round 4; `host_key` round 5) |
@@ -556,8 +562,9 @@ after user authentication, or in the proposed QUIC record layer.
 
 Both [TCP composites](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability)
 passed host-only, user-only and combined logins. The combined cases include
-client-requested protected rekey after login. Live automatic and peer-initiated
-rekeys under sustained command traffic remain 10B work. A second cipher and
+client-requested protected rekey after login. A separate [10B stock OpenSSH
+proof](tcp-rekey.md#checked-command-evidence) uses Ed25519 and three rekey
+initiators under load. Next: the [restricted server review](server-session-security.md). A second cipher and
 `hmac-sha2-256` require a specified negotiation path (W-30 gap).
 
 The workspace still deliberately does not define QUIC record framing, window

@@ -51,6 +51,14 @@ Keep the same absolute `Instant` across calls for one operation. Each blocking a
 
 When waiting on an external event alongside SSH traffic (such as an SSH agent confirmation or cancellation token during user authentication), call `ServiceConnection::drive_until(poll_until, deadline)`. It drains buffered packets, finishes any sealed packet write (bounded by `deadline`), honors any earlier rekey wake-up, and returns `Ok(DriveOutcome::Idle)` if `poll_until` arrives while waiting for fresh socket reads — keeping the connection healthy while `deadline` remains the hard terminal bound. `ServiceConnection::disconnect(deadline)` seals and writes a final protected `DISCONNECT` (`BY_APPLICATION`) and shuts down the socket.
 
+### Resumable command driver
+
+`CheckedClient::exec` consumes the authenticated socket internally. A [nonblocking service owner](../crates/tatami_ssh_tcp/src/io/handshake/duplex.rs) retains the same scheduler, buffered input, clock origin and keys. The checked API exposes neither an unrestricted sender nor that owner. A poll attempts at most one socket write, one transport step and one read of up to 8,192 bytes. Idle is not timeout. There is no helper thread. Existing blocking methods are unchanged.
+
+A pre-acceptance `Busy` leaves the front intent intact. Acceptance seals once, including a threshold-crossing send. Resume only the ciphertext suffix after short writes. At most one service packet and the initial two-packet rekey flight can be outstanding; never splice another packet into a partial write. In-flight service data can still arrive before the peer proposal. [Local queue pressure](channel-matrix.md#4-checked-tcp-session-10b) holds one complete inbound message until capacity changes. Later TCP data, control and rekey cannot pass it; a long stall can end the operation.
+
+The earlier of the fixed operation deadline and monotonic policy expiry covers OPEN through disconnect, including rekeys, retries and output drain. The scheduler also enforces its own completion limit. The driver checks cancellation around callbacks and polls, backing off for at most 1 ms on idle. Scheduling delay, synchronous verification and caller code are outside that sleep bound: `CommandIo` and `on_use` must return promptly. Stalls use `WouldBlock`; broken pipes, timeouts, cancellation, expiry and ambiguous writes drop the connection without replay.
+
 ### Portable driver
 
 With `kex` (`no_std + alloc`), supply nondecreasing `Duration` offsets from one monotonic origin. Sample `initial_at` before the handshake and `now` at handoff. Scheduling evaluates existing usage and age immediately.
@@ -98,10 +106,24 @@ fn schedule(service: ServiceTransport, initial_at: Duration, now: Duration)
 
 In `io/handshake.rs` the virtual clock starts live I/O at 2 ms: idle age produces one `KEXINIT` at 10 ms and silence expires at 16 ms. A request at 2 ms expires at 8 ms despite a stalled first write, interruptions or trickled reads. An earlier caller deadline wins. These are synthetic timelines, not wall-clock measurements.
 
-**OpenSSH:** the [10.7p2 matrix](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability) demonstrates client-requested protected rekey after login for both combined composite rows and both separate composite-host/Ed25519-user `known_hosts` cases. These are not automatic or peer-initiated rekeys under load. OpenSSH 10.2p1's [`ssh_packet_need_rekeying`](https://github.com/openssh/openssh-portable/blob/V_10_2_P1/packet.c) skips automatic rekey before authentication even with a small `RekeyLimit`. In 10B force each initiator separately during sustained bidirectional command traffic; check server logs, exact bytes and exit status across rollover.
+**OpenSSH:** the [10.7p2 matrix](tatami-ssh-pqc-roadmap.md#9d2--tcp-interoperability) demonstrates client-requested protected rekey after login for both combined composite rows and both separate composite-host/Ed25519-user `known_hosts` cases. These are not automatic or peer-initiated rekeys under load. OpenSSH 10.2p1's [`ssh_packet_need_rekeying`](https://github.com/openssh/openssh-portable/blob/V_10_2_P1/packet.c) skips automatic rekey before authentication even with a small `RekeyLimit`. The following live evidence is post-authentication and separate from that matrix.
+
+### Checked command evidence
+
+Linux, non-root loopback, stock OpenSSH 10.6p1, `std,kex`, Ed25519 host and user signatures. Both runs passed independently: `make test-login` pinned `curve25519-sha256` for the command proof; `TATAMI_REQUIRE_OPENSSH_HYBRID=1 make test-login` pinned `mlkem768x25519-sha256`. No fallback. The [fixture](../crates/tatami_ssh/tests/openssh_agent_login/command.rs) uses fresh connections, an isolated agent and an exact pinned host. The key forces a fixed Python helper; no PTY, user rc, forwarding or interpretation of the supplied command by the helper. `sshd -T` checks the separate one-session profile.
+
+| Rekey during exec | Bytes verified **per stream** (stdin, stdout, stderr) | First post-start KEXINIT in server log |
+|---|---:|---|
+| Explicit client request | 6,291,593 | Received |
+| Client automatic threshold 1,572,864 protected bytes | 1,048,713 | Received |
+| Server `RekeyLimit=1572864` | 1,048,713 | Sent |
+
+Each case recorded one authentication, one command start, both `NEWKEYS` directions, and exactly five `on_use` events: initial KEX and host, user, then rekey KEX and host before the final stdin bytes. Effective client socket buffers were 16,384 send / 65,536 receive. Both sinks stalled and accepted at most 1,021 bytes per call. Stdout echoed the input; stderr inverted each byte. All three finished with status zero.
+
+Separate cases checked empty stdin and binary output, a trailing-space mismatch (126), early exit (37), and the unchanged `MaxSessions=0` login-only control (one authentication, open refused, zero starts). Stock CI requires the `10B.3 CHECKED EXEC OK` marker. These are local results, not evidence of composite command execution, a Tatami server, a shell or QUIC authentication.
 
 ## What this unlocks for QUIC and services
 
 The reusable result for `tatami_ssh_auth` is an authenticated **server** identity and a stable, transport-specific session binding, not a shared rekey state machine. SSH over QUIC should use QUIC's 1-RTT key update ([RFC 9001 §6](https://www.rfc-editor.org/rfc/rfc9001.html#section-6)); it should neither replay SSH KEX on a stream nor treat a key phase change as a new login. Unlike a fresh SSH Diffie–Hellman exchange, a QUIC key update derives the next traffic secret from the current one. Do not claim identical recovery properties.
 
-The QUIC draft can specify that distinction now. The control stream, record boundaries, exporter binding and channel/stream association still need a reviewed wire proposal before implementation. The first service test should be one non-interactive `exec` with separate stdout/stderr and an exit status against OpenSSH on TCP, then Tatami on QUIC. An interactive shell needs PTY and channel lifecycle support; modern `scp` normally uses the SFTP subsystem, so it follows SFTP v3, not a legacy SCP wire protocol (W-25).
+The QUIC draft can specify that distinction now. The control stream, record boundaries, exporter binding and channel/stream association still need a reviewed wire proposal before implementation. The TCP command is a control for future Tatami QUIC work, not evidence for the binding. An interactive shell needs PTY and channel lifecycle support; modern `scp` normally uses the SFTP subsystem, so it follows SFTP v3, not a legacy SCP wire protocol (W-25).

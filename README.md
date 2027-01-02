@@ -57,7 +57,7 @@ or `make -n build` to see the underlying command.
 make build                 # target/debug/{tatami,tatamid}
 make test                  # workspace tests with default features
 make fmt-check clippy      # check formatting and lint without editing
-make test-login            # require disposable OpenSSH login on Unix
+make test-login            # require disposable OpenSSH login and checked exec on Unix
 make ci                    # scripts/check-workspace.sh
 ```
 
@@ -135,11 +135,34 @@ sequence and library boundaries.
 Not implemented: CLI login flags, standalone RSA/ECDSA user authentication, a TCP SSH server handshake,
 writing or enrolling `known_hosts` (or reading `~/.ssh` implicitly),
 `@cert-authority` and host certificates, encrypted host keys, any SSH cipher
-other than `aes128-gcm@openssh.com`, live channels and data flow (only the
-channel-opening codecs and state machine exist), PTY/exec/forwarding/SFTP,
+other than `aes128-gcm@openssh.com`, interactive shell/PTY, forwarding, SFTP,
 and SSH over QUIC. The [Round 8A bootstrap proposal](docs/quic-bootstrap.md)
 is under review. Its experimental ALPN, control stream and framing are not
 implemented; session binding is the subject of Round 8B.
+
+## Running one checked TCP command
+
+The [Unix example](crates/tatami_ssh/examples/checked_exec.rs) uses the public
+`tatami_ssh` facade, not a system SSH client. It requires an independently
+verified **Ed25519 host pin**, hybrid KEX, and an Ed25519 identity already
+loaded in the explicitly named agent. Supply one OpenSSH public-key line in
+`alice.pub` and use fresh output paths in a trusted directory (Linux):
+
+```sh
+cut -d ' ' -f2 alice.pub | base64 -d > alice.blob
+cargo run --locked -p tatami_ssh --features std,kex --example checked_exec -- \
+  host.example 22 'SHA256:REPLACE_WITH_VERIFIED_PIN' alice alice.blob \
+  /path/to/agent.sock stdout.bin stderr.bin 'uname -s'
+```
+
+`CheckedClient::exec` consumes a checked login. The server typically passes
+that **single command string** to a shell. Do not assemble it from untrusted
+arguments. The example sends EOF, captures at most 1 MiB per binary stream
+and never prints peer text. Exit codes: 0 for clean remote status zero, 1 for
+any other remote result (including unknown), 2 for local or SSH failure. An
+error does not mean the command didn't run. Applications can stream stdin
+and output via [`CommandIo`](crates/tatami_ssh/src/client/command.rs).
+There is no `tatami exec` subcommand or interactive login yet.
 
 ## Running the probe
 
@@ -487,12 +510,20 @@ TATAMI_REQUIRE_OPENSSH_HYBRID=1 cargo test --locked -p tatami_ssh_tcp \
 TATAMI_REQUIRE_OPENSSH_HYBRID=1 make test-login
 ```
 
+**[Round 10B](docs/tcp-rekey.md#checked-command-evidence):** `make test-login`
+requires a non-root Unix account, stock OpenSSH tools and `/usr/bin/python3`
+for a fixed, disposable loopback command helper. The command test uses
+`std,kex` without composite features. It checks binary output, refusal,
+early exit, and exact duplex delivery across manual, automatic and
+server-initiated rekeys. [Virtual path-size tests](docs/quic-migration.md#round-10b0b-results)
+are separate: no SSH commands travel over QUIC.
+
 **[Round 10A](docs/channel-matrix.md):**
 `tatami_ssh_wire` and `tatami_ssh_connection` implement portable RFC 4254
 channel messages (`90`–`100`), payload-byte SSH window accounting for OpenSSH
 session compatibility, bounded stdout/stderr queues, FIFO request replies,
 `exec` and `exit-status`/`exit-signal`, directional `EOF` and two-way `CLOSE`.
-Live TCP command execution against `sshd` belongs to Round 10B; the candidate
+The TCP client now uses that engine. The candidate
 [QUIC channel mapping](docs/quic-channel-mapping.md) is a design proposal for
 Round 11B, not implemented QUIC channels.
 
@@ -560,8 +591,9 @@ See the [canonical roadmap](docs/roadmap.md) for [checked TCP policy](docs/agent
 
 The TCP library supports opt-in composite host and user signatures. Against
 OpenSSH 10.7p2, the client [requested a protected rekey](docs/tcp-rekey.md)
-after login. Automatic and peer-initiated rekeys under sustained command
-traffic still need live coverage in 10B. The CLI stops at service acceptance.
+after login. The [checked command](#running-one-checked-tcp-command) proof
+uses Ed25519 signatures. Next is a separately reviewed, restricted TCP server
+fixture (10C). The CLI stops at service acceptance.
 
 Before any early-access sharing or public announcement, complete the
 [historical OpenSSH CVE review](docs/openssh-cve-review.md) for the candidate

@@ -4,7 +4,7 @@ Round 9 lets an embedding Rust application sign in over TCP using an existing Un
 
 ## Today: library TCP login, diagnostic CLI
 
-Library callers using `tatami_ssh::client` (`std,kex`) can verify the server, reach `ssh-userauth` service acceptance, authenticate one Ed25519 or explicitly enabled composite user identity via an external signer or `tatami_ssh::host::agent::UnixAgent`, and receive back the live `AuthenticatedTcpClient` (`ServiceConnection`) for future channel work. The `tatami handshake` CLI remains diagnostic-only and disconnects at `ssh-userauth` service acceptance. The QUIC diagnostic verifies a server identity but carries no SSH records. See [workspace decisions](decisions.md) W-33, W-36–W-43 and W-50, and the [shared identity examples](../README.md#one-host-identity-across-tcp-and-quic).
+Library callers using `tatami_ssh::client` (`std,kex`) can verify the server, reach `ssh-userauth` service acceptance, authenticate one Ed25519 or explicitly enabled composite user identity via an external signer or `tatami_ssh::host::agent::UnixAgent`, and receive back the live `AuthenticatedTcpClient` (`ServiceConnection`). For one non-PTY command, use the [checked path](#using-the-checked-facade) instead. The `tatami handshake` CLI remains diagnostic-only and disconnects at `ssh-userauth` service acceptance. The QUIC diagnostic verifies a server identity but carries no SSH records. See [workspace decisions](decisions.md) W-33, W-36–W-43 and W-50, and the [shared identity examples](../README.md#one-host-identity-across-tcp-and-quic).
 
 TCP/22 and UDP/22 use the same OpenSSH lookup name. Operators can already select separate explicit `--known-hosts` files or fingerprint pins for each transport. Listing two matching keys in one file permits either key on either transport; it does **not** enforce separation.
 
@@ -57,7 +57,7 @@ The disposable OpenSSH 10.6p1 tests reached `USERAUTH_SUCCESS` with both
 `curve25519-sha256` (classical control) and `mlkem768x25519-sha256` (required
 hybrid), each with one stock-agent signature. With the correct pin but only
 classical KEX available, `RequireHybrid` returned `NoCommonKex` before client
-agent setup or signing. Rekey evidence at 9D.0 was scripted. The 9D.2 combined and separate `known_hosts` cases exercised live client-requested rekey after login; automatic and peer-initiated rekeys under sustained command traffic remain for 10B.
+agent setup or signing. Rekey evidence at 9D.0 was scripted. The 9D.2 combined and separate `known_hosts` cases exercised live client-requested rekey after login; the [10B automatic and peer-initiated command cases](tcp-rekey.md#checked-command-evidence) used Ed25519 signatures, not composites.
 
 **9D.2 — opt-in TCP composites.** Enable `tatami_ssh/composite-44` for
 `SignatureScheme::MlDsa44Ed25519` or `tatami_ssh/composite-87` for
@@ -118,7 +118,7 @@ Future `~/.config/tatami/ssh_config.d/` exceptions should record exact host, end
 
 The [compiling example](../crates/tatami_ssh/src/client/checked.rs) uses `TcpPolicy::strict(host, port, host_scheme, user_scheme)` and `TrustSnapshot::new` with a complete-key pin. `CheckedPlan::new` checks endpoint agreement, the authorized user blob and independent host and user verifier capabilities. The host verifier lives through rekeys; the user verifier is needed only for login. Use `connect()` or `establish(stream)` for verified handoff. System DNS may block; the deadline is checked again before socket attempts.
 
-For custom rules, `TcpPolicy::add_grant` takes an exclusive `Duration` measured from the fixed `Option<Instant>` epoch supplied to `CheckedPlan::new`. Do not reset that origin on retries. `None` cannot establish freshness. After handoff, use `CheckedSession::agent_deadline` for agent enumeration, `select_agent_identity` for exact selection and `CheckedLogin::deadline` for signing. `CheckedClient` exposes read-only transport evidence, not a mutable unchecked transport.
+For custom rules, `TcpPolicy::add_grant` takes an exclusive `Duration` measured from the fixed `Option<Instant>` epoch supplied to `CheckedPlan::new`. Do not reset that origin on retries. `None` cannot establish freshness. After handoff, use `CheckedSession::agent_deadline` for agent enumeration, `select_agent_identity` for exact selection and `CheckedLogin::deadline` for signing. `CheckedClient` exposes read-only transport evidence, not a mutable unchecked transport. Its consuming [`exec`](../crates/tatami_ssh/src/client/command.rs) keeps the same compiled rules, established trust and authenticated identity through rekey. A host-key advertisement does not authorize enrollment. Use prompt nonblocking callbacks and one fixed deadline for the whole command; cancellation or expiry discards the connection and never retries the command.
 
 `CheckedPlan::on_use` receives synchronous `UseEvent` values. Initial KEX, host and accepted user selections have `rekey: None`; each completed rekey reports KEX and host with the same one-based ordinal. `finding` identifies actual deprecated uses. The advisory evaluator, direct `TcpSession` composition above and lower-level handshake, service and authentication APIs leave policy enforcement to the application.
 
