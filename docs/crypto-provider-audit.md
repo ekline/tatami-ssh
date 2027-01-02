@@ -95,12 +95,12 @@ probing) and never part of the compiled library.
 | `aes-gcm` | 0.10.3 | `aes`, `zeroize` (defaults off; no `alloc`, no `getrandom`). `aes` 0.8.4, `ghash` 0.5.1 and `polyval` 0.6.2 are also named directly, only to enable their `zeroize` features, which `aes-gcm` does not forward | 1.56 | `aes` 0.8.4 (1.56), `ghash` 0.5.1 (1.56), `polyval`, `ctr`, `aead` 0.5.2, `universal-hash`, `subtle` | Keys and nonces are supplied by the caller; the in-place detached API is used so no plaintext copy is made by the provider. AES round keys are wiped on drop (a build-time assertion in `gcm.rs` checks this) | RFC 5116/5647 AES-128-GCM with constant-time GHASH; RustCrypto AEAD API allows detached tags and in-place operation, which the SSH packet layout needs |
 | `rand_core` | 0.6.4 | none | unset (crate documents 1.56 for 0.6) | none | Defines the `RngCore`/`CryptoRng` contract that portable code accepts by injection | Version the dalek 2.x crates expect; the host adapter supplies an implementation |
 | `getrandom` | 0.2.17 | none; **only in `tatami_ssh_tcp/std`** | unset (crate documents 1.36) | OS syscalls | Host entropy for the `std` adapter only | Never present in portable builds; fallible API is surfaced rather than panicking |
-| `zeroize` | 1.9.0 | `zeroize_derive` (defaults off) | **1.85** (equals the workspace MSRV) | proc-macro | Wipes shared secrets, derived keys and ephemeral scalars on drop | Standard secret-hygiene crate |
+| `zeroize` | 1.9.0 | `zeroize_derive` (defaults off) | **1.85** (original workspace MSRV) | proc-macro | Wipes shared secrets, derived keys and ephemeral scalars on drop | Standard secret-hygiene crate |
 | `subtle` | 2.6.1 | none | unset (documents 1.60) | none | Constant-time equality for fingerprint/pin and tag comparison | Avoids early-exit comparison on secret-adjacent values |
 | `base64ct` | 1.8.3 | `alloc` | **1.85** | none | none | Constant-time base64 for `SHA256:` fingerprints; no `std` |
 
 The highest declared `rust-version` in the original portable set was 1.85
-(`zeroize`, `base64ct`), equal to the workspace MSRV.
+(`zeroize`, `base64ct`), equal to the workspace MSRV at selection.
 `Cargo.lock` pinned the versions in this table at the time of selection.
 
 Not selected: `ring`/`aws-lc-rs` for the SSH side (C/assembly, `std`), RSA
@@ -160,7 +160,7 @@ document's `quinn-proto + rustls` candidate is now the decision, W-31):
 | `quinn-proto` | 0.11.18 | `rustls-ring`, `ring` (defaults off) | **1.85** | Sans-I/O QUIC state machine; no runtime. `Connection::crypto_session().export_keying_material(out, label, context)` exposes the TLS exporter (`src/crypto.rs` trait, `src/crypto/rustls.rs` impl over `rustls::quic::Connection::export_keying_material`); `Incoming::remote_address_validated()` and `may_retry()` expose address-validation state (`src/endpoint.rs`); `HandshakeData { protocol, server_name }` exposes the **negotiated** ALPN and SNI. The **offered** ALPN list is not exposed by quinn-proto; it is observable only through a rustls `ResolvesServerCert::resolve(ClientHello)` hook on the server. Version Negotiation is handled inside the endpoint and is not surfaced as an event. |
 | `rustls` | 0.23.45 | `ring`, `std`, `tls12` (defaults off) | 1.71 | `std` is required by the QUIC API surface; this is why the backend feature enables `std`. `CertificateType::RawPublicKey` and `AlwaysResolvesServerRawPublicKeys` / `AlwaysResolvesClientRawPublicKeys` exist (`src/server/handy.rs`, `src/client/handy.rs`), so RFC 7250 raw public keys are an API possibility to be proven by the experiment in this round, not assumed. |
 | `rustls-pki-types` | 1.15.1 | `std` | 1.60 | Certificate/key DER types |
-| `rcgen` | 0.13.2 | `ring`, `pem` (defaults off) | unset | Generates the ephemeral **test** identity; never used for production identity. Pulls `time` 0.3.45 (the newest `time` requires 1.88; the lockfile pins the 1.85-compatible release). |
+| `rcgen` | 0.13.2 | `ring`, `pem` (defaults off) | unset | Generates the ephemeral **test** identity; never used for production identity. Originally locked `time` 0.3.45; [updated to 0.3.55](#post-10b-remediation). |
 | `ring` | 0.17.14 | none | 1.66.0 | C and assembly; needs a C compiler at build time. Confined to the `quinn-backend` feature. |
 
 Constraints recorded: the whole backend requires `std`; it never appears in
@@ -197,7 +197,7 @@ KDF can run), `std`, `ecdsa`, `rsa`, `dsa`. `getrandom` is not in the graph of
 enforces that together with the absence of `rustls`/`ring`/`quinn`, of any
 `std` feature, of `hmac`/`sha1`/`ssh-key` without their features, and of
 `ssh-key`/`rustls`/`ring` in the portable `kex` graph of `tatami_ssh` and
-`tatami_ssh_cli`. MSRV stays 1.85.
+`tatami_ssh_cli`. The round 5 MSRV was 1.85.
 
 ## SHA-1 boundary (round 6)
 
@@ -297,7 +297,7 @@ with both features contains no `ring`, `rustls`, `getrandom`, `rsa` or
 | `ecdsa-sha2-nistp256` blob (curve name, 65-byte uncompressed point) and signature (strict non-zero `r`, `s` ≤ 32 bytes) | `tatami_ssh_keys::ecdsa` | own code |
 | P-256 point validity, `r`/`s` < n | facade `host::signature` | `ring` `ECDSA_P256_SHA256_FIXED`; no low-S rule |
 | SPKI ⇄ SSH blob (rsaEncryption + `NULL`; id-ecPublicKey + prime256v1 + uncompressed point) | `tatami_ssh_keys::spki` | own strict DER; canonical re-encoding only |
-| OpenSSH RSA / P-256 private key import | `tatami_ssh_keys::openssh_key` | `ssh-key` 0.6.7 parsing (feature `ecdsa` → `sec1` 0.7.3, `base16ct` 0.2.0); RSA CRT exponents `d mod (p−1)`, `d mod (q−1)` and the checks `p·q = n`, `d < n` with `crypto-bigint` 0.5.5 (no constant-time import guarantee; see the [post-10B review](#post-10b-lockfile-review)) |
+| OpenSSH RSA / P-256 private key import | `tatami_ssh_keys::openssh_key` | `ssh-key` 0.6.7 parsing (feature `ecdsa` → `sec1` 0.7.3, `base16ct` 0.2.0); RSA CRT exponents `d mod (p−1)`, `d mod (q−1)` and the checks `p·q = n`, `d < n` with `crypto-bigint` 0.7.12 (no constant-time import guarantee; see the [post-10B remediation](#post-10b-remediation)) |
 | TLS `CertificateVerify` with the same key (QUIC) | `tatami_ssh_quic` | rustls `any_supported_type` on `ring`: RSA-PSS or ECDSA P-256/SHA-256 in TLS 1.3 (never PKCS#1 v1.5); scheme must match the key type |
 
 **Signature scheme binding.** The signature label must equal the negotiated
@@ -625,7 +625,25 @@ No RustSec advisory warnings. The separate index check covered 123/75/15 registr
 
 Rust 1.85 rejected the proposed floor. With 1.88, porting `mul_wide` to the library's `widening_mul` and dropping the obsolete `Encoding` import fixed the importer build. Checking the protocol fuzz workspace with 1.88 also required replacing an unrelated nightly `if let` guard with a tuple match. Workspace all-target/all-feature and both fuzz checks passed on 1.88 and stable 1.101.0 after those trial-only edits. On 1.88, portable and `thumbv7em-none-eabi` checks, 112 keys tests, 11 isolated OpenSSH import tests, 282 TCP tests, 9 stock login/command tests, 28 pinned composite tests, 122 QUIC and 8 QUIC CLI tests passed. Replayed 15 private-key and 71 handshake seeds; no mutation campaign or timing-security measurement. These counts describe the isolated `d8335f2` trial, not the later fixed-MTU baseline.
 
-**Decision pending:** a common 1.88 minimum would also drop 1.85 support for unaffected consumers and require CI, Makefile and documentation changes. Review that cost and the API port separately. No tracked resolution, feature or MSRV changed here; the two findings remain open.
+**At the time of the trial:** a common 1.88 minimum would also drop 1.85 support for unaffected consumers and require CI, Makefile and documentation changes. The trial changed no tracked resolution, feature or MSRV, leaving both findings open.
+
+### Post-10B remediation
+
+**1 January 2027 · adopted under [W-56](decisions.md#w-56--common-rust-188-minimum).** The [failed hosted audit at `ecaa46c`](https://github.com/ekline/tatami-ssh/actions/runs/53240996016/job/164875990943) was reproduced locally before editing. Local `make audit` before and after used cargo-audit 0.23.0, RustSec [`4aa6f0f`](https://github.com/RustSec/advisory-db/commit/4aa6f0f063d6bc82de71ffb96c2e6ac5477029e2) (1,729 advisories), the same unfiltered scanner settings and a separate live sparse-index check. The advisory update (`e67a007`) cleared both IDs; the separate yank cleanup (`d9c9f27`) cleared the warnings. No advisory warnings, ignores or exceptions.
+
+| Lock | Packages before → after | Vulnerabilities | Scanner exit | Yanks | Registry versions checked after |
+|---|---:|---:|---:|---:|---:|
+| `Cargo.lock` | 132 → 137 | 2 → 0 | 1 → 0 | 4 → 0 | 128 |
+| `fuzz/protocol/Cargo.lock` | 85 → 90 | 1 → 0 | 1 → 0 | 3 → 0 | 80 |
+| `fuzz/wire-core/Cargo.lock` | 17 → 17 | 0 → 0 | 0 → 0 | 0 → 0 | 15 |
+
+- **RUSTSEC-2026-0387:** the optional `tatami_ssh_keys` manifest now requires `crypto-bigint` 0.7.12 (compatible 0.7 releases, defaults off, `zeroize` only). Both affected trees resolve only 0.7.12; the five new packages match the trial above. `Uint::widening_mul` returns `(low, high)`; the importer requires zero high half and an exact modulus match. Magnitudes are bounded before padding, and both halves and the nonzero divisor use zeroizing storage. The OpenSSL PKCS#1 comparison, inconsistent and oversize key tests, and embedded RSA import build passed. No constant-time guarantee, new private RSA server use or change to public verification.
+- **RUSTSEC-2026-0009:** the **application lock**, not a direct requirement, selects `time` 0.3.55, `time-core` 0.1.9 and `num-conv` 0.2.2. Both `cargo tree` checks above still show only `time` features `alloc` and `std` through `rcgen` and `yasna`, not `parsing`. No provider or diagnostic feature changes.
+- Both affected locks moved `serde`, `serde_core` and `serde_derive` together to 1.0.230; the workspace also moved `pin-project-lite` to 0.2.19. Wire-core stayed byte-identical. No unrelated version upgrades.
+
+**Local acceptance at `4132f0b`, not the disposable trial.** Rust 1.88.0 and stable 1.101.0 each passed `scripts/check-workspace.sh` with required stock OpenSSH and `thumbv7em-none-eabi` (1,755 test executions each). Rust 1.88 also checked all targets in the workspace and both fuzz workspaces. The pinned nightly replayed 620 seeds across 22 targets under ASan; 60-second campaigns passed for `openssh_private_key` and `tcp_handshake`. All three lock hashes stayed fixed.
+
+Stock OpenSSH 10.6p1 passed the [checked command and duplex rekeys](tcp-rekey.md#checked-command-evidence) under classical and mandatory hybrid KEX, including the manual, automatic and peer cases. The separate pinned 10.7p2 matrix passed 28 tests including all composite and rotation markers. The [fixed 1,200-byte regression](quic-migration.md#fixed-1200-continuity-only) passed; running the five optional discovery observations too gave 19/19 migration tests. This is transport continuity, not SSH over QUIC.
 
 ### Original task
 
@@ -643,7 +661,7 @@ Recheck current advisories before selecting versions. Review manifest lower boun
 
 The round 6 Rust 1.85, stable, bare-metal and required-OpenSSH gates passed
 at `d7bb394` ([validation evidence](../README.md#checks)).
-- Refresh the integrated audit before release; the [residual findings](#post-10b-lockfile-review) remain open.
+- Refresh the integrated audit before release; the [post-10B result](#post-10b-remediation) is a snapshot, not a continuing guarantee.
 
 - `ed25519-dalek` 3.x and `x25519-dalek` 3.x exist; they were not adopted
   because they move to `rand_core` 0.9 and newer MSRVs and offer nothing the

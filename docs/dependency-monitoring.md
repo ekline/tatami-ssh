@@ -31,13 +31,32 @@ This is independent of the project's Rust 1.88 and stable jobs.
   summary with original scanner exits. The checker exits **0** on complete scans
   with no unapproved matches, **1** for unapproved or expired exceptions, **2**
   for incomplete checks. Make itself may return 2 for either failure. CI retains
-  reports for five days. The [current findings](crypto-provider-audit.md#post-10b-lockfile-review)
-  are not suppressed. The check is expected to fail until reviewed remediation
-  or explicit temporary approval.
+  reports for five days. A clean result applies only to the scanned locks and
+  database snapshot; it does not grant future exceptions.
 
 Run offline tests with
 `python3 -I -B -m unittest discover -s scripts -p test_dependency_audit.py`.
 These use synthetic scanner responses, not affected dependencies.
+
+## Post-10B audit · 1 January 2027
+
+The [hosted failure at `ecaa46c`](https://github.com/ekline/tatami-ssh/actions/runs/53240996016/job/164875990943)
+matched the local pre-edit scan (exits 1/1/0, yanks 4/3/0). After the
+[dependency updates](crypto-provider-audit.md#post-10b-remediation), local
+`make audit` with cargo-audit 0.23.0 and the same RustSec revision
+`4aa6f0f063d6bc82de71ffb96c2e6ac5477029e2` returned:
+
+| Lock | Packages | Exit | Vulnerabilities | Yanks |
+|---|---:|---:|---:|---:|
+| `Cargo.lock` | 137 | 0 | 0 | 0 |
+| `fuzz/protocol/Cargo.lock` | 90 | 0 | 0 | 0 |
+| `fuzz/wire-core/Cargo.lock` | 17 | 0 | 0 | 0 |
+
+`crypto-bigint` 0.7.12 and `time` 0.3.55 cleared the advisories. Serde's three
+packages at 1.0.230 and `pin-project-lite` 0.2.19 cleared the yank warnings.
+No advisory warnings or exceptions. All nine offline tests passed. For hosted
+acceptance, check the audit, fuzz run and four CI jobs on the **same SHA**.
+Neither a clean scan nor a successful workflow verifies notification delivery.
 
 ## Exceptions and review
 

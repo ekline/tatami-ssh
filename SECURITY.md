@@ -1,7 +1,7 @@
 # Security policy
 
 Tatami SSH is experimental. There is no supported production release. The
-[provider audit](docs/crypto-provider-audit.md#post-10b-lockfile-review) and
+[provider audit](docs/crypto-provider-audit.md#post-10b-remediation) and
 [historical OpenSSH CVE review](docs/openssh-cve-review.md) are not a security
 certification. The latter must be signed off before early access or announcement.
 

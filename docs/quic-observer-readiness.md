@@ -94,8 +94,8 @@ the "unverified" items for that column are now verified and, where the
 round-3 expectation was wrong, corrected in §4. The other columns were not
 re-audited and remain as read on 2026-09-20 from the linked sources
 ("Unverified" means the source was not fetched, not that the feature is
-absent). Project MSRV is 1.85 (W-07); `quinn-proto` 0.11.18 declares 1.85 and
-is pinned by `Cargo.lock`, so the MSRV-drift blocker is contained, not gone.
+absent). At selection the project MSRV was 1.85 (W-07), matching the locked
+`quinn-proto` 0.11.18. See §6 for the current floor.
 
 | Property | quinn / quinn-proto (+ rustls) | quiche (Cloudflare) | s2n-quic (AWS) | neqo (Mozilla) | msquic (Microsoft) |
 |---|---|---|---|---|---|
@@ -111,7 +111,7 @@ is pinned by `Cargo.lock`, so the MSRV-drift blocker is contained, not gone.
 
 ### 3.1 Why this backend (confirmed)
 
-1. Its current release matches MSRV 1.85 and its core is sans-I/O, so no
+1. The reviewed release matched MSRV 1.85 and its core is sans-I/O, so no
    async runtime is committed (W-14) and the blocking, deadline-driven
    adapter style of `tatami_ssh_tcp::io` is reused. The `quinn` convenience
    crate is not used; it drags in tokio.
@@ -191,8 +191,8 @@ separate `tatami-quic-*` binaries were removed by W-35).
 | Blocker | Status |
 |---|---|
 | `std` in `tatami_ssh_quic` | Resolved as designed: `quinn-backend` enables `std`; `check-workspace.sh` verifies the backend is absent without the feature and that portable builds still pass. |
-| MSRV drift | Contained: `quinn-proto` pinned to 0.11.19 by `Cargo.lock`; 0.12 requires 1.88. Raising MSRV is a W-07 change. |
+| MSRV drift | [W-56](decisions.md#w-56--common-rust-188-minimum) raised the compiler floor to 1.88; `quinn-proto` remains locked to 0.11.19. |
 | Crypto provider | `ring` selected for the experiment (W-31); the SSH side uses the pure-Rust set (W-29). Not unified, deliberately. |
 | Identity | rcgen test identities, or Ed25519, RSA and P-256 OpenSSH host keys as raw public keys judged by `known_hosts`/SSH pin (W-43). Encrypted keys, agents/HSMs and host certificates not supported. |
-| Second-opinion backend | Not done; quiche when MSRV 1.88 is acceptable. |
+| Second-opinion backend | Not done; the 1.88 floor alone does not qualify an alternative backend. |
 | Observer (b) | Blocked on §5. |
