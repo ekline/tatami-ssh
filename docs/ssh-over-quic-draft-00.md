@@ -101,11 +101,9 @@ QUIC already uses TLS 1.3 [RFC9001]. Consequently, the design investigates which
 
 ### 3.4. Preserve conventional SSH/TCP interoperability
 
-TCP remains a first-class transport for Tatami.
+An objective of this binding is to limit the changes needed to add QUIC alongside TCP in an existing SSH implementation. Retaining SSH Connection Protocol message encodings and channel identifiers lets implementors reuse parsers, channel management and authorization checks. Limiting changes to reviewed code can narrow the scope of regression testing and security review. This is a design objective, not a measured security improvement.
 
-The QUIC binding should not impose QUIC-specific semantics on the ordinary TCP implementation unless an SSH extension or other standards-defined mechanism requires them.
-
-This permits Tatami to be used as an ordinary SSH implementation even when QUIC is unavailable.
+Implementors still need to review the new transport binding and every assumption that depends on receiving all SSH messages in one order. This document does not prescribe an internal architecture. A TCP-only peer cannot speak this binding unchanged, and the QUIC rules do not change conventional SSH/TCP behavior.
 
 ### 3.5. Treat mobility and session persistence separately
 
@@ -163,7 +161,7 @@ The protocol binding defined or explored by Tatami that carries SSH semantics us
 
 **SSH control stream**
 
-Client-initiated bidirectional QUIC stream `0`, dedicated for the lifetime of the connection to bootstrap identification, service selection, user authentication, connection-level SSH messages, global requests/replies, and — in the candidate split channel profile (Section 8) — channel opening, requests, window adjustments, directional `EOF` and `CLOSE`.
+Client-initiated bidirectional QUIC stream `0`, dedicated for the lifetime of the connection to bootstrap identification, service selection, user authentication, connection-level SSH messages, global requests/replies, and — in the candidate split channel profile (Section 8) — channel opening, requests and replies, directional `EOF` and `CLOSE`. The comparison baseline also sends window adjustments here (Section 8.5).
 
 **SSH channel data stream**
 
@@ -243,7 +241,7 @@ Some SSH semantics remain useful regardless of the underlying transport:
 | User authentication ([RFC 4252](https://www.rfc-editor.org/rfc/rfc4252.html)) | `publickey` queries and signatures over an opaque session identifier; explicit principal and key policy. | Tested on TCP against OpenSSH; QUIC awaits independent review of the session-binding construction (§5.3, P-04). |
 | Service selection ([RFC 4253 §10](https://www.rfc-editor.org/rfc/rfc4253.html#section-10)) | `SERVICE_REQUEST` / `SERVICE_ACCEPT` (`ssh-userauth`). | Tested on TCP; proposed for QUIC stream 0 (§7.3), blocked at the P-04 stop. |
 | Channel opening and numbering ([RFC 4254 §5.1](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.1)) | Explicit `OPEN` / `CONFIRMATION` / `FAILURE`, independent local and peer `uint32` namespaces, refusal reason codes. | Tested in memory (`tatami_ssh_connection`); Section 8 proposes `OPEN`/replies on stream `0` and opener-initiated stream association via an empty `CHANNEL_DATA` record (P-01, AQ-026, AQ-028, Round 11B). |
-| Channel data, extended data and windows ([RFC 4254 §5.2](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.2)) | Binary `DATA` and `EXTENDED_DATA` (`stderr`) sharing directional order and a directional `uint32` window. | Tested in memory ([`channel-matrix.md`](channel-matrix.md)): adopts OpenSSH payload-byte (`data.len()`) window debit rather than verified EID 3878's `4 + N`. Section 8.5 defines dual enforcement with QUIC credit as the 11B.1 reference and compares an agreed windowless experiment in 11B.2 (P-07, AQ-016, AQ-029). |
+| Channel data, extended data and windows ([RFC 4254 §5.2](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.2)) | Binary `DATA` and `EXTENDED_DATA` (`stderr`) share directional order and packet limits. | The [portable engine](channel-matrix.md) tests SSH payload-byte debit (`data.len()`, not EID 3878's `4 + N`) in memory. Section 8.5 compares that window plus QUIC credit (11B.1 baseline) with QUIC-only byte credit (11B.2 preferred candidate, untested). Retaining fields (P-07) does not settle credit or packetization (AQ-016, AQ-029). |
 | Channel requests and process exit ([RFC 4254 §§5.4, 6.5, 6.10](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.4)) | Per-channel FIFO `SUCCESS` / `FAILURE` replies when `want_reply` is true; explicit `exec`, `exit-status` and `exit-signal` without exit synthesis. | Tested in memory (`tatami_ssh_connection`); Section 8 places requests/replies on stream `0` and specifies cross-stream ordering against data streams (AQ-027, Round 11B). |
 | Directional `EOF` and two-way `CLOSE` ([RFC 4254 §5.3](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.3)) | `EOF` ends one data direction while opposite data and control messages continue; two-way `CLOSE` retires the channel. | Tested in memory (`tatami_ssh_connection`); Section 8.4 coordinates stream-`0` `EOF`/`CLOSE` with clean QUIC `FIN` or resets on the channel data stream (§6.6, AQ-017, Round 11B). |
 | Global requests and disconnect ([RFC 4254 §4](https://www.rfc-editor.org/rfc/rfc4254.html#section-4), [RFC 4253 §11.1](https://www.rfc-editor.org/rfc/rfc4253.html#section-11.1)) | Connection-wide requests with ordered replies; clean termination reasons. | `DISCONNECT` tested on TCP; global requests share stream `0` ordering with `CHANNEL_OPEN` in Section 8 (P-03, AQ-027). |
@@ -335,7 +333,7 @@ A strong working hypothesis is:
           ┌────────────────┼────────────────┐
           │                │                │
    SSH control stream   SSH channel      SSH channel
-                        stream 1         stream 2
+                        stream A         stream B
           │                │                │
    identification         data             data
    + connection-
@@ -346,23 +344,25 @@ This architecture is analogous in spirit to the use of dedicated control and app
 
 ### 6.2. SSH control stream
 
-A dedicated QUIC stream is being investigated as the home for SSH connection-level protocol state.
+Section 7 reserves client-initiated bidirectional stream `0` for the lifetime of the connection. Its ID identifies the role without a type prefix. The bootstrap grammar covers only identification and service selection. The proposed binding keeps user authentication and connection management on this stream and, after authentication, carries global requests and replies and channel management there (Section 8).
 
-Candidate contents include:
+**Why a common control stream?** Some operations depend on the order in which a peer observes messages about different objects. Under [RFC 4254 §7.1](https://www.rfc-editor.org/rfc/rfc4254.html#section-7.1), a client cancelling a remote port forwarding can still receive channel opens until it receives the reply. Consider a connection accepted just before cancellation:
 
-* the SSH client and server identification exchange;
-* SSH/QUIC negotiation or capability information;
-* connection-level SSH messages;
-* global requests and their responses; and
-* other SSH state that cannot naturally be associated with an individual channel.
+```text
+Client → server   GLOBAL_REQUEST "cancel-tcpip-forward", want reply = true
+Server → client   CHANNEL_OPEN "forwarded-tcpip" (last eligible connection)
+Server → client   REQUEST_SUCCESS (cancellation succeeded)
+```
 
-Section 7 proposes reserving client-initiated bidirectional stream 0 for the lifetime of the connection. Its ID identifies the role without a type prefix. Only identification and service selection are in the Section 7 bootstrap grammar; Section 8 specifies how user-authenticated sessions extend stream 0 to global requests and per-channel control messages (`90`–`93`, `96`–`100`).
+The last two messages travel in the same direction on stream `0`. The client must evaluate the open under the forwarding authorization in effect before cancellation, then apply the successful reply. It must preserve that decision order even if it dispatches the work asynchronously. No extra wire marker is needed to identify earlier opens. With no reply requested there is no such observable boundary.
+
+This example motivates placing opens with global replies. Putting **other** channel controls there is a further choice: one dispatch path can continue managing a channel even when that channel's data stream has exhausted its own credit. Stream `0` preserves transmission order **per direction**, not a total order in both directions. [RFC 4254 §4](https://www.rfc-editor.org/rfc/rfc4254.html#section-4) requires ordered replies to global requests and within each channel, but permits replies for distinct channels out of order. Neither serial execution nor FIFO completion across channels is required.
+
+A gap in one data stream does not itself prevent delivery on another stream. Conversely, loss of a packet carrying stream `0` data can delay subsequent management messages for unrelated channels in that direction. All streams share connection credit and congestion control; a lost packet can carry bytes from several streams and affect each. The split still requires synchronization of start requests, data, `EOF`, `FIN`, exit status and `CLOSE` (Section 8.4).
 
 ### 6.3. SSH channel streams
 
-The primary channel-multiplexing hypothesis is that an SSH channel corresponds to a QUIC bidirectional stream.
-
-This provides an attractive mapping because QUIC streams have independent reliability and flow control. A blocked or delayed channel therefore need not necessarily block unrelated SSH channels at the transport layer.
+The proposed mapping gives each accepted conventional SSH channel one bidirectional QUIC data stream. Channel identity remains independent of the stream ID.
 
 The mapping must nevertheless preserve SSH channel semantics, including:
 
@@ -376,7 +376,7 @@ The mapping must nevertheless preserve SSH channel semantics, including:
 * channel close; and
 * channel-specific flow-control behavior.
 
-It is not assumed that the SSH/TCP binary packet envelope is copied onto QUIC. Instead, Section 8 proposes reusing the RFC 4254 message encodings directly: stream `0` carries channel lifecycle, request and window-control messages (`90`–`93`, `96`–`100`), while one dedicated bidirectional data stream per accepted conventional channel carries an initial empty `CHANNEL_DATA` association record followed by `CHANNEL_DATA` (`94`) and `CHANNEL_EXTENDED_DATA` (`95`). See also the [channel protocol matrix](channel-matrix.md) and [QUIC channel mapping record](quic-channel-mapping.md).
+It is not assumed that the SSH/TCP binary packet envelope is copied onto QUIC. Instead, Section 8 proposes reusing the RFC 4254 message encodings directly: stream `0` carries channel lifecycle and request messages (`90`–`92`, `96`–`100`, plus `93` in the comparison baseline), while one dedicated bidirectional data stream per accepted conventional channel carries an initial empty `CHANNEL_DATA` association record followed by `CHANNEL_DATA` (`94`) and `CHANNEL_EXTENDED_DATA` (`95`). See also the [channel protocol matrix](channel-matrix.md) and [QUIC channel mapping record](quic-channel-mapping.md).
 
 ### 6.4. Connection-level SSH semantics
 
@@ -392,13 +392,7 @@ This separation is important because a QUIC stream associated with one SSH chann
 
 SSH [RFC4254] provides per-channel flow control using channel windows and `SSH_MSG_CHANNEL_WINDOW_ADJUST`. QUIC independently provides stream-level and connection-level flow control.
 
-The Tatami architecture therefore investigates whether SSH channel flow control can be mapped onto QUIC stream flow control rather than reproducing SSH's window-adjustment mechanism.
-
-The guiding principle is to preserve observable SSH behavior while avoiding redundant transport machinery.
-
-This does not imply that SSH channel-window parameters can simply be discarded. Parameters such as maximum packet size and initial channel configuration may retain protocol significance even when QUIC supplies the underlying flow control.
-
-The exact mapping is specified for experimental comparison in Section 8.5: dual enforcement of SSH payload-byte windows (`WINDOW_ADJUST` on stream `0`) alongside QUIC `MAX_STREAM_DATA`/`MAX_DATA` serves as the reference baseline, compared against an explicitly agreed QUIC-only credit experiment. Section 7.4 treats QUIC stream counts separately from byte credit and SSH channel admission. For conventional SSH channel windows, the shared portable engine uses payload-byte (`data.len()`) accounting in both directions to match OpenSSH stream/session channels, departing explicitly from verified [RFC 4254 erratum 3878](https://www.rfc-editor.org/inline-errata/rfc4254.html#eid3878) ([`channel-matrix.md`](channel-matrix.md)).
+With both mechanisms active, a missing range on stream `0` can delay a window adjustment and stall an otherwise healthy channel data stream. Section 8.5 proposes testing QUIC-only byte flow control against this dual-window baseline. The question is whether removing that dependency improves progress without compromising bounded buffering. Neither design removes the SSH maximum packet size, local backpressure or separate stream-count and channel admission checks (Section 7.4).
 
 ### 6.6. Stream termination
 
@@ -513,7 +507,7 @@ An SSH channel is a logical association established and managed using RFC 4254, 
 
 | Carrier in the proposed profile | Contents |
 |---|---|
-| Client-initiated bidirectional stream `0` | Section 7 bootstrap, user authentication, connection-wide messages, global requests/replies, and channel controls: `CHANNEL_OPEN`, `OPEN_CONFIRMATION`, `OPEN_FAILURE` (`90`–`92`), `WINDOW_ADJUST` (`93`) in the reference profile, `EOF` (`96`), `CLOSE` (`97`), `REQUEST` (`98`), `SUCCESS` (`99`) and `FAILURE` (`100`). |
+| Client-initiated bidirectional stream `0` | Section 7 bootstrap, user authentication, connection-wide messages, global requests/replies, and channel controls: `CHANNEL_OPEN`, `OPEN_CONFIRMATION`, `OPEN_FAILURE` (`90`–`92`), `WINDOW_ADJUST` (`93`) sent only in the comparison baseline (Section 8.5), `EOF` (`96`), `CLOSE` (`97`), `REQUEST` (`98`), `SUCCESS` (`99`) and `FAILURE` (`100`). |
 | One dedicated bidirectional data stream per accepted conventional channel | An initial empty `CHANNEL_DATA` (`94`) association record from the SSH channel opener, followed only by `CHANNEL_DATA` (`94`) and `CHANNEL_EXTENDED_DATA` (`95`). Every message retains `recipient_channel`; normal data and extended data (including `stderr` type `1`) share the sending direction to preserve sender order. |
 | Future reliable one-way channel | A unidirectional QUIC stream initiated by the data sender; requires a separate sender-authorization and readiness rule when the sender did not initiate `CHANNEL_OPEN`. Disabled (`initial_max_streams_uni = 0`) in this base profile. |
 | Future unreliable datagram channel | Exactly one complete `CHANNEL_DATA` (`94`) message per [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html#section-3) `DATAGRAM` frame, without the outer stream record length. Reliable setup and teardown remain on stream `0`; no channel data stream or association record is used. |
@@ -522,11 +516,11 @@ Reusing RFC 4254 message encodings lets an implementation share one allocator-fr
 
 ### 8.2. Reliable stream association
 
-1. **Opening on stream `0`.** `SSH_MSG_CHANNEL_OPEN` and its `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` or `SSH_MSG_CHANNEL_OPEN_FAILURE` reply travel on stream `0`, preserving relative order with global requests such as `tcpip-forward` and `cancel-tcpip-forward` ([RFC 4254 §7.1](https://www.rfc-editor.org/rfc/rfc4254.html#section-7.1)). Refused opens never allocate a data stream.
-2. **Opener-initiated data stream.** Once `OPEN_CONFIRMATION` is received (client-opened channel) or sent (server-opened channel), the **SSH channel opener** promptly opens a fresh bidirectional QUIC stream as QUIC stream credit permits, even when it has no application stdin or payload bytes ready. Because confirmation already assigned both SSH channel numbers, association requires no additional round trip. Endpoints MUST NOT infer association from QUIC stream creation order or from an arithmetic mapping between stream IDs and SSH channel numbers.
+1. **Opening on stream `0`.** `SSH_MSG_CHANNEL_OPEN` and its `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` or `SSH_MSG_CHANNEL_OPEN_FAILURE` reply travel on stream `0`, preserving order with global messages sent in the same direction (Section 6.2). Refused opens never allocate a data stream.
+2. **Opener-initiated data stream.** Once the **SSH channel opener** (client or server) receives `OPEN_CONFIRMATION`, it promptly opens a fresh bidirectional QUIC stream as QUIC stream credit permits, even when it has no application stdin or payload bytes ready. Because confirmation already assigned both SSH channel numbers, association requires no additional round trip. Endpoints MUST NOT infer association from QUIC stream creation order or from an arithmetic mapping between stream IDs and SSH channel numbers.
 3. **Empty `CHANNEL_DATA` association record.** The first complete record sent by the opener on that bidirectional stream MUST be an empty `SSH_MSG_CHANNEL_DATA` (`data` length `0`) naming the **acceptor's** SSH channel number (`recipient_channel`).
 4. **Validation and immutable binding.** Upon decoding the first record on a newly accepted nonzero bidirectional stream, the acceptor MUST verify that it is an empty `SSH_MSG_CHANNEL_DATA` whose `recipient_channel` identifies a local channel that is accepted, still awaiting stream association, of a reliable bidirectional channel type, and opened by that QUIC stream's initiator. On match, both directions of the QUIC stream are bound once to that SSH channel. No reciprocal marker, extra acknowledgement, new SSH message number or non-SSH stream header is used. Subsequent records in each direction MUST carry `94` or `95` naming that direction's `recipient_channel`. Connection migration and QUIC key updates leave the association unchanged.
-5. **Credit and empty-message semantics.** Position alone gives the first record its association role. It consumes QUIC stream and connection credit, is permitted at `0` SSH `window_size`, debits `0` SSH window octets, and emits no application data or `EOF` event. An empty `CHANNEL_DATA` after association never rebinds the stream. (By contrast, in a future RFC 9221 `DATAGRAM` channel, an empty `CHANNEL_DATA` carries a genuine zero-length application datagram.)
+5. **Credit and empty-message semantics.** Position alone gives the first record its association role. It consumes QUIC stream and connection credit and emits no application data or `EOF` event. In the dual-window baseline it is permitted at zero SSH credit and consumes none. An empty `CHANNEL_DATA` after association never rebinds the stream. (By contrast, in a future RFC 9221 `DATAGRAM` channel, an empty `CHANNEL_DATA` carries a genuine zero-length application datagram.)
 
 ### 8.3. Byte example and independent bounds
 
@@ -541,7 +535,7 @@ Suppose the client opens local channel `7` (`0x00000007`) and the server confirm
 
 In the three stream records, the first four octets (`00 00 00 09`, `00 00 00 0b`, `00 00 00 0e`) are the provisional outer stream record envelope; `5e` (`94`) or `5f` (`95`), the four-octet `recipient_channel` (`0x17` or `0x07`), and for `5f` the four-octet `data_type_code` (`0x01` = `SSH_EXTENDED_DATA_STDERR`) form the SSH message header; and the trailing four-octet length plus payload octets form the RFC 4251 `string`. The `DATAGRAM` example omits the outer four-octet stream record prefix because the QUIC `DATAGRAM` frame itself delimits one complete `SSH_MSG_CHANNEL_DATA`.
 
-Receivers MUST NOT assume QUIC `STREAM` frame or socket read boundaries align with records. Implementations MUST check three bounds independently: the SSH channel payload against `maximum_packet_size` and the directional window, the encoded SSH message size (`9 + N` or `13 + N`), and the outer stream record cap before allocating or buffering a record body.
+Receivers MUST NOT assume QUIC `STREAM` frame or socket read boundaries align with records. Implementations MUST check three bounds independently: the SSH channel payload against `maximum_packet_size` (and the directional SSH window only in the comparison baseline), the encoded SSH message size (`9 + N` or `13 + N`), and the outer stream record cap before allocating or buffering a record body.
 
 ### 8.4. Cross-stream ordering, termination and error handling
 
@@ -555,10 +549,25 @@ A QUIC stream orders bytes only within a single sending direction. Control messa
 
 ### 8.5. Flow control, scheduling, future carriers and prior proposals
 
-1. **Reference dual window versus windowless experiment.** The reference profile enforces RFC 4254 SSH windows (`CHANNEL_WINDOW_ADJUST` on stream `0`, debiting payload bytes `data.len()` for OpenSSH session compatibility rather than EID 3878's `4 + N`) alongside QUIC `MAX_STREAM_DATA`, `MAX_DATA` and `MAX_STREAMS`. A separate, explicitly negotiated experiment may omit `CHANNEL_WINDOW_ADJUST` (`93`) and let QUIC stream/connection credit alone govern byte backpressure while keeping `maximum_packet_size` active; implementations MUST NOT guess this heuristically, fake an infinite window, or enable single-channel [RFC 8308 §3.3](https://www.rfc-editor.org/rfc/rfc8308.html#section-3.3) `no-flow-control` on a multichannel binding.
-2. **Scheduling and connection credit.** Because all streams share connection-level `MAX_DATA` and congestion control, senders MUST reserve budget and fair scheduling for stream `0` (and stage per-stream outbound records rather than stalling behind one blocked data stream) so stalled consumers cannot starve control messages. Centralizing channel controls on stream `0` avoids cross-stream races with global requests at the cost of control-only head-of-line delay when stream `0` experiences packet loss.
-3. **Future RFC 9221 `DATAGRAM` and one-way channels.** For a future explicitly negotiated unreliable channel over [RFC 9221 §§3–5](https://www.rfc-editor.org/rfc/rfc9221.html#section-3), each `DATAGRAM` frame carries one complete `SSH_MSG_CHANNEL_DATA` (`9 + N` octets, no outer 4-octet stream record length), preserving message boundaries including empty datagrams (`N = 0`). Reliable open and close stay on stream `0`, existing reliable channels never switch to lossy delivery, and endpoints SHOULD allocate monotonic non-reused local channel numbers so late or retired-channel datagrams are dropped unambiguously without a second context ID. `EOF`/`CLOSE` cuts off receiver admission without guaranteeing delivery of in-flight datagrams, and senders MUST respect `max_datagram_frame_size`, path MTU (rechecked after migration) and the `9`-octet SSH header without splitting a datagram across writes. Unidirectional streams remain disabled until a concrete one-way channel profile specifies initiator authorization and readiness.
-4. **Prior proposals.** Unlike [draft-michel-ssh3-00](https://datatracker.ietf.org/doc/html/draft-michel-ssh3-00), which replaces SSH wire messages with HTTP/3 extended `CONNECT`, this mapping runs directly over QUIC v1 and preserves RFC 4252/4254 semantics and raw-key `known_hosts` continuity. Unlike [draft-bider-ssh-quic-05 §§6.8–6.9](https://datatracker.ietf.org/doc/html/draft-bider-ssh-quic-05#section-6.8), which defines custom outer packet framing and places per-channel controls on each channel stream (omitting channel numbers implied by the stream), this experiment reuses TLS 1.3 + standard RFC 4254 message encodings and orders channel controls with globals on stream `0`; the per-stream control layout remains the primary comparison baseline if stream-`0` control coupling proves awkward in Round 11B.
+**Status and scope.** The following requirements describe the preferred candidate to evaluate in 11B.2, not an adopted or implemented standard. Select the experiment explicitly before opening channels. A final binding version should specify **one** rule, not two default interoperable modes. Endpoints MUST NOT infer or change the rule from a window value or from the presence or absence of adjustments. Adoption requires implementation evidence and maintainer review.
+
+**Comparison baseline (11B.1).** Enforce SSH directional windows and QUIC stream and connection credit together. Send `SSH_MSG_CHANNEL_WINDOW_ADJUST` on stream `0`. As on Tatami's conventional SSH path, debit payload bytes for `DATA` and `EXTENDED_DATA` to match OpenSSH session accounting, rather than the `4 + N` reading of [verified erratum 3878](https://www.rfc-editor.org/rfc/inline-errata/rfc4254.html#eid3878).
+
+**Candidate rule (11B.2, reliable QUIC streams only).** This rule does not apply to SSH/TCP, the comparison baseline or future unreliable channels.
+
+1. Endpoints MUST use QUIC stream and connection flow control and MUST NOT use an SSH channel window to determine whether channel data may be sent or received.
+2. The `initial window size` fields in `SSH_MSG_CHANNEL_OPEN` and `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` retain their RFC 4254 encoding. Senders MUST set both fields to zero; receivers MUST ignore their values. Zero is a canonical encoding proposed to expose accidental dependencies on positive credit, not a negotiation signal. The `maximum packet size` fields remain in effect.
+3. An endpoint MUST NOT send `SSH_MSG_CHANNEL_WINDOW_ADJUST`. On stream `0`, it MUST ignore an otherwise valid adjustment for an established channel using this rule. Receipt MUST NOT change send credit, release a blocked writer or change the flow-control rule.
+
+**Validation precedes ignoring.** Check record framing, message length, stream placement, channel phase and recipient under the ordinary error rules. Malformed or misplaced messages and unknown recipients do not qualify. For a valid ignored adjustment, perform no addition or window-overflow calculation and send no response. Bounded diagnostic counters are permissible. A redundant adjustment cannot authorize data. Test whether ignoring it hides implementation errors; treating it as a profile error remains an alternative for review, not a receiver option within this experiment. This explicit distinction follows the protocol maintenance approach of [RFC 9413](https://www.rfc-editor.org/rfc/rfc9413.html).
+
+[RFC 8308 §3.3](https://www.rfc-editor.org/rfc/rfc8308.html#section-3.3) likewise ignores initial values and adjustments, but makes sending adjustments unnecessary rather than prohibiting them and permits only one simultaneous channel. Do not advertise `no-flow-control` for this binding.
+
+**Scheduling and connection credit.** In both experiments, senders MUST reserve connection credit and schedule stream `0` fairly. Bound per-stream staging so a blocked data stream does not occupy the only send queue. QUIC credit does not override local queue limits or authorize a channel.
+
+**Future RFC 9221 `DATAGRAM` and one-way channels.** For a future explicitly negotiated unreliable channel over [RFC 9221 §§3–5](https://www.rfc-editor.org/rfc/rfc9221.html#section-3), each `DATAGRAM` frame carries one complete `SSH_MSG_CHANNEL_DATA` (`9 + N` octets, no outer 4-octet stream record length), preserving message boundaries including empty datagrams (`N = 0`). Reliable open and close stay on stream `0`, existing reliable channels never switch to lossy delivery, and endpoints SHOULD allocate monotonic non-reused local channel numbers so late or retired-channel datagrams are dropped unambiguously without a second context ID. `EOF`/`CLOSE` cuts off receiver admission without guaranteeing delivery of in-flight datagrams, and senders MUST respect `max_datagram_frame_size`, path MTU (rechecked after migration) and the `9`-octet SSH header without splitting a datagram across writes. Unidirectional streams remain disabled until a concrete one-way channel profile specifies initiator authorization and readiness.
+
+**Prior proposals.** [Bider -05 §§6.8–6.9](https://www.ietf.org/archive/id/draft-bider-ssh-quic-05.html#section-6.8) also removes SSH channel flow control, but opens the channel on its own stream and omits channel numbers and initial window fields. The candidate retains those fields for existing SSH parsers and orders opens with global replies on stream `0`. Unlike [SSH3 -00](https://datatracker.ietf.org/doc/html/draft-michel-ssh3-00), it runs directly over QUIC v1 and TLS 1.3 without HTTP/3 extended `CONNECT`. A separate placement comparison could retain opens and global operations on stream `0` while moving other controls to their channel streams.
 
 ## Appendix A. Implementation Status and Evidence (2026-09-20, updated 2027-01-01)
 
@@ -639,4 +648,4 @@ None of the following is implemented. They are recorded so that the channel, flo
 | UDP forwarding (future) | No standard SSH mechanism | Candidate post-Round-16 extension (Section 8.5): one complete `SSH_MSG_CHANNEL_DATA` (`9 + N` octets, no stream length prefix) per [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) `DATAGRAM` frame, reliable management on stream `0`, monotonic non-reused channel numbers, MTU-aware sizing and explicit loss/cutoff semantics; **not** one stream per UDP flow. |
 | SFTP | SFTP v3 per [draft-ietf-secsh-filexfer-02](https://www.openssh.com/txt/draft-ietf-secsh-filexfer-02.txt) on a `session` channel `subsystem` request; no legacy SCP protocol (W-25) | Experiment: one transfer per channel per stream inside one authenticated connection; parent directories confirmed before their files; final directory metadata after descendants; cross-stream ordering expressed as explicit dependencies; bounded per-file concurrency, memory and handles; handle and session ownership explicit and never shared across sessions. Performance gain is a hypothesis to measure. |
 
-Two cautions carry over unchanged. First, one channel per bidirectional stream remains **provisional** (P-01): the stream provides ordered delivery per direction only, and messages on different streams have no order relative to each other, so any dependency between a channel and connection-level state (authentication completion, forwarding authorisation, X11 permission) needs an explicit ordering rule (AQ-027). Second, the RFC 8308 `no-flow-control` extension is not a template for QUIC flow control: it applies only while a **single** channel exists ([RFC 8308 §3.3](https://www.rfc-editor.org/rfc/rfc8308.html#section-3.3)) and cannot describe a multichannel binding, which must decide separately whether SSH window credit is enforced alongside QUIC credit (AQ-016).
+Two cautions carry over unchanged. First, one channel per bidirectional stream remains **provisional** (P-01): the stream provides ordered delivery per direction only, and messages on different streams have no order relative to each other, so any dependency between a channel and connection-level state (authentication completion, forwarding authorisation, X11 permission) needs an explicit ordering rule (AQ-027). Second, the receiver behavior of [RFC 8308 §3.3](https://www.rfc-editor.org/rfc/rfc8308.html#section-3.3) is precedent, but its `no-flow-control` extension prohibits multiple simultaneous channels. The proposed multichannel rule in Section 8.5 still requires evidence and review (AQ-016).
