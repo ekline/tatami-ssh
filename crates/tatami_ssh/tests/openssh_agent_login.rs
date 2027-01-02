@@ -4,6 +4,10 @@
 
 #![cfg(all(unix, feature = "std", feature = "kex"))]
 
+// The stock proof runs with std,kex; keep the pinned composite matrix separate.
+#[cfg(not(any(feature = "composite-44", feature = "composite-87")))]
+#[path = "openssh_agent_login/command.rs"]
+mod command;
 #[path = "../../../tests/support/openssh_login.rs"]
 mod openssh_login;
 
@@ -18,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use base64ct::{Base64, Encoding as _};
 use openssh_login::{
-    DisposableAgent, KeyAlgorithm, LoginSshd, PrivateDir, PublicIdentity, ServerKex, flip_pin,
-    generate_ed25519_key, generate_key, prerequisites,
+    DisposableAgent, KeyAlgorithm, LoginSshd, PrivateDir, PublicIdentity, ServerKex, Sessions,
+    flip_pin, generate_ed25519_key, generate_key, prerequisites,
 };
 
 use tatami_ssh::auth::{Error as AuthError, SignerReply, SigningRequest};
@@ -84,6 +88,24 @@ impl RunningFixture {
         user: KeyAlgorithm,
         ed_first: bool,
     ) -> Option<Self> {
+        Self::start(
+            test_name,
+            server_kex,
+            host,
+            user,
+            ed_first,
+            Sessions::LoginOnly,
+        )
+    }
+
+    fn start(
+        test_name: &str,
+        server_kex: ServerKex,
+        host: KeyAlgorithm,
+        user: KeyAlgorithm,
+        ed_first: bool,
+        sessions: Sessions,
+    ) -> Option<Self> {
         let (sshd_bin, account) = prerequisites(test_name, server_kex)?;
         assert_ne!(account.uid, 0, "fixture must not run as root");
         let dir = PrivateDir::claim("t9c");
@@ -114,7 +136,7 @@ impl RunningFixture {
         agent.load_and_delete_private_key(dir.path(), &user_priv_path, DISPOSABLE_PASSPHRASE);
 
         let auth_keys_path = dir.path().join("authorized_keys");
-        {
+        if sessions == Sessions::LoginOnly {
             let mut f = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -126,7 +148,18 @@ impl RunningFixture {
             f.sync_all().expect("sync authorized_keys");
         }
 
-        let sshd = if (host, user) == (KeyAlgorithm::Ed25519, KeyAlgorithm::Ed25519) {
+        let sshd = if let Sessions::FixedCommand { rekey_limit } = sessions {
+            assert_eq!((host, user), (KeyAlgorithm::Ed25519, KeyAlgorithm::Ed25519));
+            LoginSshd::start_command(
+                sshd_bin,
+                dir.path(),
+                &host_key_path,
+                &user_pub,
+                &account.username,
+                server_kex,
+                rekey_limit,
+            )
+        } else if (host, user) == (KeyAlgorithm::Ed25519, KeyAlgorithm::Ed25519) {
             LoginSshd::start(
                 sshd_bin,
                 dir.path(),

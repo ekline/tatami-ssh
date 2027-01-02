@@ -13,6 +13,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[example]]
+name = "checked_exec"
+required-features = ["std", "kex"]
+
 [features]
 default = []
 # Exposes `host::{environment, files, process, pty}`. Forwards `std` to

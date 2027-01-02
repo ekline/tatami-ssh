@@ -39,7 +39,7 @@ jobs:
       - name: Install OpenSSH (interoperability fixtures)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends openssh-server openssh-client
+          sudo apt-get install -y --no-install-recommends openssh-server openssh-client python3
           # Privilege-separation directory sshd expects even when it runs
           # unprivileged on a loopback test port.
           sudo mkdir -p /run/sshd
@@ -50,6 +50,20 @@ jobs:
           CHECK_EMBEDDED_REQUIRED: "1"
           # The classical OpenSSH fixtures must run even without ML-KEM.
           TATAMI_REQUIRE_OPENSSH: "1"
+      - name: Require checked exec and duplex rekey on stock OpenSSH
+        env:
+          TATAMI_REQUIRE_OPENSSH: "1"
+        run: |
+          test "$(id -u)" -ne 0
+          log="$RUNNER_TEMP/checked-exec.stderr"
+          cargo test --locked -p tatami_ssh --no-default-features --features std,kex \
+            --test openssh_agent_login -- command::checked_exec_with_stock_openssh --exact --nocapture 2>"$log" || {
+              status=$?
+              cat "$log" >&2
+              exit "$status"
+          }
+          cat "$log" >&2
+          grep -Fxq '10B.3 CHECKED EXEC OK' "$log"
 
   openssh-hybrid:
     name: OpenSSH RFC 10042 interop
@@ -65,13 +79,13 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            openssh-server openssh-client cargo build-essential git ca-certificates passwd util-linux
+            openssh-server openssh-client python3 cargo build-essential git ca-certificates passwd util-linux
           install -d -m 0755 /run/sshd
           /usr/sbin/sshd -V
       - uses: actions/checkout@v7
       - name: Test pinned handshakes against real sshd (hybrid required)
         run: cargo test --locked -p tatami_ssh_tcp --features std,kex --test openssh_handshake -- --nocapture
-      - name: Require stock-agent login with hybrid KEX as an unprivileged user
+      - name: Require stock-agent login and checked exec with hybrid KEX as an unprivileged user
         run: |
           # An invalid password hash, not a locked account (sshd rejects locked users).
           useradd --create-home --shell /bin/sh --password NP tatami-test
@@ -91,6 +105,7 @@ jobs:
           }
           cat "$log" >&2
           grep -Fxq '9D.0 HYBRID LOGIN OK' "$log"
+          grep -Fxq '10B.3 CHECKED EXEC OK' "$log"
           EOF
 
   openssh-composite:

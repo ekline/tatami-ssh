@@ -56,11 +56,19 @@ fn drain(stream: &mut UnixStream, bytes: &mut Vec<u8>) -> io::Result<()> {
 
 // Never format the command: ssh-keygen arguments include the passphrase.
 fn run_short(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    run_short_with_stdin(command, Stdio::null(), timeout)
+}
+
+fn run_short_with_stdin(
+    command: &mut Command,
+    stdin: Stdio,
+    timeout: Duration,
+) -> io::Result<Output> {
     let (mut out, stdout_fd) = capture_stream()?;
     let (mut err, stderr_fd) = capture_stream()?;
     let deadline = Instant::now() + timeout;
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(stdout_fd)
         .stderr(stderr_fd)
         .spawn()?;
@@ -749,10 +757,88 @@ fn server_defaults(sshd: &str, home_dir: &Path, host_key: &Path) -> String {
     String::from_utf8(out.stdout).expect("UTF-8 sshd defaults")
 }
 
+const PYTHON: &str = "/usr/bin/python3";
+
+// No shell expansion of the original command, no subprocesses, and a hard
+// lifetime even if the client stops reading or never sends channel EOF.
+const COMMAND_HELPER: &str = r#"import os, signal, sys
+signal.alarm(60)
+command = os.environb.get(b'SSH_ORIGINAL_COMMAND')
+out, err = sys.stdout.buffer, sys.stderr.buffer
+if command == b'tatami-10b binary':
+    if os.read(0, 1):
+        sys.exit(125)
+    out.write(b'\x00out\xff\r\n')
+    err.write(b'\xfeerr\x00\n')
+elif command == b'tatami-10b duplex':
+    invert = bytes(reversed(range(256)))
+    while True:
+        data = os.read(0, 16384)
+        if not data:
+            break
+        # A paced producer may stall before Python fills its output buffers.
+        out.write(data)
+        out.flush()
+        err.write(data.translate(invert))
+        err.flush()
+elif command == b'tatami-10b early':
+    if os.read(0, 1) != b'X':
+        sys.exit(125)
+    out.write(b'early\x00')
+    err.write(b'tail\xff')
+    sys.exit(37)
+else:
+    err.write(b'command refused\n')
+    sys.exit(126)
+"#;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sessions {
+    LoginOnly,
+    FixedCommand { rekey_limit: Option<u64> },
+}
+
+// std has no portable buffer-size setters. Pass only a duplicate of the
+// pre-handshake socket as fd 0; the helper never reads or writes the stream.
+#[cfg(not(any(feature = "composite-44", feature = "composite-87")))]
+pub fn limit_socket_buffers(stream: &std::net::TcpStream) {
+    let out = run_short_with_stdin(
+        Command::new(PYTHON).env_clear().args([
+            "-I",
+            "-S",
+            "-c",
+            r#"
+import socket
+s = socket.socket(fileno=0)
+for option, size in [(socket.SO_SNDBUF, 8192), (socket.SO_RCVBUF, 32768)]:
+    s.setsockopt(socket.SOL_SOCKET, option, size)
+    actual = s.getsockopt(socket.SOL_SOCKET, option)
+    if not 0 < actual <= 2 * size:
+        raise RuntimeError('unexpected socket buffer size: %d' % actual)
+    print(actual)
+"#,
+        ]),
+        Stdio::from(OwnedFd::from(stream.try_clone().unwrap())),
+        COMMAND_TIMEOUT,
+    )
+    .expect("configure small client socket buffers");
+    assert!(
+        out.status.success(),
+        "setsockopt: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sizes = String::from_utf8(out.stdout).unwrap();
+    let mut sizes = sizes.lines();
+    eprintln!(
+        "10B.2 duplex SO_SNDBUF={} SO_RCVBUF={}",
+        sizes.next().unwrap(),
+        sizes.next().unwrap()
+    );
+}
+
 /// Foreground test-only `sshd` bound to `127.0.0.1:<port>`, permitting only
 /// `publickey` login for the single unprivileged test account against an
-/// isolated `AuthorizedKeysFile`, with `MaxSessions=0`,
-/// `DisableForwarding=yes`, and `PermitRootLogin=no`.
+/// isolated `AuthorizedKeysFile`. Only `start_command` allows a session.
 pub struct LoginSshd {
     child: Child,
     pub port: u16,
@@ -791,6 +877,85 @@ impl LoginSshd {
         (kex, fixed_port): (ServerKex, Option<u16>),
         (host, user): (KeyAlgorithm, KeyAlgorithm),
     ) -> Option<Self> {
+        Self::launch(
+            sshd,
+            home_dir,
+            host_key,
+            (authorized_keys, Sessions::LoginOnly),
+            username,
+            (kex, fixed_port),
+            (host, user),
+        )
+    }
+
+    pub fn start_command(
+        sshd: &str,
+        home_dir: &Path,
+        host_key: &Path,
+        identity: &PublicIdentity,
+        username: &str,
+        kex: ServerKex,
+        rekey_limit: Option<u64>,
+    ) -> Option<Self> {
+        if !is_executable(PYTHON) {
+            kex.unavailable("10B.3: /usr/bin/python3 is not executable");
+            return None;
+        }
+        let helper = home_dir.join("command.py");
+        // sshd invokes the account shell with the *fixed* command. Never
+        // interpolate a TMPDIR containing shell or authorized_keys syntax.
+        assert!(
+            helper.is_absolute()
+                && helper
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(b)),
+            "unsafe command fixture path"
+        );
+        let create = |path: &Path| {
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+        };
+        create(&helper)
+            .write_all(COMMAND_HELPER.as_bytes())
+            .unwrap();
+        let keys = home_dir.join("authorized_keys");
+        writeln!(
+            create(&keys),
+            "restrict,command=\"{PYTHON} -I -S {}\" ssh-ed25519 {}",
+            helper.display(),
+            identity.pub_b64
+        )
+        .unwrap();
+        Self::launch(
+            sshd,
+            home_dir,
+            host_key,
+            (&keys, Sessions::FixedCommand { rekey_limit }),
+            username,
+            (kex, None),
+            (KeyAlgorithm::Ed25519, KeyAlgorithm::Ed25519),
+        )
+    }
+
+    fn launch(
+        sshd: &str,
+        home_dir: &Path,
+        host_key: &Path,
+        (authorized_keys, sessions): (&Path, Sessions),
+        username: &str,
+        (kex, fixed_port): (ServerKex, Option<u16>),
+        (host, user): (KeyAlgorithm, KeyAlgorithm),
+    ) -> Option<Self> {
+        let max_sessions = match sessions {
+            Sessions::LoginOnly => "0",
+            Sessions::FixedCommand { .. } => "1",
+        };
         if let Some(install) = installation() {
             assert_eq!(sshd, install.sshd, "mixed OpenSSH installations");
         }
@@ -835,7 +1000,7 @@ impl LoginSshd {
                 String::from("-o"),
                 String::from("PermitRootLogin=no"),
                 String::from("-o"),
-                String::from("MaxSessions=0"),
+                format!("MaxSessions={max_sessions}"),
                 String::from("-o"),
                 String::from("DisableForwarding=yes"),
                 String::from("-o"),
@@ -855,6 +1020,20 @@ impl LoginSshd {
                 String::from("-o"),
                 format!("AuthorizedKeysFile={}", authorized_keys.display()),
             ];
+            if let Sessions::FixedCommand { rekey_limit } = sessions {
+                for setting in [
+                    "PermitUserRC=no",
+                    "PermitTTY=no",
+                    "PermitUserEnvironment=no",
+                    // Observe message direction without enabling debug logging in the session child.
+                    "LogVerbose=kex.c:*:*",
+                ] {
+                    common_args.extend([String::from("-o"), String::from(setting)]);
+                }
+                if let Some(limit) = rekey_limit {
+                    common_args.extend([String::from("-o"), format!("RekeyLimit={limit}")]);
+                }
+            }
             if pam {
                 common_args.extend([String::from("-o"), String::from("UsePAM=no")]);
             }
@@ -930,7 +1109,24 @@ impl LoginSshd {
                 Some("no")
             );
             assert_eq!(sshd_config_value(&effective, "permitrootlogin"), Some("no"));
-            assert_eq!(sshd_config_value(&effective, "maxsessions"), Some("0"));
+            assert_eq!(
+                sshd_config_value(&effective, "maxsessions"),
+                Some(max_sessions)
+            );
+            if let Sessions::FixedCommand { rekey_limit } = sessions {
+                let limit = format!("{} 0", rekey_limit.unwrap_or(0));
+                assert_eq!(
+                    sshd_config_value(&effective, "rekeylimit"),
+                    Some(limit.as_str())
+                );
+                for directive in ["permituserrc", "permittty", "permituserenvironment"] {
+                    assert_eq!(
+                        sshd_config_value(&effective, directive),
+                        Some("no"),
+                        "{directive}"
+                    );
+                }
+            }
             assert_eq!(
                 sshd_config_value(&effective, "disableforwarding"),
                 Some("yes")
@@ -1000,6 +1196,38 @@ impl LoginSshd {
         self.log.wait_until(Instant::now() + timeout, |lines| {
             lines.iter().any(|l| l.contains(needle))
         })
+    }
+
+    #[cfg(not(any(feature = "composite-44", feature = "composite-87")))]
+    pub fn assert_command_rekey(&self, server_initiated: bool) {
+        const START: &str = "Starting session:";
+        const SENT: &str = "SSH2_MSG_KEXINIT sent";
+        const RECEIVED: &str = "SSH2_MSG_KEXINIT received";
+        const NEW_OUT: &str = "SSH2_MSG_NEWKEYS sent";
+        const NEW_IN: &str = "SSH2_MSG_NEWKEYS received";
+        // The initial KEX has the same messages. Only consider the exchange
+        // after exec started, and allow the stderr reader to catch up.
+        let (_, log) = self
+            .log
+            .wait_until(Instant::now() + Duration::from_secs(5), |lines| {
+                lines
+                    .iter()
+                    .skip_while(|line| !line.contains(START))
+                    .any(|line| line.contains(NEW_IN))
+            });
+        let proposals = if server_initiated {
+            [SENT, RECEIVED]
+        } else {
+            [RECEIVED, SENT]
+        };
+        let expected = [proposals[0], proposals[1], NEW_OUT, NEW_IN];
+        let observed: Vec<_> = log
+            .lines()
+            .skip_while(|line| !line.contains(START))
+            .filter_map(|line| expected.iter().copied().find(|msg| line.contains(msg)))
+            .collect();
+        assert_eq!(observed, expected, "sshd post-exec rekey trace");
+        eprintln!("10B.3 sshd: {}", observed.join(", "));
     }
 
     #[cfg(any(feature = "composite-44", feature = "composite-87"))]
