@@ -37,6 +37,15 @@ fn confirm() -> Turn {
         3,
     ])
 }
+fn global(name: &[u8], want_reply: bool, body_string: &[u8]) -> Turn {
+    let mut buf = [0; 128];
+    let mut w = crate::connection::wire::Writer::new(&mut buf);
+    w.write_u8(80).unwrap();
+    w.write_string(name).unwrap();
+    w.write_bool(want_reply).unwrap();
+    w.write_string(body_string).unwrap();
+    Payload(w.written().to_vec())
+}
 fn channel(kind: u8) -> Turn {
     Payload(vec![kind, 0, 0, 0, 0])
 }
@@ -234,12 +243,16 @@ struct Streams {
     stall: usize,
     broken: bool,
     stall_input: usize,
+    stdin_after_output: usize,
     cancel_on_read: bool,
     cancelled: Rc<Cell<bool>>,
 }
 impl CommandIo for Streams {
     fn read_stdin(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.reads += 1;
+        if self.output.len() < self.stdin_after_output {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         if self.stall_input > 0 {
             self.stall_input -= 1;
             return Err(io::ErrorKind::WouldBlock.into());
@@ -450,6 +463,38 @@ fn full_control_queue_defers_grant_until_rekey_releases_the_front() {
 }
 
 #[test]
+fn window_adjust_frequency_with_one_byte_output_writes() {
+    const TOTAL: usize = 1024;
+    for size in [1, 32, TOTAL] {
+        let mut script = accepted();
+        for record in [b'x'; TOTAL].chunks(size) {
+            script.push(data(0, record));
+        }
+        // Keep the channel open until the sink drains, without waiting for any
+        // particular number of grants or forcing a round trip per record.
+        script.extend([After(CHANNEL_EOF), status(0), channel(CHANNEL_CLOSE)]);
+        let mut peer = Peer::new(script);
+        let mut io = Streams {
+            stdin_after_output: TOTAL,
+            ..Streams::default()
+        };
+        assert!(peer.run(&mut io).unwrap().success());
+        assert_eq!(io.output.len(), TOTAL);
+        let grants: Vec<_> = peer
+            .writes
+            .iter()
+            .filter(|b| b[0] == CHANNEL_WINDOW_ADJUST)
+            .map(|b| ChannelWindowAdjust::decode(b).unwrap().bytes_to_add)
+            .collect();
+        std::eprintln!(
+            "{TOTAL} one-byte writes, {size}-byte records: {} WINDOW_ADJUST",
+            grants.len()
+        );
+        assert_eq!(grants.iter().sum::<u32>(), TOTAL as u32);
+    }
+}
+
+#[test]
 fn stalled_or_broken_consumer_never_reports_success() {
     for broken in [false, true] {
         let mut script = accepted();
@@ -512,6 +557,43 @@ fn preflight_and_actual_open_fields() {
 }
 
 #[test]
+fn openssh_hostkeys_before_confirmation_neither_replies_nor_reports_key_use() {
+    use crate::keys::blob;
+    let mut key = [0; blob::ED25519_BLOB_LEN];
+    blob::encode_ed25519_blob(&[0x58; 32], &mut key).unwrap();
+    let mut peer = Peer::new(vec![
+        After(CHANNEL_OPEN),
+        global(b"hostkeys-00@openssh.com", false, &key),
+        confirm(),
+        After(CHANNEL_REQUEST),
+        channel(CHANNEL_SUCCESS),
+        After(CHANNEL_EOF),
+        status(0),
+        channel(CHANNEL_CLOSE),
+    ]);
+    assert!(peer.run(&mut Streams::default()).unwrap().success());
+    assert_eq!(peer.kinds(), [90, 98, 96, 97]);
+    assert_eq!(peer.reports, 0);
+}
+
+#[test]
+fn unsupported_global_request_does_not_answer_pending_exec() {
+    let mut script = exec();
+    script.extend([
+        global(b"unsupported@example.com", true, b"opaque"),
+        After(82),
+        channel(CHANNEL_FAILURE),
+    ]);
+    let mut peer = Peer::new(script);
+    let mut io = Streams::default();
+    assert!(matches!(peer.run(&mut io), Err(CommandError::ExecRefused)));
+    assert!(peer.script.is_empty());
+    assert_eq!(peer.kinds(), [90, 98, 82]);
+    assert_eq!(peer.writes[2], [82]);
+    assert_eq!(io.reads, 0);
+}
+
+#[test]
 fn premature_wrong_and_duplicate_replies_do_not_start_input() {
     for script in [
         vec![confirm()],
@@ -523,7 +605,9 @@ fn premature_wrong_and_duplicate_replies_do_not_start_input() {
             After(98),
             Payload(vec![99, 0, 0, 0, 7]),
         ],
+        // No global request is outstanding. Neither §4 reply can answer exec.
         vec![After(90), confirm(), After(98), Payload(vec![81])],
+        vec![After(90), confirm(), After(98), Payload(vec![82])],
         vec![After(90), confirm(), After(98), data(0, b"early")],
         vec![Payload(vec![80, 0, 0, 0, 8, 1])],
     ] {
@@ -622,9 +706,7 @@ fn incoming_opens_and_process_requests_never_grant_authority() {
         .encode(&mut buf)
         .unwrap();
         script.push(Payload(buf[..n].to_vec()));
-        let mut global = b"\x50\0\0\0\x17hostkeys-00@openssh.com".to_vec();
-        global.extend([u8::from(reply), 0, 0, 0, 1, 1]);
-        script.push(Payload(global));
+        script.push(global(b"hostkeys-00@openssh.com", reply, &[1]));
     }
     script.extend([status(0), channel(97)]);
     let mut peer = Peer::new(script);

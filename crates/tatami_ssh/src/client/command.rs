@@ -23,6 +23,7 @@ const WINDOW: usize = 65_536;
 const MAX_DATA: usize = 32_768;
 const CHUNK: usize = 16_384;
 const GLOBAL_REQUEST: u8 = 80;
+const REQUEST_SUCCESS: u8 = 81;
 const REQUEST_FAILURE: u8 = 82;
 
 /// Ordered, untrusted binary output of a remote process.
@@ -255,6 +256,10 @@ impl<'a> Session<'a> {
                     .ok_or(CommandError::Capacity)?;
             }
             return Ok(());
+        }
+        // This client sends no global requests. Their replies cannot answer exec.
+        if matches!(bytes.as_slice(), [REQUEST_SUCCESS | REQUEST_FAILURE, ..]) {
+            return Err(CommandError::Protocol);
         }
         match self.engine.handle_payload(&bytes) {
             Ok(()) => self.events(),

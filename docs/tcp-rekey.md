@@ -122,6 +122,10 @@ Each case recorded one authentication, one command start, both `NEWKEYS` directi
 
 Separate cases checked empty stdin and binary output, a trailing-space mismatch (126), early exit (37), and the unchanged `MaxSessions=0` login-only control (one authentication, open refused, zero starts). Stock CI requires the `10B.3 CHECKED EXEC OK` marker. These are local results, not evidence of composite command execution, a Tatami server, a shell or QUIC authentication.
 
+**Scripted checks, separate from stock interop.** The [command tests](../crates/tatami_ssh/src/client/command_tests.rs) inject `hostkeys-00@openssh.com` immediately before the session confirmation. With `want_reply` clear, there is no response, trust update or key-use report. An unsupported global request asking for a reply gets exactly one `REQUEST_FAILURE` (82), not an answer to `exec`. The client sends no global requests, so unsolicited global replies (81/82) are protocol errors, distinct from channel replies (99/100).
+
+For 1,024 stdout bytes consumed one byte per callback, incoming DATA records of **1, 32 and 1,024 bytes** produced **1,024, 2 and 1** `WINDOW_ADJUST` messages respectively. All three returned exactly 1,024 bytes of credit. The counts describe this scripted drain schedule, not a grant policy or a live throughput measurement. No tuning was applied.
+
 ## What this unlocks for QUIC and services
 
 The reusable result for `tatami_ssh_auth` is an authenticated **server** identity and a stable, transport-specific session binding, not a shared rekey state machine. SSH over QUIC should use QUIC's 1-RTT key update ([RFC 9001 §6](https://www.rfc-editor.org/rfc/rfc9001.html#section-6)); it should neither replay SSH KEX on a stream nor treat a key phase change as a new login. Unlike a fresh SSH Diffie–Hellman exchange, a QUIC key update derives the next traffic secret from the current one. Do not claim identical recovery properties.
