@@ -47,7 +47,7 @@ and `.github/workflows/fuzz.yml`:
 | `FUZZ_TIMEOUT_SECS` / `FUZZ_RSS_LIMIT_MB` | `2` / `1024` | libFuzzer per-input timeout and process RSS cap |
 | `FUZZ_PR_SECONDS` / `FUZZ_SCHEDULED_SECONDS` | `20` / `300` | Campaign length per target |
 
-The production MSRV (1.85) and stable CI are untouched. There is no root
+The pinned nightly is separate from production MSRV (1.88) and stable CI. There is no root
 `rust-toolchain` file and no script changes the global default toolchain.
 
 ### One-time setup

@@ -1754,35 +1754,35 @@ fn drive(sc: &Scenario, hybrid: bool, live: Option<u8>) -> Option<Run> {
             encoded_k: &encoded_k,
         });
         let sig: [u8; 64] = host.sign(&h).to_bytes();
-        let sig_blob: Vec<u8> = match sc.reply {
-            _ if let Some(c) = sc.composite => {
+        let sig_blob: Vec<u8> = match (sc.composite, sc.reply) {
+            (Some(c), _) => {
                 let mut proof = composite_signature(c, &k_s, &h);
                 if let Reply::WrongSig(flip) = sc.reply {
                     proof[8 + sc.host_name().len() + usize::from(flip)] ^= 1;
                 }
                 proof
             }
-            Reply::WrongSig(flip) => {
+            (None, Reply::WrongSig(flip)) => {
                 let mut s = sig;
                 s[usize::from(flip) % 64] ^= 1 << (flip % 8);
                 ed25519_sig_blob(&s)
             }
-            Reply::SigOverWrongHash if !hybrid => {
+            (None, Reply::SigOverWrongHash) if !hybrid => {
                 let mut wrong = h;
                 wrong[0] ^= 0x80;
                 ed25519_sig_blob(&host.sign(&wrong).to_bytes())
             }
-            Reply::SigAlgRsa => {
+            (None, Reply::SigAlgRsa) => {
                 let mut b = string(b"ssh-rsa");
                 b.extend(string(&sig));
                 b
             }
-            Reply::SigTrailing => {
+            (None, Reply::SigTrailing) => {
                 let mut b = ed25519_sig_blob(&sig);
                 b.push(0);
                 b
             }
-            Reply::SigShort => {
+            (None, Reply::SigShort) => {
                 let mut b = string(b"ssh-ed25519");
                 b.extend(string(&sig[..63]));
                 b

@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         toolchain:
-          - "1.85.0"
+          - "1.88.0"
           - stable
     steps:
       - uses: actions/checkout@v7
@@ -68,8 +68,7 @@ jobs:
   openssh-hybrid:
     name: OpenSSH RFC 10042 interop
     runs-on: ubuntu-24.04
-    # Debian 13 ships OpenSSH 10.0p1 (ML-KEM supported since 9.9) and
-    # Rust 1.85. Pin the distro release but take its signed security updates.
+    # Keep Debian 13's OpenSSH and security updates, not its older Rust.
     container: debian:trixie-slim
     env:
       TATAMI_REQUIRE_OPENSSH: "1"
@@ -79,23 +78,27 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            openssh-server openssh-client python3 cargo build-essential git ca-certificates passwd util-linux
+            openssh-server openssh-client python3 curl xz-utils build-essential git ca-certificates passwd util-linux
           install -d -m 0755 /run/sshd
           /usr/sbin/sshd -V
       - uses: actions/checkout@v7
       - name: Test pinned handshakes against real sshd (hybrid required)
-        run: cargo test --locked -p tatami_ssh_tcp --features std,kex --test openssh_handshake -- --nocapture
+        run: |
+          export PATH=/opt/rust-1.88.0/bin:/usr/bin:/bin:/usr/sbin
+          sh scripts/ci-rust.sh install /opt/rust-1.88.0
+          cargo test --locked -p tatami_ssh_tcp --features std,kex --test openssh_handshake -- --nocapture
       - name: Require stock-agent login and checked exec with hybrid KEX as an unprivileged user
         run: |
           # An invalid password hash, not a locked account (sshd rejects locked users).
           useradd --create-home --shell /bin/sh --password NP tatami-test
-          runuser -u tatami-test -- env -i PATH=/usr/bin:/bin:/usr/sbin \
+          runuser -u tatami-test -- env -i PATH=/opt/rust-1.88.0/bin:/usr/bin:/bin:/usr/sbin \
             HOME=/home/tatami-test CARGO_HOME=/home/tatami-test/.cargo \
             CARGO_TARGET_DIR=/home/tatami-test/target \
             TATAMI_REQUIRE_OPENSSH=1 TATAMI_REQUIRE_OPENSSH_HYBRID=1 sh -eu <<'EOF'
           test "$(id -u)" -ne 0
           test -r Cargo.toml
           mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR"
+          sh scripts/ci-rust.sh
           log="$HOME/login.stderr"
           cargo test --locked -p tatami_ssh --no-default-features --features std,kex \
             --test openssh_agent_login -- --nocapture 2>"$log" || {
@@ -117,24 +120,27 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            cargo build-essential git ca-certificates curl libssl-dev zlib1g-dev passwd util-linux
+            xz-utils build-essential git ca-certificates curl libssl-dev zlib1g-dev passwd util-linux
           install -d -m 0755 /run/sshd /var/empty
           useradd --system --home-dir /var/empty --shell /usr/sbin/nologin sshd
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Install shared Rust toolchain
+        run: PATH=/opt/rust-1.88.0/bin:/usr/bin:/bin:/usr/sbin sh scripts/ci-rust.sh install /opt/rust-1.88.0
       - name: Require six composite controls and both checked rotation sequences
         run: |
           # An invalid but unlocked password hash keeps the account eligible for public keys.
           useradd --create-home --shell /bin/sh --password NP tatami-test
           install -d -m 0700 -o tatami-test target
-          runuser -u tatami-test -- env -i PATH=/usr/bin:/bin:/usr/sbin \
+          runuser -u tatami-test -- env -i PATH=/opt/rust-1.88.0/bin:/usr/bin:/bin:/usr/sbin \
             HOME=/home/tatami-test CARGO_HOME=/home/tatami-test/.cargo \
             CARGO_TARGET_DIR=/home/tatami-test/target \
             TATAMI_OPENSSH_PREFIX="$PWD/target/openssh-9d2" sh -eu <<'EOF'
           test "$(id -u)" -ne 0
           test -r Cargo.toml
           mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR"
+          sh scripts/ci-rust.sh
           scripts/build-openssh-composite.sh target/openssh-9d2
           make test-login-composite
           EOF

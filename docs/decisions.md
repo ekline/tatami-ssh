@@ -14,7 +14,7 @@ decision was recorded. CLI names in dated entries are historical; see the
 | W-04 | 2026-09-20 | The facade's `std` forwards to bindings via weak features (`tatami_ssh_tcp?/std`) and never selects a transport. | `std` alone compiles only the facade host modules. Transport selection is always explicit. |
 | W-05 | 2026-09-20 | Client and server are modules of `tatami_ssh`, not separate crates. | Library reuse is met by public modules; a split is deferred until dependency weight or release cadence justifies it. |
 | W-06 | 2026-09-20 | No common `Transport` trait, KEX abstraction, or `tatami-crypto` crate. | Matches C-07 and checkpoint §2.1. Sharing engine-driving code between bindings is a later, evidence-based refactor. |
-| W-07 | 2026-09-20 | MSRV 1.85, edition 2024, resolver 3; CI checks 1.85.0 and stable; no `rust-toolchain` file. | Edition 2024 is the first available on 1.85. Contributors keep their default compiler. |
+| W-07 | 2026-09-20 | MSRV 1.85, edition 2024, resolver 3; CI checks 1.85.0 and stable; no `rust-toolchain` file. | Edition 2024 is the first available on 1.85. Contributors keep their default compiler. Compiler floor superseded by [W-56](#w-56--common-rust-188-minimum). |
 | W-08 | 2026-09-20 | `Cargo.lock` is committed; `publish = false` on every package. | Reproducible CI and application builds without committing to an API surface. |
 | W-09 | 2026-09-20 | Core/alloc-only verification uses `thumbv7em-none-eabi`; it is required in CI and optional locally. | A host check cannot detect transitive `std` use because `std` is always present on the host. |
 | W-10 | 2026-09-20 (extended) | Tests and future interoperability harnesses live inside Cargo packages. Fuzz harnesses are real, isolated Cargo packages under `fuzz/` with their own workspaces and lockfiles, excluded from the production workspace. | A virtual workspace root is not a test package; root-level test directories would create apparent coverage with no executable harness. Isolation keeps nightly-only flags and harness dependencies (`libfuzzer-sys`, `arbitrary`, `serde_json`) out of the production graph. |
@@ -236,6 +236,12 @@ adapters (W-14), private test seam (W-28), CLI split and defaults (W-48/W-49).
 **Credit preference for evaluation, not adoption (P-07, AQ-016, AQ-029).** Compare dual SSH payload-byte windows plus QUIC credit in 11B.1 with the preferred [QUIC-only byte-credit candidate](quic-channel-mapping.md#5-flow-control-and-fair-scheduling) in 11B.2. For reliable channels in that candidate, send zero initial windows, ignore received values, retain packet limits, never send adjustments and ignore only otherwise valid adjustments on stream `0` for established channels. Compare a profile error instead if ignoring masks mistakes. No `ignore_windows` shortcut or RFC 8308 `no-flow-control` advertisement. Select one rule per binding version after evidence and maintainer review; never infer it from traffic. TCP windows are unchanged.
 
 Keep the outer stream record rule (AQ-018), deferred cross-stream `EOF`/`CLOSE` ordering (AQ-027), reset/refusal cleanup (AQ-017, AQ-028), per-stream alternative and future unidirectional/RFC 9221 `DATAGRAM` profiles subject to 11B–16 evidence. The historical [design checkpoint](tatami-ssh-design-state-checkpoint.md) and the independent [P-04 binding review gate](quic-bootstrap.md#binding-review-plan) remain in force.
+
+## W-56 — Common Rust 1.88 minimum
+
+**2027-01-01 · Supersedes only the MSRV in W-07.** Require Rust 1.88.0 across the workspace, including crates unaffected by the [post-10B advisories](crypto-provider-audit.md#post-10b-lockfile-review). The patched RSA import dependency needs 1.87 and the selected certificate-generation dependency needs 1.88. One tested floor avoids maintaining separate compiler and lockfile policies. This ends the Rust 1.85 support promise; the compiler change alone fixes neither advisory.
+
+CI checks 1.88.0 and stable, including embedded builds, and uses verified 1.88.0 tools for both Debian OpenSSH fixtures. Keep edition 2024, resolver 3, the separate pinned fuzz nightly and no global toolchain override.
 
 ## Package naming (2026-09-27)
 

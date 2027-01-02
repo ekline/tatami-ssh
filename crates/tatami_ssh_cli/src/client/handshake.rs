@@ -323,9 +323,7 @@ pub fn run(options: &Options) -> Report {
     match run_handshake(
         stream,
         options.config.clone(),
-        // Use HostTrustPolicy's forwarding impl for &P. Coercing the
-        // shared-policy trait object directly requires trait upcasting,
-        // which is unavailable on the workspace's Rust 1.85 MSRV.
+        // Use HostTrustPolicy's forwarding impl for &P rather than trait upcasting.
         &prepared.policy.as_ref(),
         provider,
         &options.io,

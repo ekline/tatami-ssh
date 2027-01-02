@@ -63,7 +63,7 @@ make ci                    # scripts/check-workspace.sh
 
 Use `make release` for optimized binaries. Cargo settings work as usual,
 for example `make build CARGO_BUILD_JOBS=2`. `make check-msrv` uses an
-installed Rust 1.85.0 via rustup. See [Checks](#checks) for OpenSSH
+installed Rust 1.88.0 via rustup. See [Checks](#checks) for OpenSSH
 prerequisites and [Fuzzing](#fuzzing) for toolchain setup. For example,
 `make fuzz-run TARGET=known_hosts SECONDS=60` runs a bounded campaign.
 
@@ -500,7 +500,7 @@ SHA-1 packages reachable only through `tatami_ssh_openssh_compat` with
 `openssh-hashed-hosts`, unreachable without it), tests with and without
 `openssh-hashed-hosts`, docs and (when the `thumbv7em-none-eabi` target is installed) core/alloc-only
 builds, including `tatami_ssh_tcp --features kex` and `tatami_ssh_keys --features
-known-hosts,openssh-key` with no standard library. CI runs it on Rust 1.85.0
+known-hosts,openssh-key` with no standard library. CI runs it on Rust 1.88.0
 and stable with `TATAMI_REQUIRE_OPENSSH=1`: missing OpenSSH tools fail the
 classical interop gate. The TCP hybrid tests try the exact `KexAlgorithms`
 setting on the installed `sshd`, rather than trusting its banner or default

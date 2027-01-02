@@ -8,7 +8,7 @@ archive against its pinned SHA-256 before running the binary. Elsewhere, install
 that exact tool separately from a trusted empty directory with a current tools
 compiler (`cargo install --locked --version 0.23.0 cargo-audit`), then use
 `python3 -I scripts/dependency_audit.py --scanner /absolute/path/to/cargo-audit`.
-This does not change the project compiler or the Rust 1.85 job.
+This is independent of the project's Rust 1.88 and stable jobs.
 
 - The checker inventories tracked locks. `Cargo.lock`, `fuzz/protocol/Cargo.lock`
   and `fuzz/wire-core/Cargo.lock` are mandatory. An additional tracked lock is

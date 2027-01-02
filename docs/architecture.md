@@ -634,8 +634,8 @@ it does not validate the separate stream-per-file experiment.
 
 ## Toolchain and publishing
 
-The initial MSRV is Rust 1.85, with edition 2024 and resolver 3. CI checks both
-1.85.0 and stable. No toolchain override file forces contributors to change their
+The workspace requires [Rust 1.88](decisions.md#w-56--common-rust-188-minimum), with edition 2024 and resolver 3. CI checks both
+1.88.0 and stable. No toolchain override file forces contributors to change their
 default compiler. [Rust 2024 documentation](https://doc.rust-lang.org/edition-guide/rust-2024/index.html).
 
 The workspace inherits the repository's Apache-2.0 license and disables package

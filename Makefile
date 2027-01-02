@@ -1,6 +1,6 @@
 # Optional shortcuts. Cargo owns the build; scripts own the CI and fuzz matrices.
 CARGO ?= cargo
-MSRV_CARGO ?= rustup run 1.85.0 cargo
+MSRV_CARGO ?= rustup run 1.88.0 cargo
 SECONDS ?= 60
 
 .PHONY: help build release clean check fmt fmt-check clippy doc doc-open
@@ -99,7 +99,7 @@ check-portable: ## Check minimal workspace, allocator-free wire and portable KEX
 	$(CARGO) check --locked -p tatami_ssh_wire --no-default-features
 	$(CARGO) check --locked -p tatami_ssh --no-default-features --features kex
 
-check-msrv: ## Check all features on Rust 1.85.0
+check-msrv: ## Check all features on Rust 1.88.0
 	$(MSRV_CARGO) check --locked --workspace --all-features
 
 ci: ## Run the full workspace verification script
