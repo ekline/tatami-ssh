@@ -962,6 +962,290 @@ fn established(engine: &mut ConnectionEngine, local: u32) -> ChannelHandle {
     h
 }
 
+mod packet_size {
+    use super::*;
+    use tatami_ssh_connection::engine::LocalBackpressure;
+    use tatami_ssh_wire::channel::ChannelExtendedData;
+
+    type Endpoint = (ConnectionEngine, ChannelHandle);
+
+    // Both first local numbers are zero. The reverse direction advertises
+    // different limits and starts blocked, so a spurious wakeup is observable.
+    fn directed_pair(
+        to_opener: bool,
+        window: u32,
+        max: u32,
+        limits: ConnectionLimits,
+    ) -> (Endpoint, Endpoint) {
+        let mut opener = ConnectionEngine::new(limits);
+        let mut confirmer = ConnectionEngine::new(limits);
+        let (open, accept) = if to_opener {
+            (session_open(window, max), accept_credit(0, 7))
+        } else {
+            (session_open(0, 7), accept_credit(window, max))
+        };
+        let a = opener.open(open).unwrap();
+        assert_eq!(flush_wire(&mut opener, &mut confirmer, &mut Vec::new()), 1);
+        let Some(ConnectionEvent::IncomingOpen { handle: b, .. }) = confirmer.poll_event() else {
+            panic!("expected OPEN");
+        };
+        confirmer.accept(b, accept).unwrap();
+        assert_eq!(flush_wire(&mut confirmer, &mut opener, &mut Vec::new()), 1);
+        for engine in [&mut opener, &mut confirmer] {
+            assert!(matches!(
+                engine.poll_event(),
+                Some(ConnectionEvent::Established { .. })
+            ));
+            assert_eq!(engine.poll_event(), None);
+        }
+        if to_opener {
+            ((confirmer, b), (opener, a))
+        } else {
+            ((opener, a), (confirmer, b))
+        }
+    }
+
+    // A peer can send a single message the local write API would split or suppress.
+    fn message(stream: DataStream, data: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0; stream.header_len() + data.len()];
+        let len = match stream {
+            DataStream::Normal => ChannelData {
+                recipient_channel: 0,
+                data,
+            }
+            .encode(&mut buf),
+            DataStream::Extended(data_type_code) => ChannelExtendedData {
+                recipient_channel: 0,
+                data_type_code,
+                data,
+            }
+            .encode(&mut buf),
+        };
+        assert_eq!(len, Ok(buf.len()));
+        buf
+    }
+
+    fn assert_delivery(
+        rx: &mut ConnectionEngine,
+        h: ChannelHandle,
+        stream: DataStream,
+        bytes: &[u8],
+    ) {
+        assert_eq!(
+            drain_events(rx),
+            [ConnectionEvent::DataAvailable {
+                handle: h,
+                stream,
+                len: bytes.len()
+            }]
+        );
+        assert_eq!(
+            rx.read_chunk(h, bytes.len().max(1)),
+            Ok(ReadChunk::Data {
+                stream,
+                bytes: bytes.to_vec()
+            })
+        );
+        assert_eq!(rx.read_chunk(h, 1), Ok(ReadChunk::Empty));
+    }
+
+    #[test]
+    fn received_message_uses_the_recipients_maximum_without_counting_framing() {
+        for to_opener in [false, true] {
+            for stream in [DataStream::Normal, DataStream::STDERR] {
+                for max in [0u32, 1, 32_768, 65_536] {
+                    let window = max + 1;
+                    let bytes: Vec<_> = (0..window).map(|i| i as u8).collect();
+                    for n in max.saturating_sub(1)..=max + 1 {
+                        let (_, (mut rx, h)) =
+                            directed_pair(to_opener, window, max, ConnectionLimits::default());
+                        let data = &bytes[..n as usize];
+                        let result = rx.handle_payload(&message(stream, data));
+                        if n <= max {
+                            result.unwrap();
+                            assert_eq!(rx.local_window(h), Some(window - n));
+                            assert_eq!(rx.total_recv_messages(), 1);
+                            assert_delivery(&mut rx, h, stream, data);
+                        } else {
+                            assert_eq!(
+                                result,
+                                Err(InboundError::Violation(ChannelViolation::InboundWindow {
+                                    recipient: 0,
+                                    violation: InboundWindowViolation::PacketTooLarge {
+                                        actual: n,
+                                        max
+                                    },
+                                }))
+                            );
+                            assert_eq!(rx.local_window(h), Some(window));
+                            assert_eq!(rx.peer_window(h), Some(0));
+                            assert_eq!((rx.total_recv_bytes(), rx.total_recv_messages()), (0, 0));
+                            assert_eq!((rx.total_send_bytes(), rx.total_send_messages()), (0, 0));
+                            assert_eq!((rx.queued_events(), rx.queued_event_bytes()), (0, 0));
+                            assert!(rx.peek_outgoing().is_none());
+                            assert_eq!(rx.read_chunk(h, 1), Ok(ReadChunk::Empty));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn positive_writes_split_at_peer_or_encoded_limit_and_deliver_once() {
+        let default_budget = ConnectionLimits::default().max_frame_payload;
+        assert_eq!(default_budget, 32_768);
+        for to_opener in [false, true] {
+            for (stream, default_chunk) in
+                [(DataStream::Normal, 32_759), (DataStream::STDERR, 32_755)]
+            {
+                let h = stream.header_len();
+                for (max, budget, chunk) in [
+                    (0, default_budget, 0),
+                    (1, default_budget, 1),
+                    (32_768, h - 1, 0),
+                    (32_768, h, 0),
+                    (32_768, h + 1, 1),
+                    (32_768, default_budget, default_chunk),
+                    (32_768, h + 32_767, 32_767),
+                    (32_768, h + 32_768, 32_768),
+                    (32_768, h + 32_769, 32_768),
+                    (65_536, h + 65_537, 65_536),
+                    (u32::MAX, default_budget, default_chunk),
+                ] {
+                    let limits = ConnectionLimits {
+                        max_frame_payload: budget,
+                        max_channel_send_messages: 1,
+                        ..ConnectionLimits::default()
+                    };
+                    let ((mut tx, a), (mut rx, b)) =
+                        directed_pair(to_opener, u32::MAX, max, limits);
+                    let bytes: Vec<_> = (0..=chunk).map(|i| (i * 31) as u8).collect();
+                    if chunk == 0 {
+                        assert_eq!(
+                            tx.write_data(a, stream, &bytes),
+                            Err(ChannelError::UnusablePacketLimit)
+                        );
+                        assert!(tx.peek_outgoing().is_none());
+                        assert_eq!(tx.peer_window(a), Some(u32::MAX));
+                        continue;
+                    }
+                    // One queue slot forces retry of exactly the unaccepted suffix.
+                    for (offset, take) in [(0, chunk), (chunk, 1)] {
+                        assert_eq!(tx.write_data(a, stream, &bytes[offset..]), Ok(take));
+                        assert_eq!(tx.peek_outgoing().unwrap().encoded_len(), h + take);
+                        assert_eq!(flush_wire(&mut tx, &mut rx, &mut Vec::new()), 1);
+                        let left = u32::MAX - (offset + take) as u32;
+                        assert_eq!(tx.peer_window(a), Some(left));
+                        assert_eq!(rx.local_window(b), Some(left));
+                    }
+                    assert_delivery(&mut rx, b, stream, &bytes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_alone_limits_positive_writes_and_adjustment_resumes_the_suffix() {
+        let data = b"a\x00\xff";
+        for stream in [DataStream::Normal, DataStream::STDERR] {
+            for window in [0, 2, 3, 4] {
+                let ((mut tx, a), (mut rx, b)) =
+                    directed_pair(false, window, 8, ConnectionLimits::default());
+                let n = data.len().min(window as usize);
+                if n < data.len() {
+                    assert_eq!(
+                        rx.handle_payload(&message(stream, data)),
+                        Err(InboundError::Violation(ChannelViolation::InboundWindow {
+                            recipient: 0,
+                            violation: InboundWindowViolation::WindowExceeded {
+                                actual: 3,
+                                available: window
+                            },
+                        }))
+                    );
+                    assert_eq!(rx.local_window(b), Some(window));
+                    assert_eq!((rx.total_recv_messages(), rx.queued_events()), (0, 0));
+                }
+                assert_eq!(tx.write_data(a, stream, data), Ok(n));
+                assert_eq!(tx.peer_window(a), Some(window - n as u32));
+                if n > 0 {
+                    assert_eq!(flush_wire(&mut tx, &mut rx, &mut Vec::new()), 1);
+                    assert_eq!(rx.local_window(b), Some(window - n as u32));
+                    assert_delivery(&mut rx, b, stream, &data[..n]);
+                }
+                if n < data.len() {
+                    let suffix = &data[n..];
+                    assert_eq!(tx.write_data(a, stream, suffix), Ok(0));
+                    assert!(tx.peek_outgoing().is_none());
+                    let mut adjust = [0; 9];
+                    let grant = suffix.len() as u32;
+                    ChannelWindowAdjust {
+                        recipient_channel: 0,
+                        bytes_to_add: grant,
+                    }
+                    .encode(&mut adjust)
+                    .unwrap();
+                    tx.handle_payload(&adjust).unwrap();
+                    assert_eq!(
+                        drain_events(&mut tx),
+                        [ConnectionEvent::WriteUnblocked {
+                            handle: a,
+                            peer_window: grant
+                        }]
+                    );
+                    assert_eq!(tx.write_data(a, stream, suffix), Ok(suffix.len()));
+                    let expected = message(stream, suffix);
+                    let mut encoded = vec![0; expected.len()];
+                    assert_eq!(tx.encode_outgoing(&mut encoded), Ok(Some(expected.len())));
+                    assert_eq!(encoded, expected);
+                    assert_eq!(tx.peer_window(a), Some(0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_size_and_empty_messages_retry_only_after_queue_space_is_released() {
+        for stream in [DataStream::Normal, DataStream::STDERR] {
+            for n in [0, 32_768] {
+                let limits = ConnectionLimits {
+                    max_channel_recv_bytes: n,
+                    max_channel_recv_messages: 1,
+                    ..ConnectionLimits::default()
+                };
+                let first = &b"x"[..usize::from(n != 0)];
+                let window = (n + first.len()) as u32;
+                let (_, (mut rx, h)) = directed_pair(true, window, n as u32, limits);
+                rx.handle_payload(&message(stream, first)).unwrap();
+                let bytes = vec![0xab; n];
+                let retained = message(stream, &bytes);
+                assert_eq!(
+                    rx.handle_payload(&retained),
+                    Err(InboundError::Backpressure(
+                        LocalBackpressure::ReceiveQueue { recipient: 0 }
+                    ))
+                );
+                assert_eq!(rx.local_window(h), Some(n as u32));
+                assert_eq!(
+                    (rx.total_recv_bytes(), rx.total_recv_messages()),
+                    (first.len(), 1)
+                );
+                assert_delivery(&mut rx, h, stream, first);
+                assert_eq!(rx.local_window(h), Some(window));
+                rx.handle_payload(&retained).unwrap();
+                assert_eq!(rx.local_window(h), Some(window - n as u32));
+                assert_eq!((rx.total_recv_bytes(), rx.total_recv_messages()), (n, 1));
+                assert_delivery(&mut rx, h, stream, &bytes);
+                assert_eq!(rx.local_window(h), Some(window));
+                if n == 0 {
+                    assert!(rx.peek_outgoing().is_none());
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn alternating_streams_retry_one_retained_record_without_double_debit() {
     use tatami_ssh_connection::engine::LocalBackpressure;

@@ -30,7 +30,7 @@ Because controls (`90`–`92`, `96`–`100`, plus `93` in the baseline) and data
 
 A client sends `cancel-tcpip-forward` with `want_reply = true`. [RFC 4254 §7.1](https://www.rfc-editor.org/rfc/rfc4254.html#section-7.1) allows opens to arrive until the reply. The server orders its last eligible `CHANNEL_OPEN` for `forwarded-tcpip` **before** `SSH_MSG_REQUEST_SUCCESS` on the server-to-client half of stream `0`. The client checks the open under the still-active forwarding authorization before applying cancellation, even if it dispatches the channel work asynchronously. This needs no extra wire fence. Without a requested reply there is no such boundary.
 
-This motivates keeping opens with global replies. Keeping all other controls there is a separate choice: one dispatch path can operate when a particular data stream has exhausted its own credit. [RFC 4254 §4](https://www.rfc-editor.org/rfc/rfc4254.html#section-4) preserves global reply order and reply order within a channel, not across distinct channels. Transmission order per direction neither serializes execution nor orders opposite directions. Start requests, data and termination still need the synchronization in [§4](#4-cross-stream-ordering-and-failure-matrix-for-11b).
+This motivates keeping opens with global replies. Keeping all other controls there is a separate choice: one dispatch path can operate when a particular data stream has exhausted its own credit. [RFC 4254 §4](https://www.rfc-editor.org/rfc/rfc4254.html#section-4) preserves global reply order and reply order within a channel, not across distinct channels. One order per direction lets implementers reuse TCP parsing, authorization and request tracking, reducing the amount of security-critical code that needs to change. Loss can delay unrelated controls in that direction. Execution need not be serial, and opposite-direction operations can race. Start requests, data and termination still need the synchronization in [§4](#4-cross-stream-ordering-and-failure-matrix-for-11b).
 
 For comparison, keep opens and global operations on stream `0` but carry other controls on the channel's own bidirectional stream (see the [earlier placement analysis](tatami-ssh-design-state-checkpoint.md#32-opening-placement-remains-a-real-design-fork)). This could reduce synchronization at the cost of delaying management behind that channel's data.
 
@@ -49,7 +49,7 @@ For comparison, keep opens and global operations on stream `0` but carry other c
 
 ## 3. Verified byte examples and independent bounds
 
-Client opens local channel `7` (`0x00000007`) on stream `0`; server confirms on stream `0` with `recipient_channel = 7` and `sender_channel = 23` (`0x00000017`). Client then opens its next available bidirectional QUIC stream — `4` in this example (stream `0` is control; `4` is incidental and never computed from `7` or `23`). For the first reliable experiment, each message on a reliable channel stream reuses [§3 of `quic-bootstrap.md`](quic-bootstrap.md#3-record-boundary-and-identification)'s four-octet big-endian record length prefix (`uint32 N` excluding the prefix itself; provisional under AQ-018).
+Client opens local channel `7` (`0x00000007`) on stream `0`; server confirms on stream `0` with `recipient_channel = 7` and `sender_channel = 23` (`0x00000017`). Client then opens its next available bidirectional QUIC stream — `4` in this example (stream `0` is control; `4` is incidental and never computed from `7` or `23`). For the first reliable experiment, each message on a reliable channel stream reuses [§3 of `quic-bootstrap.md`](quic-bootstrap.md#3-record-boundary-and-identification)'s four-octet big-endian record length prefix (`uint32 L` excluding the prefix itself; provisional under AQ-018).
 
 | Direction and meaning | Hexadecimal octets |
 |---|---|
@@ -64,7 +64,20 @@ Client opens local channel `7` (`0x00000007`) on stream `0`; server confirms on 
 - **SSH channel message header:** `1`-octet message number (`0x5e` = `94` `CHANNEL_DATA`; `0x5f` = `95` `CHANNEL_EXTENDED_DATA`), `4`-octet `recipient_channel` (`0x17` or `0x07`), and for `95` the `4`-octet `data_type_code` (`0x01` = `SSH_EXTENDED_DATA_STDERR`).
 - **SSH `string` field ([RFC 4251 §5](https://www.rfc-editor.org/rfc/rfc4251.html#section-5)):** `4`-octet byte count (`0`, `2`, `1`, `2`) followed by those exact payload bytes (`""`, `"hi"`, `"!"`, `00 ff`).
 
-All four examples are mechanically verified against `ChannelData` and `ChannelExtendedData` in `crates/tatami_ssh_wire/src/channel.rs::tests::quic_mapping_doc_byte_examples_decode_and_encode`. Receivers MUST decode incrementally across arbitrary QUIC `STREAM` frame splits or coalesced reads and enforce three separate bounds: (1) SSH channel payload `data.len() <= local.maximum_packet_size` (also `<= local_window` only in the dual-window baseline), (2) encoded SSH message size (`9 + N` or `13 + N`), and (3) outer QUIC stream record ceiling before buffering the body.
+### Maximum packet size (AQ-029)
+
+[Draft §8.3.1](ssh-over-quic-draft-00.md#831-maximum-packet-size) explicitly interprets the [RFC 4254 §§5.1–5.2](https://www.rfc-editor.org/rfc/rfc4254.html#section-5.1) maximum `M` as a bound on the data octets `N`, not the encoded length `L`. `OPEN` sets the limit towards the opener; `OPEN_CONFIRMATION` sets it towards the confirmer. Both reliable credit experiments retain these limits. Count the string length in `H`, not `N`:
+
+| Quantity (octets) | `DATA` | `EXTENDED_DATA` |
+|---|---:|---:|
+| Fixed header `H` | 9 | 13 |
+| Message `L = H + N` at `N = 32,768` | 32,777 | 32,781 |
+| Reliable record `4 + L` | 32,781 | 32,785 |
+| Largest `N` for a 32,768-octet encoded message budget with ample credit and `M` | 32,759 | 32,755 |
+
+Check the prefix against the channel record limit first, not the control ceiling. Read only the fixed header for the indicated type, then check recipient, phase, `N ≤ M`, SSH credit where applicable, `L = H + N` and local capacity before collecting data. Use checked arithmetic and conversions. The [wire tests](../crates/tatami_ssh_wire/src/channel.rs) check the four byte examples, these lengths and incremental reception with split and coalesced records. Repeat against the mapped decoder in 11B; no single read, frame or initial QUIC credit grant need hold an entire record.
+
+Reliable stream bytes may span packets and be repacketized after loss. Per-path packetization and DPLPMTUD belong below SSH ([RFC 9000 §14](https://www.rfc-editor.org/rfc/rfc9000.html#section-14), [RFC 8899 §6.3](https://www.rfc-editor.org/rfc/rfc8899.html#section-6.3)). A smaller path changes neither advertised `M`. Only the [future unreliable carrier](#6-future-extensions-rfc-9221-datagram-and-one-way-channels) additionally requires a complete message to fit in one `DATAGRAM` frame on the current path.
 
 ## 4. Cross-stream ordering and failure matrix (for 11B)
 

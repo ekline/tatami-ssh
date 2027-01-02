@@ -524,7 +524,7 @@ Reusing RFC 4254 message encodings lets an implementation share one allocator-fr
 
 ### 8.3. Byte example and independent bounds
 
-Suppose the client opens local channel `7` (`0x00000007`) and the server confirms on stream `0` with `recipient_channel = 7` and `sender_channel = 23` (`0x00000017`). The client opens bidirectional QUIC stream `4` (`4` is incidental; stream `0` is control). Reusing Section 7.2's provisional four-octet big-endian record length prefix (`uint32 N`, excluding the four-octet prefix itself) on reliable channel streams yields:
+Suppose the client opens local channel `7` (`0x00000007`) and the server confirms on stream `0` with `recipient_channel = 7` and `sender_channel = 23` (`0x00000017`). The client opens bidirectional QUIC stream `4` (`4` is incidental; stream `0` is control). Reusing Section 7.2's provisional four-octet big-endian record length prefix (`uint32 L`, excluding the four-octet prefix itself) on reliable channel streams yields:
 
 | Meaning | Octets in hexadecimal |
 |---|---|
@@ -535,7 +535,23 @@ Suppose the client opens local channel `7` (`0x00000007`) and the server confirm
 
 In the three stream records, the first four octets (`00 00 00 09`, `00 00 00 0b`, `00 00 00 0e`) are the provisional outer stream record envelope; `5e` (`94`) or `5f` (`95`), the four-octet `recipient_channel` (`0x17` or `0x07`), and for `5f` the four-octet `data_type_code` (`0x01` = `SSH_EXTENDED_DATA_STDERR`) form the SSH message header; and the trailing four-octet length plus payload octets form the RFC 4251 `string`. The `DATAGRAM` example omits the outer four-octet stream record prefix because the QUIC `DATAGRAM` frame itself delimits one complete `SSH_MSG_CHANNEL_DATA`.
 
-Receivers MUST NOT assume QUIC `STREAM` frame or socket read boundaries align with records. Implementations MUST check three bounds independently: the SSH channel payload against `maximum_packet_size` (and the directional SSH window only in the comparison baseline), the encoded SSH message size (`9 + N` or `13 + N`), and the outer stream record cap before allocating or buffering a record body.
+Let `N` be the number of data octets and `H` the fixed SSH message header size **including** the four-octet string length (`9` for `DATA`, `13` for `EXTENDED_DATA`). The stream record occupies `4 + L` octets. Receivers MUST decode incrementally:
+
+1. Check `L` against a bounded channel record payload limit before reading the message. The 65,536-octet ceiling in Section 7.2 applies only to control records.
+2. Read the message number, reject an invalid type or `L < H`, then read only the remainder of that type's fixed header.
+3. Before allocating space for or collecting the data body, check the recipient and channel phase (including association), `N ≤ M` for the recipient's advertised maximum `M`, any applicable SSH window (Section 8.5), exact equality `L = H + N` and local receive capacity. Use checked arithmetic and checked integer conversions throughout.
+
+Receivers MUST NOT require a record to fit in a single read, QUIC `STREAM` frame or initial flow-control grant. Replenish QUIC stream and connection credit as needed for bounded incremental reception.
+
+#### 8.3.1. Maximum packet size
+
+The maximum packet size fields of `SSH_MSG_CHANNEL_OPEN` and `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` retain their function as directional limits on the size of individual channel data messages. For this specification, the maximum packet size specifies the maximum number of octets in the data string of an `SSH_MSG_CHANNEL_DATA` or `SSH_MSG_CHANNEL_EXTENDED_DATA` message, excluding the string length field and other message framing.
+
+For channels carried over reliable QUIC streams, the maximum packet size is independent of the path MTU and the maximum QUIC datagram size. A single SSH channel data message can be carried in multiple QUIC packets. Changes in the path MTU do not require renegotiation of the SSH channel maximum packet size.
+
+**Conditional future work (RFC 9221).** For channels carried in QUIC DATAGRAM frames, the sender MUST additionally ensure that the complete encapsulated message fits within the currently applicable QUIC DATAGRAM size limit.
+
+Each endpoint advertises the limit it is prepared to receive. The opener's value limits data sent to the opener. The confirmer's value limits data sent to the confirmer. A sender MUST respect the recipient's limit and the applicable record and transport limits. An endpoint MUST NOT advertise a maximum larger than it can receive for every permitted data message type after accounting for framing. A change of network path does not change either advertised value.
 
 ### 8.4. Cross-stream ordering, termination and error handling
 
@@ -645,7 +661,7 @@ None of the following is implemented. They are recorded so that the channel, flo
 |---|---|---|
 | Local TCP forwarding; SOCKS5 `CONNECT` front end | One `direct-tcpip` channel per forwarded connection (§7.2) | Under Section 8, `OPEN`/confirmation/close on stream `0` and one opener-initiated bidirectional data stream associated by an empty `CHANNEL_DATA` record; SOCKS resolution and the originator address remain opening parameters, never the QUIC peer address (checkpoint §3.3). |
 | Remote forwarding | `tcpip-forward` / `cancel-tcpip-forward` global requests (§7.1) authorise a listener; each accepted connection is a `forwarded-tcpip` open | Listener lifetime and connection lifetime are distinct objects. Placing `CHANNEL_OPEN` on stream `0` (Section 8.1) orders server-sent `forwarded-tcpip` opens in the same sending direction as the server's `cancel-tcpip-forward` reply (AQ-027); a fence or generation rule is still required if per-stream opening is compared in 11B. |
-| UDP forwarding (future) | No standard SSH mechanism | Candidate post-Round-16 extension (Section 8.5): one complete `SSH_MSG_CHANNEL_DATA` (`9 + N` octets, no stream length prefix) per [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) `DATAGRAM` frame, reliable management on stream `0`, monotonic non-reused channel numbers, MTU-aware sizing and explicit loss/cutoff semantics; **not** one stream per UDP flow. |
+| UDP forwarding (future) | No standard SSH mechanism | Feasibility checkpoint within Round 16 after reliable forwarding; any later enablement requires evidence and review. Candidate (Sections 8.3.1 and 8.5): one complete `SSH_MSG_CHANNEL_DATA` (`9 + N` octets, no stream length prefix) per [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) `DATAGRAM` frame, reliable management on stream `0`, monotonic non-reused channel numbers, MTU-aware sizing and explicit loss/cutoff semantics; **not** one stream per UDP flow. |
 | SFTP | SFTP v3 per [draft-ietf-secsh-filexfer-02](https://www.openssh.com/txt/draft-ietf-secsh-filexfer-02.txt) on a `session` channel `subsystem` request; no legacy SCP protocol (W-25) | Experiment: one transfer per channel per stream inside one authenticated connection; parent directories confirmed before their files; final directory metadata after descendants; cross-stream ordering expressed as explicit dependencies; bounded per-file concurrency, memory and handles; handle and session ownership explicit and never shared across sessions. Performance gain is a hypothesis to measure. |
 
 Two cautions carry over unchanged. First, one channel per bidirectional stream remains **provisional** (P-01): the stream provides ordered delivery per direction only, and messages on different streams have no order relative to each other, so any dependency between a channel and connection-level state (authentication completion, forwarding authorisation, X11 permission) needs an explicit ordering rule (AQ-027). Second, the receiver behavior of [RFC 8308 §3.3](https://www.rfc-editor.org/rfc/rfc8308.html#section-3.3) is precedent, but its `no-flow-control` extension prohibits multiple simultaneous channels. The proposed multichannel rule in Section 8.5 still requires evidence and review (AQ-016).

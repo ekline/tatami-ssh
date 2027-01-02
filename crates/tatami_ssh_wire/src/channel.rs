@@ -1048,6 +1048,17 @@ mod tests {
         );
     }
 
+    const ASSOC_RECORD: [u8; 13] = [
+        0x00, 0x00, 0x00, 0x09, 0x5e, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00, 0x00, 0x00,
+    ];
+    const STDOUT_RECORD: [u8; 15] = [
+        0x00, 0x00, 0x00, 0x0b, 0x5e, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x02, 0x68, 0x69,
+    ];
+    const STDERR_RECORD: [u8; 18] = [
+        0x00, 0x00, 0x00, 0x0e, 0x5f, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x01, 0x21,
+    ];
+
     #[test]
     fn quic_mapping_doc_byte_examples_decode_and_encode() {
         // Verify the four byte examples in `docs/quic-channel-mapping.md` and
@@ -1056,10 +1067,7 @@ mod tests {
 
         // 1. Client -> server on stream 4, first association record for server channel 23:
         //    00 00 00 09  5e 00 00 00 17 00 00 00 00 (4-byte record prefix + 9-byte message)
-        let assoc_record: [u8; 13] = [
-            0x00, 0x00, 0x00, 0x09, 0x5e, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00, 0x00, 0x00,
-        ];
-        let mut r = Reader::new(&assoc_record);
+        let mut r = Reader::new(&ASSOC_RECORD);
         let msg_bytes = r.read_string().unwrap();
         r.finish().unwrap();
         assert_eq!(msg_bytes.len(), DATA_HEADER_LEN);
@@ -1071,15 +1079,11 @@ mod tests {
         w.write_u32(DATA_HEADER_LEN as u32).unwrap();
         let n = assoc.encode(&mut enc[4..]).unwrap();
         assert_eq!(n, 9);
-        assert_eq!(enc, assoc_record);
+        assert_eq!(enc, ASSOC_RECORD);
 
         // 2. Server -> client on stream 4, ordinary output "hi" for client channel 7:
         //    00 00 00 0b  5e 00 00 00 07 00 00 00 02 68 69
-        let stdout_record: [u8; 15] = [
-            0x00, 0x00, 0x00, 0x0b, 0x5e, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x02, 0x68,
-            0x69,
-        ];
-        let mut r = Reader::new(&stdout_record);
+        let mut r = Reader::new(&STDOUT_RECORD);
         let msg_bytes = r.read_string().unwrap();
         r.finish().unwrap();
         assert_eq!(msg_bytes.len(), 11);
@@ -1089,15 +1093,11 @@ mod tests {
         let mut enc = [0u8; 15];
         enc[..4].copy_from_slice(&11u32.to_be_bytes());
         assert_eq!(stdout.encode(&mut enc[4..]).unwrap(), 11);
-        assert_eq!(enc, stdout_record);
+        assert_eq!(enc, STDOUT_RECORD);
 
         // 3. Server -> client on stream 4, stderr "!" for client channel 7:
         //    00 00 00 0e  5f 00 00 00 07 00 00 00 01 00 00 00 01 21
-        let stderr_record: [u8; 18] = [
-            0x00, 0x00, 0x00, 0x0e, 0x5f, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01, 0x00,
-            0x00, 0x00, 0x01, 0x21,
-        ];
-        let mut r = Reader::new(&stderr_record);
+        let mut r = Reader::new(&STDERR_RECORD);
         let msg_bytes = r.read_string().unwrap();
         r.finish().unwrap();
         assert_eq!(msg_bytes.len(), EXTENDED_DATA_HEADER_LEN + 1);
@@ -1108,7 +1108,7 @@ mod tests {
         let mut enc = [0u8; 18];
         enc[..4].copy_from_slice(&14u32.to_be_bytes());
         assert_eq!(stderr.encode(&mut enc[4..]).unwrap(), 14);
-        assert_eq!(enc, stderr_record);
+        assert_eq!(enc, STDERR_RECORD);
 
         // 4. Separate future RFC 9221 DATAGRAM payload: recipient 23 and [0x00, 0xff],
         //    no outer 4-byte stream record prefix:
@@ -1122,5 +1122,312 @@ mod tests {
         let mut enc = [0u8; 11];
         assert_eq!(dgram.encode(&mut enc).unwrap(), 11);
         assert_eq!(enc, dgram_payload);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Record<'a> {
+        Association,
+        Data(ChannelData<'a>),
+        Extended(ChannelExtendedData<'a>),
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordError {
+        Cap,
+        Length,
+        Overflow,
+        Type,
+        Recipient,
+        Association,
+        PacketSize,
+        Window,
+        Capacity,
+        Truncated,
+    }
+
+    // Test-only model of one receiving direction in draft §8.3 (dual-window
+    // baseline). The caller supplies bounded storage, never sized from input.
+    struct ExampleStream<'a> {
+        buf: &'a mut [u8],
+        used: usize,
+        cap: u32,
+        recipient: u32,
+        awaiting_marker: bool,
+        maximum: u32,
+        window: u32,
+    }
+
+    impl<'a> ExampleStream<'a> {
+        fn new(buf: &'a mut [u8], cap: u32) -> Self {
+            Self {
+                buf,
+                used: 0,
+                cap,
+                recipient: 7,
+                awaiting_marker: false,
+                maximum: 32_768,
+                window: 32_768,
+            }
+        }
+
+        fn fill_to(&mut self, input: &mut &[u8], end: usize) -> Result<bool, RecordError> {
+            if end > self.buf.len() {
+                return Err(RecordError::Capacity);
+            }
+            let take = end.saturating_sub(self.used).min(input.len());
+            let (chunk, rest) = input.split_at(take);
+            self.buf[self.used..self.used + take].copy_from_slice(chunk);
+            self.used += take;
+            *input = rest;
+            Ok(self.used >= end)
+        }
+
+        // Stop at the first complete record, leaving any coalesced suffix in input.
+        fn next(&mut self, input: &mut &[u8]) -> Result<Option<Record<'_>>, RecordError> {
+            use RecordError::*;
+            if !self.fill_to(input, 4)? {
+                return Ok(None);
+            }
+            let l = Reader::new(&self.buf[..4]).read_u32().unwrap();
+            if l > self.cap {
+                return Err(Cap);
+            }
+            if l < DATA_HEADER_LEN as u32 {
+                return Err(Length);
+            }
+            if !self.fill_to(input, 5)? {
+                return Ok(None);
+            }
+            let kind = self.buf[4];
+            let h = match kind {
+                msg::CHANNEL_DATA => DATA_HEADER_LEN,
+                msg::CHANNEL_EXTENDED_DATA => EXTENDED_DATA_HEADER_LEN,
+                _ => return Err(Type),
+            };
+            let header = u32::try_from(h).map_err(|_| Overflow)?;
+            if l < header {
+                return Err(Length);
+            }
+            if !self.fill_to(input, 4 + h)? {
+                return Ok(None);
+            }
+            let mut fields = Reader::new(&self.buf[5..4 + h]);
+            if fields.read_u32().unwrap() != self.recipient {
+                return Err(Recipient);
+            }
+            if kind == msg::CHANNEL_EXTENDED_DATA {
+                fields.read_u32().unwrap(); // data_type_code
+            }
+            let n = fields.read_u32().unwrap();
+            if header.checked_add(n).ok_or(Overflow)? != l {
+                return Err(Length);
+            }
+            if self.awaiting_marker && (kind != msg::CHANNEL_DATA || n != 0) {
+                return Err(Association);
+            }
+            if n > self.maximum {
+                return Err(PacketSize);
+            }
+            let remaining = self.window.checked_sub(n).ok_or(Window)?;
+            let end = usize::try_from(l)
+                .map_err(|_| Overflow)?
+                .checked_add(4)
+                .ok_or(Overflow)?;
+            if !self.fill_to(input, end)? {
+                return Ok(None);
+            }
+            let message = &self.buf[4..end];
+            let record = if kind == msg::CHANNEL_DATA {
+                let data = ChannelData::decode(message).map_err(|_| Length)?;
+                if self.awaiting_marker {
+                    self.awaiting_marker = false;
+                    Record::Association
+                } else {
+                    Record::Data(data)
+                }
+            } else {
+                Record::Extended(ChannelExtendedData::decode(message).map_err(|_| Length)?)
+            };
+            self.window = remaining;
+            self.used = 0;
+            Ok(Some(record))
+        }
+
+        fn finish(&self) -> Result<(), RecordError> {
+            if self.used != 0 || self.awaiting_marker {
+                return Err(RecordError::Truncated);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn quic_mapping_full_size_records_split_prefix_header_and_body() {
+        let mut data = [0; 32_768];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = (i * 31) as u8;
+        }
+        for (h, message_len, record_len, budget_data) in [
+            (DATA_HEADER_LEN, 32_777, 32_781, 32_759),
+            (EXTENDED_DATA_HEADER_LEN, 32_781, 32_785, 32_755),
+        ] {
+            let mut encoded = [0; 32_785];
+            let out = &mut encoded[4..record_len];
+            let (len, expected) = if h == DATA_HEADER_LEN {
+                let msg = ChannelData {
+                    recipient_channel: 7,
+                    data: &data,
+                };
+                (msg.encode(out).unwrap(), Record::Data(msg))
+            } else {
+                let msg = ChannelExtendedData {
+                    recipient_channel: 7,
+                    data_type_code: extended_data_type::STDERR,
+                    data: &data,
+                };
+                (msg.encode(out).unwrap(), Record::Extended(msg))
+            };
+            assert_eq!(len, h + data.len());
+            assert_eq!(len, message_len);
+            assert_eq!(4 + len, record_len);
+            assert_eq!(32_768usize.checked_sub(h), Some(budget_data));
+            let l = u32::try_from(len).unwrap();
+            encoded[..4].copy_from_slice(&l.to_be_bytes());
+            let wire = &encoded[..record_len];
+            let mut buf = [0; 32_785];
+            let mut stream = ExampleStream::new(&mut buf, l - 1);
+            let mut input = wire;
+            assert_eq!(stream.next(&mut input), Err(RecordError::Cap));
+            assert_eq!(input, &wire[4..]);
+
+            let mut stream = ExampleStream::new(&mut buf, l);
+            let mut start = 0;
+            for end in [1, 3, 4, 5, 8, 4 + h - 1, 4 + h, 512, record_len - 1] {
+                let mut chunk = &wire[start..end];
+                assert_eq!(stream.next(&mut chunk), Ok(None));
+                assert!(chunk.is_empty());
+                assert_eq!(stream.window, 32_768);
+                assert_eq!(stream.finish(), Err(RecordError::Truncated));
+                start = end;
+            }
+            assert_eq!(stream.next(&mut &wire[start..]), Ok(Some(expected)));
+            assert_eq!(stream.window, 0);
+            assert_eq!(stream.finish(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn quic_mapping_coalesced_records_bind_only_once() {
+        let mut buf = [0; 18];
+        let mut stream = ExampleStream::new(&mut buf, 14);
+        let mut output = [0; 33];
+        output[..15].copy_from_slice(&STDOUT_RECORD);
+        output[15..].copy_from_slice(&STDERR_RECORD);
+        let mut input = output.as_slice();
+        assert_eq!(
+            stream.next(&mut input),
+            Ok(Some(Record::Data(ChannelData {
+                recipient_channel: 7,
+                data: b"hi"
+            })))
+        );
+        assert_eq!(
+            stream.next(&mut input),
+            Ok(Some(Record::Extended(ChannelExtendedData {
+                recipient_channel: 7,
+                data_type_code: extended_data_type::STDERR,
+                data: b"!"
+            })))
+        );
+        assert!(input.is_empty());
+        assert_eq!(stream.window, 32_768 - 3);
+
+        let mut stream = ExampleStream {
+            recipient: 23,
+            awaiting_marker: true,
+            window: 0,
+            ..ExampleStream::new(&mut buf, 11)
+        };
+        let mut request = [0; 28];
+        request[..13].copy_from_slice(&ASSOC_RECORD);
+        request[13..].copy_from_slice(&STDOUT_RECORD);
+        request[13 + 8] = 23; // same data, addressed to the acceptor
+        let mut input = request.as_slice();
+        assert_eq!(stream.next(&mut input), Ok(Some(Record::Association)));
+        assert_eq!(stream.window, 0);
+        assert_eq!(input.len(), 15);
+        stream.window = 2;
+        assert_eq!(
+            stream.next(&mut input),
+            Ok(Some(Record::Data(ChannelData {
+                recipient_channel: 23,
+                data: b"hi"
+            })))
+        );
+        assert!(input.is_empty());
+        assert_eq!(
+            stream.next(&mut ASSOC_RECORD.as_slice()),
+            Ok(Some(Record::Data(ChannelData {
+                recipient_channel: 23,
+                data: b""
+            })))
+        );
+        assert_eq!(stream.window, 0);
+        assert_eq!(stream.finish(), Ok(()));
+    }
+
+    #[test]
+    fn quic_mapping_invalid_records_stop_before_collecting_data() {
+        use RecordError::*;
+        let mut buf = [0; 18];
+        for (index, value, error, consumed) in [
+            (3, 0, Length, 4),
+            (3, 8, Length, 4),
+            (3, 10, Length, 13),
+            (3, 12, Length, 13),
+            (4, msg::CHANNEL_EXTENDED_DATA, Length, 5),
+            (4, msg::CHANNEL_EOF, Type, 5),
+            (8, 23, Recipient, 13),
+            (12, 1, Length, 13),
+            (12, 3, Length, 13),
+        ] {
+            let mut wire = STDOUT_RECORD;
+            wire[index] = value;
+            let mut stream = ExampleStream::new(&mut buf, 14);
+            let mut input = wire.as_slice();
+            assert_eq!(stream.next(&mut input), Err(error));
+            assert_eq!(input, &wire[consumed..]);
+            assert_eq!(stream.window, 32_768);
+        }
+        let mut oversized = STDOUT_RECORD;
+        oversized[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut stream = ExampleStream::new(&mut buf, 14);
+        let mut input = oversized.as_slice();
+        assert_eq!(stream.next(&mut input), Err(Cap));
+        assert_eq!(input, &oversized[4..]);
+
+        let mut overflow = STDOUT_RECORD;
+        overflow[9..13].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut stream = ExampleStream::new(&mut buf, 14);
+        assert_eq!(stream.next(&mut overflow.as_slice()), Err(Overflow));
+        for error in [PacketSize, Window, Capacity, Association] {
+            let mut stream = ExampleStream::new(&mut buf, 14);
+            match error {
+                PacketSize => stream.maximum = 1,
+                Window => stream.window = 1,
+                Capacity => stream.buf = &mut stream.buf[..14],
+                Association => stream.awaiting_marker = true,
+                _ => unreachable!(),
+            }
+            let mut input = STDOUT_RECORD.as_slice();
+            assert_eq!(stream.next(&mut input), Err(error));
+            assert_eq!(input, b"hi");
+        }
+        let mut stream = ExampleStream {
+            awaiting_marker: true,
+            ..ExampleStream::new(&mut buf, 14)
+        };
+        assert_eq!(stream.next(&mut ASSOC_RECORD.as_slice()), Err(Recipient));
+        assert!(stream.awaiting_marker);
     }
 }

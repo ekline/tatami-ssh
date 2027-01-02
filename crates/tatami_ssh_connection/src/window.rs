@@ -482,6 +482,75 @@ mod tests {
     }
 
     #[test]
+    fn encoded_budget_packet_maximum_and_window_are_independent() {
+        const M: usize = 32_768;
+        for (stream, h, default_chunk) in [
+            (DataStream::Normal, 9, 32_759),
+            (DataStream::STDERR, 13, 32_755),
+        ] {
+            assert_eq!(stream.header_len(), h);
+            let credit = Credit {
+                initial_window_size: u32::MAX,
+                maximum_packet_size: M as u32,
+            };
+            let send = SendWindow::new(credit);
+            for (budget, expected) in [
+                (h - 1, 0),
+                (h, 0),
+                (h + 1, 1),
+                (32_768, default_chunk),
+                (h + M - 1, M - 1),
+                (h + M, M),
+                (h + M + 1, M),
+            ] {
+                assert_eq!(send.can_frame(stream, budget), expected > 0);
+                assert_eq!(send.max_chunk(stream, budget), expected);
+            }
+            let zero = SendWindow::new(Credit {
+                maximum_packet_size: 0,
+                ..credit
+            });
+            assert!(!zero.can_frame(stream, h + M));
+            assert_eq!(zero.max_chunk(stream, h + M), 0);
+
+            for window in [0, M - 1, M, M + 1] {
+                let mut send = SendWindow::new(Credit {
+                    initial_window_size: window as u32,
+                    ..credit
+                });
+                assert!(send.can_frame(stream, h + M + 1));
+                let n = send.max_chunk(stream, h + M + 1);
+                assert_eq!(n, window.min(M));
+                send.debit(n as u32);
+                assert_eq!(send.available(), (window - n) as u32);
+                assert_eq!(send.adjust(1), Ok(window == n));
+                assert_eq!(send.max_chunk(stream, h + M + 1), window - n + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn full_width_receive_lengths_are_checked_without_allocating() {
+        let credit = Credit {
+            initial_window_size: u32::MAX,
+            maximum_packet_size: u32::MAX,
+        };
+        let mut recv = RecvWindow::new(credit);
+        if let Some(too_large) = (u32::MAX as usize).checked_add(1) {
+            assert!(matches!(
+                recv.check_and_debit(too_large),
+                Err(InboundWindowViolation::PacketTooLarge { .. })
+            ));
+            assert_eq!(recv.available(), u32::MAX);
+        }
+        for n in [u32::MAX - 1, u32::MAX] {
+            let mut recv = RecvWindow::new(credit);
+            assert_eq!(recv.check_and_debit(n as usize), Ok(n));
+            assert_eq!(recv.available(), u32::MAX - n);
+        }
+    }
+
+    #[test]
     fn packetization_accounts_for_headers_and_full_u32_range() {
         let send = SendWindow::new(Credit {
             initial_window_size: u32::MAX,
