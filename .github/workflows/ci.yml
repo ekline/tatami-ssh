@@ -109,6 +109,15 @@ jobs:
           cat "$log" >&2
           grep -Fxq '9D.0 HYBRID LOGIN OK' "$log"
           grep -Fxq '10B.3 CHECKED EXEC OK' "$log"
+          log="$HOME/exec-cli.stderr"
+          cargo test --locked -p tatami_ssh_cli --no-default-features --features std,tcp,kex \
+            --test exec_cli -- --nocapture 2>"$log" || {
+              status=$?
+              cat "$log" >&2
+              exit "$status"
+          }
+          cat "$log" >&2
+          grep -Fxq '10B.4 TATAMI EXEC OK' "$log"
           EOF
 
   openssh-composite:

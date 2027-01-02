@@ -59,7 +59,7 @@ fn run_short(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     run_short_with_stdin(command, Stdio::null(), timeout)
 }
 
-fn run_short_with_stdin(
+pub(crate) fn run_short_with_stdin(
     command: &mut Command,
     stdin: Stdio,
     timeout: Duration,
@@ -213,7 +213,7 @@ fn installation() -> Option<&'static Installation> {
         .as_ref()
 }
 
-fn client_tool(system: &str) -> PathBuf {
+pub(crate) fn client_tool(system: &str) -> PathBuf {
     match installation() {
         Some(install) => install.root.join(system.strip_prefix("/usr/").unwrap()),
         None => PathBuf::from(system),
@@ -781,8 +781,9 @@ elif command == b'tatami-10b duplex':
         out.flush()
         err.write(data.translate(invert))
         err.flush()
-elif command == b'tatami-10b early':
-    if os.read(0, 1) != b'X':
+elif command in (b'tatami-10b early', b'--tatami-10b  exit 37 '):
+    expected = b'X' if command == b'tatami-10b early' else b''
+    if os.read(0, 1) != expected:
         sys.exit(125)
     out.write(b'early\x00')
     err.write(b'tail\xff')
@@ -1193,8 +1194,22 @@ impl LoginSshd {
     }
 
     pub fn wait_for_log(&self, needle: &str, timeout: Duration) -> (bool, String) {
+        self.wait_for_log_count(needle, 1, timeout)
+    }
+
+    pub fn wait_for_log_count(
+        &self,
+        needle: &str,
+        count: usize,
+        timeout: Duration,
+    ) -> (bool, String) {
         self.log.wait_until(Instant::now() + timeout, |lines| {
-            lines.iter().any(|l| l.contains(needle))
+            lines
+                .iter()
+                .filter(|l| l.contains(needle))
+                .take(count)
+                .count()
+                == count
         })
     }
 
