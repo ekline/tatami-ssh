@@ -692,6 +692,7 @@ dependencies = [
 name = "tatami_ssh_cli"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "tatami_ssh",
 ]
 
