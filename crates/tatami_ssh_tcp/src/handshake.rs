@@ -825,7 +825,7 @@ fn report_count(packets: u64) -> u32 {
 #[cfg(test)]
 pub(crate) mod hybrid_rekey_tests;
 #[cfg(test)]
-mod rekey_tests;
+pub(crate) mod rekey_tests;
 
 /// Shared scripted-server material for the state-machine and driver tests.
 ///

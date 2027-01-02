@@ -156,6 +156,20 @@ impl Link {
         self.buf.room()
     }
 
+    // A stable bidirectional bound, not the transient room left after a
+    // coalesced read. Allow even a peer using all 255 bytes of SSH padding.
+    #[cfg(feature = "std")]
+    pub(super) fn max_payload(&self) -> usize {
+        let body = self
+            .buf
+            .capacity()
+            .min(isize::MAX as usize)
+            .saturating_sub(crate::gcm::LENGTH_LEN + crate::gcm::TAG_LEN)
+            .min(self.limits.max_packet_length as usize);
+        let aligned = body / BLOCK_SIZE * BLOCK_SIZE;
+        aligned.saturating_sub(1 + usize::from(u8::MAX))
+    }
+
     /// Bytes fed but not yet consumed.
     pub(super) fn pending_input(&self) -> usize {
         self.buf.len()
@@ -362,6 +376,27 @@ mod tests {
         link.send.install(&keys(1), false);
         link.recv.install(&keys(2), false);
         link
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn protected_payload_bound_accounts_for_both_independent_caps() {
+        let mut link = link();
+        let overhead = crate::gcm::LENGTH_LEN + crate::gcm::TAG_LEN;
+        assert_eq!(link.max_payload(), 65_536 - 256);
+        for (packet, capacity, expected) in [
+            (33_040, 65_536, 32_784),
+            (33_039, 65_536, 32_768),
+            (65_536, 33_040 + overhead, 32_784),
+            (65_536, 33_040 + overhead - 1, 32_768),
+            (65_536, overhead - 1, 0),
+        ] {
+            link.limits.max_packet_length = packet;
+            link.buf = InputBuffer::new(capacity);
+            assert_eq!(link.max_payload(), expected);
+            link.feed(&[0; 16]).unwrap();
+            assert_eq!(link.max_payload(), expected);
+        }
     }
 
     fn plaintext(payload: &[u8]) -> Vec<u8> {

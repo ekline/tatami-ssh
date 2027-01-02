@@ -24,9 +24,22 @@ const HOST: [u8; 32] = [
 const METHOD: &[u8] = b"curve25519-sha256";
 const RETRY: &[u8] = &[192, 42];
 
-struct Keys {
-    c2s: Sealer,
-    s2c: Sealer,
+pub(crate) struct Keys {
+    pub(crate) c2s: Sealer,
+    pub(crate) s2c: Sealer,
+}
+
+#[cfg(feature = "std")]
+impl Keys {
+    pub(crate) fn service(packet: crate::packet::PacketLimits) -> (ServiceTransport, Self) {
+        let live = Live::with_packet(strict(), 64, packet);
+        (live.client, live.keys)
+    }
+
+    pub(crate) fn rekey(i_c: &[u8], i_s: &[u8], init: &[u8]) -> (Vec<u8>, Self) {
+        assert_eq!(init[0], msg::KEX_ECDH_INIT);
+        reply(i_c, i_s, init[5..].try_into().unwrap(), &strict().h, &HOST)
+    }
 }
 
 // Server-side RFC 8731 and RFC 4253 §7.2, independent of the client schedule.
@@ -86,7 +99,12 @@ struct Live {
 
 impl Live {
     fn new(script: Script, limit: usize) -> Self {
+        Self::with_packet(script, limit, crate::packet::PacketLimits::default())
+    }
+
+    fn with_packet(script: Script, limit: usize, limits: crate::packet::PacketLimits) -> Self {
         let config = HandshakeConfig {
+            packet: limits,
             software_version: String::from("tatami_0.1.0"),
             kex_policy: KexPolicy::ClassicalOnly,
             max_protected_packets: limit,

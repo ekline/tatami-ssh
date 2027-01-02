@@ -261,6 +261,31 @@ impl ScheduledTransport {
         self.inner.room()
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn max_payload(&self) -> usize {
+        self.inner.core.link.max_payload()
+    }
+
+    // These steps can only produce output, never consume the next packet.
+    #[cfg(feature = "std")]
+    pub(crate) fn output_ready(&self) -> bool {
+        let core = &self.inner.core;
+        core.link.has_output()
+            || (core.phase == Phase::Established && self.is_rekeying())
+            || (core.phase == Phase::EcdhReply && core.exchange.has_pending_keys())
+    }
+
+    // In-flight service traffic can precede the peer proposal, even when
+    // our service packet or KEXINIT is stuck on the socket. After accepting
+    // that proposal, drain the flight before advancing the exchange again.
+    #[cfg(feature = "std")]
+    pub(crate) fn can_step_while_writing(&self) -> bool {
+        matches!(
+            self.inner.core.phase,
+            Phase::Established | Phase::ServerKexInit
+        )
+    }
+
     /// Check timers without doing I/O or consuming entropy. A due age arms
     /// a request; a due completion deadline is terminal.
     pub fn tick(&mut self, now: Duration) -> Result<(), ScheduleError> {

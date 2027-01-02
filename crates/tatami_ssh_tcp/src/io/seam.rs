@@ -276,6 +276,15 @@ pub(crate) mod scripted {
             }
         }
 
+        /// Model an explicitly nonblocking socket: a silent peer or a
+        /// `WouldBlock` result consumes no virtual time.
+        #[cfg(feature = "kex")]
+        pub(crate) fn nonblocking(mut self) -> Self {
+            self.read_timeout = Some(Duration::ZERO);
+            self.write_timeout = Some(Duration::ZERO);
+            self
+        }
+
         /// Read events the driver never got to.
         pub(crate) fn unread_events(&self) -> usize {
             self.reads.len()

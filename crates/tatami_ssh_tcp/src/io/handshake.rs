@@ -56,6 +56,9 @@ use crate::handshake::{
     ServiceStep, ServiceTransport, Step,
 };
 
+mod duplex;
+pub use duplex::{DuplexConnection, DuplexStep};
+
 /// Host-side timing policy for a handshake run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandshakeIo {
@@ -365,10 +368,11 @@ pub enum DriveOutcome {
     Idle,
 }
 
-/// Blocking service driver failures. Only [`Self::Busy`] is recoverable.
+/// Service driver failures. Only [`Self::Busy`] is recoverable.
 #[derive(Debug)]
 pub enum ServiceIoError {
-    /// Send not accepted. Drive through `Rekeyed`, then retry unchanged.
+    /// Not accepted. Drain pending writes and drive any rekey through
+    /// `Rekeyed`, then retry unchanged.
     Busy,
     /// The caller's absolute deadline elapsed.
     TimedOut,
@@ -376,14 +380,14 @@ pub enum ServiceIoError {
     Schedule(ScheduleError),
     /// Socket failure, including EOF or a zero-length write.
     Io(io::Error),
-    /// A previous terminal error already discarded the connection.
+    /// The connection has been disconnected or discarded after a terminal error.
     Closed,
 }
 
 impl std::fmt::Display for ServiceIoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Busy => f.write_str("key exchange in progress"),
+            Self::Busy => f.write_str("write or key exchange in progress"),
             Self::TimedOut => f.write_str("service operation deadline elapsed"),
             Self::Schedule(error) => write!(f, "service transport: {error}"),
             Self::Io(error) => error.fmt(f),
@@ -531,9 +535,9 @@ struct Live<C, K> {
     transport: ScheduledTransport,
 }
 
-fn operate<C, K, T>(
-    live: &mut Option<Live<C, K>>,
-    op: impl FnOnce(&mut Live<C, K>) -> Result<T, ServiceIoError>,
+fn operate<L, T>(
+    live: &mut Option<L>,
+    op: impl FnOnce(&mut L) -> Result<T, ServiceIoError>,
 ) -> Result<T, ServiceIoError> {
     let result = op(live.as_mut().ok_or(ServiceIoError::Closed)?);
     if !matches!(result, Ok(_) | Err(ServiceIoError::Busy)) {
