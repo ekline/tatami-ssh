@@ -19,6 +19,87 @@ def write(name: str, data: bytes) -> None:
     (ROOT / name).write_bytes(data)
 
 
+def packet_boundary_seeds(hdr_a: bytes, hdr_b: bytes) -> None:
+    # Mode A: op 19 passes one complete SSH message to handle_payload.
+    def raw(message: bytes) -> bytes:
+        assert len(message) < 40  # length selector is reduced modulo 40
+        return bytes([19, len(message)]) + message
+
+    def credit(window: int, maximum: int) -> bytes:
+        return u32be(window) + u32be(maximum)
+
+    def establish(local: bytes, peer: bytes, *, confirm: bool = False) -> bytes:
+        # Local 0, peer 3. Select explicit credit on a session OPEN (0x0c)
+        # or ACCEPT (3), and drain the local opening message before data.
+        if confirm:
+            incoming = raw(u8(90) + u32be(7) + b"session" + u32be(3) + peer)
+            return incoming + bytes([2, 0, 3]) + local + u8(22)
+        reply = raw(u8(91) + u32be(0) + u32be(3) + peer)
+        return bytes([0, 0x0C]) + local + u8(22) + reply
+
+    def receive(stream: int, n: int) -> bytes:
+        header = u8(94) + u32be(0) if stream == 0 else u8(95) + u32be(0) + u32be(1)
+        return raw(header + u32be(n) + bytes(range(n)))
+
+    def send(stream: int, n: int) -> bytes:
+        return bytes([4, 0, stream, n, 22])  # write, then drain all chunks
+
+    read = bytes([5, 0, 16, 22])  # read one entry and drain any WINDOW_ADJUST
+    for role in ("open", "confirm"):
+        for maximum, peer_max in ((0, 1), (1, 0), (4, 0xFFFFFFFF)):
+            # Even M+1 fits the window. Restore credit between messages so
+            # only the recipient's maximum can reject the last one.
+            script = hdr_a + establish(
+                credit(maximum + 1, maximum), credit(32, peer_max), confirm=role == "confirm"
+            )
+            for stream in (0, 1):
+                for n in range(max(0, maximum - 1), maximum + 2):
+                    script += receive(stream, n) + read
+                script += send(stream, 2 if peer_max <= 1 else 16)
+            write(f"packet_{role}_max_{maximum}", script)
+
+    # With M=4, DATA's H+M is also stderr's H. The high-bit selector
+    # encodes F directly through 15; otherwise F = 14 + (selector >> 2).
+    for budget in (8, 9, 10, 12, 13, 14, 16, 17, 18):
+        selector = 0x80 | budget if budget <= 15 else (budget - 14) << 2
+        script = hdr_a[:2] + u8(selector) + establish(credit(0, 7), credit(16, 4))
+        n = 2 if budget <= 10 else 5
+        write(f"packet_frame_{budget}", script + send(0, n) + send(1, n))
+
+    for window in (0, 2, 3, 4):
+        script = hdr_a + establish(credit(window, 8), credit(window, 32_768))
+        for stream in (0, 1):
+            script += receive(stream, 3) + read + send(stream, 3)
+            if window < 3:
+                # Blocked write, exact grant (op 14 adds 1 + selector), retry.
+                remaining = 3 - window
+                grant = bytes([14, 8, 0, remaining - 1])
+                script += send(stream, remaining) + grant + send(stream, remaining)
+            if window and stream == 0:
+                script += bytes([14, 8, 0, min(window, 3) - 1])  # restore for stderr
+        write(f"packet_window_{window}", script)
+
+    # hdr_a permits 16 receive bytes and two entries. Fill the byte or
+    # entry limit, release one entry, then resubmit the identical message.
+    for n in (0, 16):
+        script = hdr_a + establish(credit(17 if n else 0, n), credit(0, 7))
+        for stream in (0, 1):
+            message = receive(stream, n)
+            fill = receive(stream, 1) if n else message * 2
+            script += fill + message + read + message + read
+            if not n:
+                script += read  # second empty entry
+        write(f"packet_queue_retry_{n}", script)
+
+    # Mode B selectors are zero-based. With eight bytes of credit in each
+    # direction, send M+1 to both B (4+1) and A (1+1), then read it back.
+    script = hdr_b + bytes([0, 0, 7, 0, 7, 3, 0])
+    for stream in (0, 1):
+        script += bytes([1, 0, stream, 4, 0, 3, 0, 4, 0])
+        script += bytes([2, 0, stream, 1, 0, 4, 0, 1, 0])
+    write("packet_two_peer_asymmetric_split", script)
+
+
 def main() -> None:
     # Mode A (b0 < 0x80): header [b0, b1, b2], then ops (op % 23).
     hdr_a = u8(0x25) + u8(0x48) + u8(0x29)
@@ -175,6 +256,8 @@ def main() -> None:
         + bytes([1, 0, 1, 0, 2]) + bytes([3, 0, 0, 2])
         + bytes([1, 0, 0, 0, 2]) + bytes([11, 1, 11, 0]),
     )
+
+    packet_boundary_seeds(hdr_a, hdr_b)
 
 
 if __name__ == "__main__":

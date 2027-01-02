@@ -236,7 +236,26 @@ refusal, unsupported SPKI/SSHFP mappings, trust, negotiation and rekey. The
 scripted provider models verification; the hosted vector and stock OpenSSH
 login tests check the real signatures. Replay uses the same input caps as mutation.
 
-The [channel seed generator](../fuzz/protocol/seeds/generate_channel_session_seeds.py) covers slot reuse before a late confirmation, alternating stream retries, competing channels and independent wire/event stalls. Keep the two minimized `regression_*` inputs as well. Private receive-allocation bounds are tested in the connection crate, not inferred from fuzz counters.
+Run `python3 fuzz/protocol/seeds/generate_channel_session_seeds.py` to regenerate
+`channel_session` inputs. The [generator](../fuzz/protocol/seeds/generate_channel_session_seeds.py)
+keeps the 10A.4 slot-reuse, retry and stall scripts and does not generate or
+replace the two minimized `regression_*` inputs. Keep both alongside the scripts.
+
+The 10B.0a `packet_*` seeds exercise [directional packet limits](channel-matrix.md#receive-capacity-versus-outbound-packetization-aq-029)
+for both `DATA` and stderr. Mode A injects complete messages around the local
+maximum `M` (0, 1 or 4) as opener and confirmer, with credit for `M+1`.
+Separate scripts vary the outbound encoded budget by one byte either side of
+`H` and `H+M` (`H` = 9 or 13, peer `M` = 4), vary credit around a three-byte
+transfer including zero and adjustment, and retry empty or 16-byte messages
+after a read frees queue space. Mode B sends `M+1` bytes to peers advertising
+1 and 4 and checks the drained streams in both directions.
+
+Mode A can advertise `32,768` or `u32::MAX`, but its generated data actions
+carry at most 47 bytes and raw SSH messages at most 39 bytes. Replay checks
+the harness invariants, not specific error variants. Exact outcomes, full-size
+messages and storage bounds belong to the [connection tests](../crates/tatami_ssh_connection/tests/session_channels.rs)
+and crate unit tests. [Incremental records](../crates/tatami_ssh_wire/src/channel.rs)
+and [path changes](quic-migration.md) are separate deterministic tests.
 
 `fuzz/<ws>/seeds/<target>/` holds small, individually named regression and
 deep-state fixtures (including one 65 536-byte maximum packet). Run
