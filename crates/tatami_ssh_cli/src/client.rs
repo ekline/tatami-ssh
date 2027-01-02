@@ -1,8 +1,7 @@
-//! Diagnostic SSH client commands.
+//! SSH client commands.
 //!
 //! The `tatami` entry point is a thin wrapper over this module. Reusable
-//! client composition will live in `tatami_ssh::client` once user
-//! authentication exists.
+//! client composition lives in `tatami_ssh::client`.
 //!
 //! Callers configure and inspect the TCP and QUIC bindings separately; there
 //! is no common transport trait. Host trust (`known_hosts`) remains a
@@ -20,8 +19,11 @@
 //!   packets and requests the `ssh-userauth` service (service acceptance does
 //!   not authenticate a user).
 //!
-//! Both are documented in their modules; the links are plain code spans
-//! here because the modules exist only with their features enabled.
+//! - One checked TCP command (`exec`, Unix with `std` and `kex`), with
+//!   an explicit trust source and an existing Ed25519 agent identity.
+
+#[cfg(all(unix, feature = "std", feature = "kex"))]
+pub mod exec;
 
 #[cfg(all(feature = "std", feature = "tcp"))]
 pub mod probe {

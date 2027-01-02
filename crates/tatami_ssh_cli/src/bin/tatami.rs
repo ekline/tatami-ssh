@@ -1,6 +1,8 @@
 //! `tatami`: thin command-line entry point over `tatami_ssh_cli::client`.
 //!
-//! Exit status: 0 for a complete requested observation or handshake, 1 for
+//! `exec` passes through remote statuses 0–255; usage errors return 2 and
+//! local runtime failures return 255.
+//! Diagnostic exit status: 0 for a complete requested observation or handshake, 1 for
 //! an incomplete observation, an incomplete or failed handshake (including
 //! an untrusted host key) or a network/protocol/output failure, 2 for usage
 //! errors or unsupported commands.
@@ -52,10 +54,15 @@ Usage:
                          | --cert-sha256 FINGERPRINT | --root-cert FILE)
                         [--port PORT] [--server-name NAME]
                         [--exporter-probe] [--timeout DURATION] [--json]
+  tatami exec (--agent | --agent-socket PATH) --identity FILE
+              (--known-hosts FILE | --host-key-sha256 'SHA256:...')
+              [--port PORT] USER@HOST [--] COMMAND
   tatami --help
   tatami --version
 
 Commands:
+  exec        One checked TCP command on Unix (std,tcp,kex). Requires hybrid
+              KEX, Ed25519 and an existing agent. See tatami exec --help.
   probe       Connect to HOST:PORT over TCP, send a client identification,
               and report the server identification and its initial KEXINIT
               proposal. No key exchange is performed and no client KEXINIT is
@@ -164,10 +171,10 @@ Options (handshake --transport quic):
 
   DURATION                   e.g. 5s, 500ms, 2m; must be > 0
 
-HOST may be a name or a numeric IPv4/IPv6 address. IPv6 addresses are given
-bare (no brackets); the port is always a separate option.
+For probe and handshake, HOST may be a name or a numeric IPv4/IPv6 address.
+Give IPv6 bare for diagnostics, bracketed for exec. Use --port separately.
 
-Exit status: 0 complete observation or handshake; 1 incomplete, failed or
+Diagnostic exit status: 0 complete observation or handshake; 1 incomplete, failed or
 timed out (including an untrusted host key or a mismatched pin); 2 usage
 error.
 ";
@@ -664,7 +671,27 @@ fn run_quic_handshake(options: &quic_client::Options, json: bool) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [name, rest @ ..] = args.as_slice()
+        && name == "exec"
+    {
+        #[cfg(all(unix, feature = "kex"))]
+        return tatami_ssh_cli::client::exec::run(rest);
+        #[cfg(not(all(unix, feature = "kex")))]
+        {
+            let _ = rest;
+            eprintln!("tatami exec requires Unix and --features std,tcp,kex");
+            return ExitCode::from(2);
+        }
+    }
+    let Ok(args) = args
+        .into_iter()
+        .map(|a| a.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("tatami: expected UTF-8 diagnostic arguments");
+        return ExitCode::from(2);
+    };
     let command = match parse_args(&args) {
         Ok(c) => c,
         Err(UsageError(msg)) => {
@@ -678,6 +705,8 @@ fn main() -> ExitCode {
     match command {
         Command::Help => {
             print!("{USAGE}");
+            #[cfg(all(unix, feature = "kex"))]
+            print!("\n{}", tatami_ssh_cli::client::exec::HELP);
             ExitCode::SUCCESS
         }
         Command::Version => {
