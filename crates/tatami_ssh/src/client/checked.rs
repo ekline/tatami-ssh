@@ -68,6 +68,10 @@ use alloc::{boxed::Box, vec::Vec};
 use core::fmt;
 use std::{net::TcpStream, time::Instant};
 
+#[path = "command.rs"]
+mod command;
+pub use command::{CommandError, CommandIo, CommandOutcome, OutputStream};
+
 type Provider = Box<dyn SignatureProvider + Send>;
 
 /// A refusal or terminal failure on the checked path.
