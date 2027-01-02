@@ -32,11 +32,10 @@
 //! RSA keys are converted to PKCS#1 `RSAPrivateKey` (RFC 8017 A.1.2).
 //! OpenSSH stores `n, e, d, iqmp, p, q` but not the CRT exponents
 //! `dP = d mod (p−1)` and `dQ = d mod (q−1)`; they are computed with
-//! `crypto-bigint`. The locked 0.5.5 is affected by RUSTSEC-2026-0387.
-//! Treat the factors and their lengths as private; fixed-width storage does
-//! not establish constant-time import. Do not expand private RSA loading
-//! beyond the diagnostic pending remediation. This is separate from public
-//! signature verification. No RSA signing or decryption happens here, and the `rsa` crate
+//! `crypto-bigint`. Treat the factors and their lengths as private; fixed-width
+//! storage does not establish constant-time import. Private RSA loading remains
+//! diagnostic-only and separate from public signature verification.
+//! No RSA signing or decryption happens here, and the `rsa` crate
 //! (RUSTSEC-2023-0071) is not used. P-256 keys become a SEC1
 //! `ECPrivateKey` (RFC 5915) with the public key included; Ed25519 keys an
 //! RFC 8410 PKCS#8 `OneAsymmetricKey`.
@@ -386,7 +385,7 @@ impl fmt::Debug for RsaHostPrivateKey {
 #[cfg(feature = "rsa")]
 impl RsaHostPrivateKey {
     fn from_keypair(pair: &ssh_key::private::RsaKeypair) -> Result<Self, PrivateKeyError> {
-        use crypto_bigint::{Encoding as _, NonZero, U8192};
+        use crypto_bigint::{NonZero, U8192};
 
         let positive = |m: &ssh_key::Mpint, what: &str| -> Result<Vec<u8>, PrivateKeyError> {
             match m.as_positive_bytes() {
@@ -419,7 +418,7 @@ impl RsaHostPrivateKey {
             return Err(PrivateKeyError::PublicKeyMismatch);
         }
         // Full double-width product: p·q = n exactly, with no wrap-around.
-        let (lo, hi) = pw.mul_wide(&*qw);
+        let (lo, hi) = pw.widening_mul(&*qw);
         let (lo, hi) = (Zeroizing::new(lo), Zeroizing::new(hi));
         if *hi != U8192::ZERO || *lo != *nw {
             return Err(PrivateKeyError::PublicKeyMismatch);
@@ -427,7 +426,7 @@ impl RsaHostPrivateKey {
         let crt = |prime: &U8192| -> Result<Zeroizing<Vec<u8>>, PrivateKeyError> {
             let pm1 = Zeroizing::new(prime.wrapping_sub(&U8192::ONE));
             let divisor: Option<NonZero<U8192>> = NonZero::new(*pm1).into();
-            let divisor = divisor.ok_or(PrivateKeyError::PublicKeyMismatch)?;
+            let divisor = Zeroizing::new(divisor.ok_or(PrivateKeyError::PublicKeyMismatch)?);
             let r = Zeroizing::new(dw.rem(&divisor));
             let bytes = Zeroizing::new(r.to_be_bytes());
             let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
@@ -903,6 +902,10 @@ mod other_type_tests {
             // d >= n.
             let mut pair = keypair();
             pair.private.d = pair.public.n.clone();
+            assert_eq!(reject(&pair), PrivateKeyError::PublicKeyMismatch);
+            // Reject an oversized magnitude before padding into U8192.
+            let mut pair = keypair();
+            pair.private.p = Mpint::from_positive_bytes(&[1; 1025]).unwrap();
             assert_eq!(reject(&pair), PrivateKeyError::PublicKeyMismatch);
             // Zero components.
             let mut pair = keypair();

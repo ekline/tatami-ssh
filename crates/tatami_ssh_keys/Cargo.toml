@@ -52,7 +52,7 @@ base64ct = { version = "1.6", default-features = false, features = ["alloc"], op
 tatami_ssh_openssh_compat = { workspace = true, optional = true }
 ssh-key = { version = "0.6.7", default-features = false, features = ["alloc"], optional = true }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"], optional = true }
-crypto-bigint = { version = "0.5.5", default-features = false, features = ["zeroize"], optional = true }
+crypto-bigint = { version = "0.7.12", default-features = false, features = ["zeroize"], optional = true }
 
 [dev-dependencies]
 # Test-only: decoding fixture blobs in RSA / ECDSA tests.
