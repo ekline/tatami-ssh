@@ -283,10 +283,10 @@ impl Side {
     }
 
     fn fire(&mut self, now: Instant) {
-        if let Some((_, c)) = self.conn.as_mut() {
-            if c.poll_timeout().is_some_and(|t| t <= now) {
-                c.handle_timeout(now);
-            }
+        if let Some((_, c)) = self.conn.as_mut()
+            && c.poll_timeout().is_some_and(|t| t <= now)
+        {
+            c.handle_timeout(now);
         }
     }
 }

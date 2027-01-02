@@ -1391,11 +1391,11 @@ impl ConnectionEngine {
         if item.is_data_msg {
             self.total_send_bytes -= item.data_bytes;
             self.total_send_messages -= 1;
-            if let Some(handle) = item.origin {
-                if let Some(ch) = self.live_mut(handle) {
-                    ch.queued_send_bytes -= item.data_bytes;
-                    ch.queued_send_messages -= 1;
-                }
+            if let Some(handle) = item.origin
+                && let Some(ch) = self.live_mut(handle)
+            {
+                ch.queued_send_bytes -= item.data_bytes;
+                ch.queued_send_messages -= 1;
             }
         } else {
             self.queued_control_messages -= 1;
@@ -2857,13 +2857,12 @@ impl ConnectionEngine {
             // The front intent is immutable even after a short-buffer retry.
             let merged = self.outgoing.len() > 1
                 && self.outgoing.back_mut().is_some_and(|back| {
-                    if back.origin == Some(handle) {
-                        if let ChannelOutgoing::WindowAdjust { bytes_to_add, .. } = &mut back.msg {
-                            if let Some(sum) = bytes_to_add.checked_add(grant) {
-                                *bytes_to_add = sum;
-                                return true;
-                            }
-                        }
+                    if back.origin == Some(handle)
+                        && let ChannelOutgoing::WindowAdjust { bytes_to_add, .. } = &mut back.msg
+                        && let Some(sum) = bytes_to_add.checked_add(grant)
+                    {
+                        *bytes_to_add = sum;
+                        return true;
                     }
                     false
                 });

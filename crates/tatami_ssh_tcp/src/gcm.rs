@@ -358,7 +358,7 @@ impl AeadDirection {
         if packet_length < MIN_PACKET_LENGTH {
             return Err(OpenError::TooSmall { packet_length });
         }
-        if packet_length % BLOCK_SIZE as u32 != 0 {
+        if !packet_length.is_multiple_of(BLOCK_SIZE as u32) {
             return Err(OpenError::Misaligned { packet_length });
         }
         let (total_len, bytes) = self

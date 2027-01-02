@@ -153,10 +153,10 @@ impl ListenerConfig {
         if !usable(self.connection_timeout) {
             return Err(ConfigError::BadDuration("connection_timeout"));
         }
-        if let Some(d) = self.run_for {
-            if !usable(d) {
-                return Err(ConfigError::BadDuration("run_for"));
-            }
+        if let Some(d) = self.run_for
+            && !usable(d)
+        {
+            return Err(ConfigError::BadDuration("run_for"));
         }
         if !usable(self.poll_interval) {
             return Err(ConfigError::BadDuration("poll_interval"));

@@ -455,10 +455,10 @@ fn public_driver_resumes_the_unsent_suffix_or_drops_both_halves() {
     }
     impl Write for Socket {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if !self.wire.is_empty() {
-                if let Some(kind) = self.interrupt.take() {
-                    return Err(kind.into());
-                }
+            if !self.wire.is_empty()
+                && let Some(kind) = self.interrupt.take()
+            {
+                return Err(kind.into());
             }
             let n = buf.len().min(7);
             self.wire.extend_from_slice(&buf[..n]);

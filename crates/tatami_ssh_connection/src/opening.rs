@@ -1078,10 +1078,10 @@ impl OpeningEngine {
 
     /// Commits a located reply: a tombstone is consumed by its reply.
     fn consume_reply(&mut self, target: ReplyTarget) -> ReplyTarget {
-        if let ReplyTarget::Tombstone(n) = target {
-            if let Some(pos) = self.tombstones.iter().position(|(t, _)| *t == n) {
-                self.last_tombstone_credit = self.tombstones.remove(pos);
-            }
+        if let ReplyTarget::Tombstone(n) = target
+            && let Some(pos) = self.tombstones.iter().position(|(t, _)| *t == n)
+        {
+            self.last_tombstone_credit = self.tombstones.remove(pos);
         }
         target
     }

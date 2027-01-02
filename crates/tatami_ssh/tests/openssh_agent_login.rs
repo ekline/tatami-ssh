@@ -256,16 +256,16 @@ where
     let mut sign_fn = Some(sign_fn);
 
     loop {
-        if let Some(rx) = &worker {
-            if let Ok((req, outcome)) = rx.try_recv() {
-                worker = None;
-                let reply = match &outcome {
-                    Ok(sig_blob) => SignerReply::Signature(sig_blob),
-                    Err(SignerFailure::Failed) => SignerReply::Failed,
-                    Err(SignerFailure::Declined) => SignerReply::Declined,
-                };
-                login.complete_signing(req, reply)?;
-            }
+        if let Some(rx) = &worker
+            && let Ok((req, outcome)) = rx.try_recv()
+        {
+            worker = None;
+            let reply = match &outcome {
+                Ok(sig_blob) => SignerReply::Signature(sig_blob),
+                Err(SignerFailure::Failed) => SignerReply::Failed,
+                Err(SignerFailure::Declined) => SignerReply::Declined,
+            };
+            login.complete_signing(req, reply)?;
         }
 
         let poll_until = if worker.is_some() {

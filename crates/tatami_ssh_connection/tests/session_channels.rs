@@ -383,11 +383,11 @@ fn acceptance_two_channels_asymmetric_numbers_stalled_consumer_binary_io_and_non
     // stdout + stderr from the server, nonzero exit status (23), EOF and CLOSE!
     let mut client_transcript: Vec<(DataStream, Vec<u8>)> = Vec::new();
     let push_piece = |transcript: &mut Vec<(DataStream, Vec<u8>)>, s: DataStream, b: &[u8]| {
-        if let Some((last_s, last_b)) = transcript.last_mut() {
-            if *last_s == s {
-                last_b.extend_from_slice(b);
-                return;
-            }
+        if let Some((last_s, last_b)) = transcript.last_mut()
+            && *last_s == s
+        {
+            last_b.extend_from_slice(b);
+            return;
         }
         transcript.push((s, b.to_vec()));
     };

@@ -373,10 +373,10 @@ fn drive_raw(
                 _ => now + Duration::from_millis(1),
             };
             for side in [&mut client, &mut server] {
-                if let Some((_, c)) = side.conn.as_mut() {
-                    if c.poll_timeout().is_some_and(|t| t <= now) {
-                        c.handle_timeout(now);
-                    }
+                if let Some((_, c)) = side.conn.as_mut()
+                    && c.poll_timeout().is_some_and(|t| t <= now)
+                {
+                    c.handle_timeout(now);
                 }
             }
             client.drive(now, &mut to_server);
@@ -423,10 +423,9 @@ fn drive_raw(
                 client
                     .endpoint
                     .handle(now, s_addr, None, None, d[..].into(), &mut client.buf)
+                && let Some((_, c)) = client.conn.as_mut()
             {
-                if let Some((_, c)) = client.conn.as_mut() {
-                    c.handle_event(ev);
-                }
+                c.handle_event(ev);
             }
             client.drive(now, &mut to_server);
         }

@@ -387,11 +387,11 @@ impl ScheduledTransport {
             self.last = now;
             self.evaluate(now).and_then(|()| op(self))
         };
-        if let Err(e) = &result {
-            if !matches!(e, ScheduleError::Service(ServiceError::Busy)) {
-                self.inner.core.retire();
-                self.failure = Some(e.clone());
-            }
+        if let Err(e) = &result
+            && !matches!(e, ScheduleError::Service(ServiceError::Busy))
+        {
+            self.inner.core.retire();
+            self.failure = Some(e.clone());
         }
         result
     }

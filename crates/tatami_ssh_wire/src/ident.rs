@@ -193,10 +193,10 @@ pub fn encoded_len(
     if !is_version_token(protocol_version) || !is_version_token(software_version) {
         return None;
     }
-    if let Some(c) = comments {
-        if c.iter().any(|&b| is_forbidden_byte(b)) {
-            return None;
-        }
+    if let Some(c) = comments
+        && c.iter().any(|&b| is_forbidden_byte(b))
+    {
+        return None;
     }
     let mut n = PREFIX.len();
     n = n.checked_add(protocol_version.len())?.checked_add(1)?;

@@ -840,24 +840,24 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
         loop {
             self.check_active()?;
 
-            if self.pending_out.is_none() {
-                if let Some(len) = self.attempt.output_len() {
-                    let kind = if self.verified_scheme.is_some() {
-                        OutgoingKind::Signed
-                    } else {
-                        OutgoingKind::Query
+            if self.pending_out.is_none()
+                && let Some(len) = self.attempt.output_len()
+            {
+                let kind = if self.verified_scheme.is_some() {
+                    OutgoingKind::Signed
+                } else {
+                    OutgoingKind::Query
+                };
+                self.pending_out =
+                    match PendingOut::stage(kind, len, |buf| self.attempt.poll_output(buf)) {
+                        Ok(pending) => pending,
+                        Err(e) => {
+                            return self.terminate(
+                                TerminalState::Failed,
+                                LoginError::Auth(crate::auth::Error::Encoding(e)),
+                            );
+                        }
                     };
-                    self.pending_out =
-                        match PendingOut::stage(kind, len, |buf| self.attempt.poll_output(buf)) {
-                            Ok(pending) => pending,
-                            Err(e) => {
-                                return self.terminate(
-                                    TerminalState::Failed,
-                                    LoginError::Auth(crate::auth::Error::Encoding(e)),
-                                );
-                            }
-                        };
-                }
             }
 
             // poll_output advanced the attempt, but a complete packet left by
@@ -879,15 +879,14 @@ impl<C: DriverConn, K: MonotonicClock> LoginCore<C, K> {
                 match send_res {
                     Ok(()) => {
                         self.pending_out = None;
-                        if kind == OutgoingKind::Signed {
-                            if let Err(e) = self
+                        if kind == OutgoingKind::Signed
+                            && let Err(e) = self
                                 .connection
                                 .as_mut()
                                 .expect("checked active")
                                 .allow_late_ext_info()
-                            {
-                                return self.terminate_transport(e);
-                            }
+                        {
+                            return self.terminate_transport(e);
                         }
                     }
                     Err(ServiceIoError::Busy) => {

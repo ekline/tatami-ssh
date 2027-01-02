@@ -363,11 +363,11 @@ impl ServiceTransport {
             return Err(error.clone());
         }
         let result = op(self);
-        if let Err(error) = &result {
-            if *error != ServiceError::Busy {
-                self.core.retire();
-                self.failure = Some(error.clone());
-            }
+        if let Err(error) = &result
+            && *error != ServiceError::Busy
+        {
+            self.core.retire();
+            self.failure = Some(error.clone());
         }
         result
     }

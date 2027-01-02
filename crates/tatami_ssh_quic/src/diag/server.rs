@@ -650,18 +650,18 @@ impl ServerCore {
         let keys: Vec<usize> = self.attempts.keys().copied().collect();
         for key in keys {
             let ch = ConnectionHandle(key);
-            if let Some(att) = self.attempts.get_mut(&key) {
-                if !att.decided {
-                    abandoned += 1;
-                    att.conn.close(
-                        now,
-                        VarInt::from_u32(CLOSE_CODE_SHUTDOWN),
-                        (&b"tatami-diag: server stopping"[..]).into(),
-                    );
-                    att.obs.outcome = HandshakeOutcome::Shutdown;
-                    att.obs.close = CloseReason::LocalShutdown;
-                    Self::decide(att, now, &mut self.pending);
-                }
+            if let Some(att) = self.attempts.get_mut(&key)
+                && !att.decided
+            {
+                abandoned += 1;
+                att.conn.close(
+                    now,
+                    VarInt::from_u32(CLOSE_CODE_SHUTDOWN),
+                    (&b"tatami-diag: server stopping"[..]).into(),
+                );
+                att.obs.outcome = HandshakeOutcome::Shutdown;
+                att.obs.close = CloseReason::LocalShutdown;
+                Self::decide(att, now, &mut self.pending);
             }
             self.drive(ch, now, out);
         }
@@ -772,14 +772,14 @@ impl ServerCore {
     /// onto connection `ch`. Exact: the core is single-threaded and the slot
     /// is emptied after every such call.
     fn attach_hello(&mut self, ch: ConnectionHandle) {
-        if let Some(rec) = self.take_hello() {
-            if let Some(att) = self.attempts.get_mut(&ch.0) {
-                let seen = att.obs.offered.as_ref().map_or(0, |r| r.hellos_seen);
-                att.obs.offered = Some(ClientHelloRecord {
-                    hellos_seen: seen + 1,
-                    ..rec
-                });
-            }
+        if let Some(rec) = self.take_hello()
+            && let Some(att) = self.attempts.get_mut(&ch.0)
+        {
+            let seen = att.obs.offered.as_ref().map_or(0, |r| r.hellos_seen);
+            att.obs.offered = Some(ClientHelloRecord {
+                hellos_seen: seen + 1,
+                ..rec
+            });
         }
     }
 
